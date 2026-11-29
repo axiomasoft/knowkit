@@ -21,7 +21,7 @@ final readonly class SearchPolicy
         if ($filterCapability !== 'sql-prefilter') {
             throw new D\DomainFailure(D\Outcome::Incompatible, 'prefilter_unsupported');
         }
-        if (!in_array($mode, ['exact', 'authorized-hnsw'], true)
+        if (!in_array($mode, ['exact', 'authorized-hnsw', 'persistent-hnsw'], true)
             || !in_array($fallback, ['exact', 'reject'], true)
             || !in_array($iterativeScan, ['off', 'relaxed_order', 'strict_order'], true)
             || $efSearch < 1 || $efSearch > 1000

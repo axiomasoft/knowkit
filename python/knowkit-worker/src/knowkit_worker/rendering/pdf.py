@@ -12,6 +12,7 @@ from io import BytesIO
 import math
 
 from ..protocol import MAX_INPUT, Envelope, Refusal, canonical, sha256
+from .phantom_lint import assert_safe_pdf_bytes
 
 MAX_PIXELS = 16_000_000
 MAX_SIDE = 16_384
@@ -48,6 +49,7 @@ def open_pdf(source: bytes, max_pages: int):
 
     if not source.startswith(b"%PDF-") or len(source) > MAX_INPUT:
         raise Refusal("invalid_pdf")
+    assert_safe_pdf_bytes(source)
     try:
         document = pdfium.PdfDocument(source)
     except pdfium.PdfiumError:

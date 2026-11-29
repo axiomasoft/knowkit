@@ -41,16 +41,16 @@ final class InstallTest extends Support
         $consumer = $this->temporary . '/consumer';
         mkdir($consumer);
         $this->put('consumer/composer.json', json_encode(['name' => 'knowkit/bootstrap-consumer', 'license' => 'proprietary',
-            'require' => ['knowkit/core' => '@dev'], 'repositories' => [['type' => 'path', 'url' => '../packages/core',
-                'options' => ['symlink' => false, 'versions' => ['knowkit/core' => 'dev-main']]]],
-            'config' => ['platform' => ['php' => '8.3.0'], 'allow-plugins' => false]], JSON_THROW_ON_ERROR));
+            'require' => ['knowkit/core' => '^0.1'], 'repositories' => [['type' => 'path', 'url' => '../packages/core',
+                'options' => ['symlink' => false, 'versions' => ['knowkit/core' => '0.1.0']]]],
+            'config' => ['allow-plugins' => false]], JSON_THROW_ON_ERROR));
         $consumerQa = new Qa($consumer);
         $result = $consumerQa->process(['composer', 'update', '--no-dev', '--no-interaction', '--no-progress']);
         self::assertSame(0, $result['exit'], $result['stdout'] . $result['stderr']);
         self::assertSame(['knowkit/core'], array_column($consumerQa->json('composer.lock')['packages'], 'name'));
         $result = $consumerQa->process([PHP_BINARY, '-r', 'require "vendor/autoload.php"; if (class_exists("Illuminate\\\\Foundation\\\\Application") || class_exists("AgenTools\\\\Application")) exit(5); echo PHP_VERSION_ID;']);
         self::assertSame(0, $result['exit'], $result['stderr']);
-        self::assertGreaterThanOrEqual(80300, (int) $result['stdout']);
+        self::assertGreaterThanOrEqual(80400, (int) $result['stdout']);
         foreach (['python', 'routes', 'migrations', '.env'] as $unexpected) {
             self::assertFileDoesNotExist($consumer . '/' . $unexpected);
         }

@@ -19,6 +19,8 @@ use KnowKit\Port\VectorIndex;
  */
 final readonly class PdoVectorIndex implements VectorIndex
 {
+    private string $extensionSchema;
+
     /** @param \Closure(D\AuthorizedSearchScope,D\Query,D\EmbeddingSpace): QueryVector $embedQuery */
     public function __construct(
         private Connection $db,
@@ -28,10 +30,12 @@ final readonly class PdoVectorIndex implements VectorIndex
         private PdoVectorWriter $writer,
         private \Closure $embedQuery,
         private SearchPolicy $policy = new SearchPolicy(),
+        string $extensionSchema = 'public',
     ) {
         if ($db !== $tx->db) {
             throw new \InvalidArgumentException('Shared catalog connection required');
         }
+        $this->extensionSchema = PgVectorSchema::normalize($extensionSchema);
     }
 
     public function index(D\GenerationId $generationId, D\ChunkSet $chunkSet, D\EmbeddingSpace $space): D\IndexReceipt
@@ -79,7 +83,8 @@ final readonly class PdoVectorIndex implements VectorIndex
             // Re-resolve after remote provider I/O; a rebuild cannot swap this pinned generation.
             $view = $this->backend->sealed($scope);
 
-            return (new PdoVectorSearch($this->db, $this->policy))->search($scope, $query, $k, $view, $vector, $space->storageFormat);
+            return (new PdoVectorSearch($this->db, $this->policy, $this->extensionSchema))
+                ->search($scope, $query, $k, $view, $vector, $space->storageFormat);
         });
     }
 

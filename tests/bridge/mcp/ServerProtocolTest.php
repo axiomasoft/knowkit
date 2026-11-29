@@ -52,7 +52,11 @@ final class ServerProtocolTest extends TestCase
             'id' => 'req-1',
             'method' => 'server/discover',
             'params' => [],
-        ], ['authorization' => 'Bearer valid-token']);
+        ], [
+            'authorization' => 'Bearer valid-token',
+            'mcp-protocol-version' => '2026-07-28',
+            'mcp-method' => 'server/discover',
+        ]);
 
         self::assertSame('2.0', $response['jsonrpc']);
         self::assertSame('req-1', $response['id']);
@@ -85,7 +89,7 @@ final class ServerProtocolTest extends TestCase
     public function testAllFiveToolsExecuteStatelesslyAndSearchLayeredReturnsZeroChunkText(): void
     {
         $server = $this->createServer();
-        $headers = ['authorization' => 'Bearer valid-token'];
+        $headers = ['authorization' => 'Bearer valid-token', 'mcp-protocol-version' => '2026-07-28', 'mcp-method' => 'tools/call'];
 
         $outlineResp = $server->handle([
             'jsonrpc' => '2.0',
@@ -95,8 +99,9 @@ final class ServerProtocolTest extends TestCase
                 'name' => 'knowkit.navigate_outline',
                 'arguments' => ['revisionId' => self::REVISION_ID, 'maxDepth' => 3, 'limit' => 10],
             ],
-        ], $headers);
+        ], $headers + ['mcp-name' => 'knowkit.navigate_outline']);
         self::assertFalse($outlineResp['result']['isError']);
+        self::assertSame('complete', $outlineResp['result']['resultType']);
         self::assertSame(self::REVISION_ID, $outlineResp['result']['structuredContent']['revisionId']);
 
         $searchResp = $server->handle([
@@ -107,7 +112,7 @@ final class ServerProtocolTest extends TestCase
                 'name' => 'knowkit.search_layered',
                 'arguments' => ['query' => 'refund policy', 'topK' => 5],
             ],
-        ], $headers);
+        ], $headers + ['mcp-name' => 'knowkit.search_layered']);
         $searchContent = $searchResp['result']['structuredContent'];
         self::assertArrayHasKey('selectionToken', $searchContent);
         self::assertCount(1, $searchContent['candidatesMeta']);
@@ -126,7 +131,7 @@ final class ServerProtocolTest extends TestCase
                     'maxFragments' => 4,
                 ],
             ],
-        ], $headers);
+        ], $headers + ['mcp-name' => 'knowkit.disclose_evidence']);
         self::assertSame('[#1]', $discloseResp['result']['structuredContent']['fragments'][0]['alias']);
 
         $readResp = $server->handle([
@@ -140,7 +145,7 @@ final class ServerProtocolTest extends TestCase
                     'unitIds' => ['unit-1'],
                 ],
             ],
-        ], $headers);
+        ], $headers + ['mcp-name' => 'knowkit.read_units']);
         self::assertSame('Refunds are allowed within 14 days.', $readResp['result']['structuredContent']['units'][0]['text']);
 
         $verifyResp = $server->handle([
@@ -155,21 +160,21 @@ final class ServerProtocolTest extends TestCase
                     'citations' => ['[#1]'],
                 ],
             ],
-        ], $headers);
+        ], $headers + ['mcp-name' => 'knowkit.verify_grounding']);
         self::assertTrue($verifyResp['result']['structuredContent']['grounded']);
     }
 
     public function testResourcesAndPromptsAreServedForAuthorizedTenant(): void
     {
         $server = $this->createServer();
-        $headers = ['authorization' => 'Bearer valid-token'];
+        $headers = ['authorization' => 'Bearer valid-token', 'mcp-protocol-version' => '2026-07-28'];
 
         $templates = $server->handle([
             'jsonrpc' => '2.0',
             'id' => 'r1',
             'method' => 'resources/templates/list',
             'params' => [],
-        ], $headers);
+        ], $headers + ['mcp-method' => 'resources/templates/list']);
         self::assertCount(3, $templates['result']['resourceTemplates']);
 
         $readDigest = $server->handle([
@@ -177,7 +182,7 @@ final class ServerProtocolTest extends TestCase
             'id' => 'r2',
             'method' => 'resources/read',
             'params' => ['uri' => 'knowkit://support_faq/' . self::KB_ID . '/digest/' . self::ARTIFACT_ID],
-        ], $headers);
+        ], $headers + ['mcp-method' => 'resources/read']);
         self::assertSame('{"digest":"ok"}', $readDigest['result']['contents'][0]['text']);
 
         $promptsList = $server->handle([
@@ -185,7 +190,7 @@ final class ServerProtocolTest extends TestCase
             'id' => 'p1',
             'method' => 'prompts/list',
             'params' => [],
-        ], $headers);
+        ], $headers + ['mcp-method' => 'prompts/list']);
         $promptName = $promptsList['result']['prompts'][0]['name'];
 
         $promptGet = $server->handle([
@@ -193,7 +198,7 @@ final class ServerProtocolTest extends TestCase
             'id' => 'p2',
             'method' => 'prompts/get',
             'params' => ['name' => $promptName],
-        ], $headers);
+        ], $headers + ['mcp-method' => 'prompts/get']);
         self::assertSame('trusted_directive', $promptGet['result']['meta']['trustTier']);
         self::assertSame(14, $promptGet['result']['meta']['lockedRules']['refund.max_days']);
     }

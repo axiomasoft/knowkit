@@ -1,6 +1,6 @@
 -- Optional package administration only (PostgreSQL 17+ / pgvector 0.8+).
 -- Apply explicitly in the host-owned catalog schema after core migrations.
--- Install vector in public as the deployment owner before applying this migration.
+-- Install the vector extension in {{extension_schema}} (default public) via PgVectorSchema::migrationSql().
 
 CREATE TABLE embedding_requests (
     tenant_id char(26) NOT NULL,
@@ -49,7 +49,7 @@ CREATE TABLE vector_documents (
     chunk_id kk_ulid NOT NULL,
     space_digest kk_digest NOT NULL,
     vector_digest kk_digest NOT NULL,
-    embedding public.vector NOT NULL,
+    embedding {{extension_schema}}.vector NOT NULL,
     PRIMARY KEY (tenant_id, generation_id, chunk_id),
     FOREIGN KEY (tenant_id, generation_id, space_digest)
         REFERENCES vector_generations(tenant_id, generation_id, space_digest) ON DELETE RESTRICT,
@@ -63,7 +63,7 @@ CREATE TABLE vector_documents_halfvec (
     chunk_id kk_ulid NOT NULL,
     space_digest kk_digest NOT NULL,
     vector_digest kk_digest NOT NULL,
-    embedding public.halfvec NOT NULL,
+    embedding {{extension_schema}}.halfvec NOT NULL,
     PRIMARY KEY (tenant_id, generation_id, chunk_id),
     FOREIGN KEY (tenant_id, generation_id, space_digest)
         REFERENCES vector_generations(tenant_id, generation_id, space_digest) ON DELETE RESTRICT,
@@ -78,13 +78,25 @@ CREATE TABLE vector_documents_binary (
     space_digest kk_digest NOT NULL,
     vector_digest kk_digest NOT NULL,
     quantized bit varying NOT NULL,
-    rescore_halfvec public.halfvec NOT NULL,
+    rescore_halfvec {{extension_schema}}.halfvec NOT NULL,
     PRIMARY KEY (tenant_id, generation_id, chunk_id),
     FOREIGN KEY (tenant_id, generation_id, space_digest)
         REFERENCES vector_generations(tenant_id, generation_id, space_digest) ON DELETE RESTRICT,
     FOREIGN KEY (tenant_id, generation_id, chunk_id)
         REFERENCES index_memberships(tenant_id, generation_id, chunk_id) ON DELETE RESTRICT
 );
+
+CREATE INDEX vector_documents_halfvec_hnsw_1024_idx
+    ON vector_documents_halfvec
+    USING hnsw (((embedding)::{{extension_schema}}.halfvec(1024)) {{extension_schema}}.halfvec_cosine_ops)
+    WITH (m = 16)
+    WHERE {{extension_schema}}.vector_dims(embedding) = 1024;
+
+CREATE INDEX vector_documents_binary_hnsw_1024_idx
+    ON vector_documents_binary
+    USING hnsw (((quantized)::bit(1024)) {{extension_schema}}.bit_hamming_ops)
+    WITH (m = 16)
+    WHERE bit_length(quantized) = 1024;
 
 CREATE FUNCTION kk_vector_staging_guard() RETURNS trigger LANGUAGE plpgsql AS $$
 DECLARE generation_state text;

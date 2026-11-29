@@ -4,9 +4,10 @@
   "type": "library",
   "license": "proprietary",
   "require": {
-    "php": ">=8.3",
-    "knowkit/context-compilers": "dev-main",
-    "knowkit/core": "dev-main"
+    "php": ">=8.4 <8.7",
+    "axiomasoft/packman": "^0.1",
+    "knowkit/context-compilers": "^0.1",
+    "knowkit/core": "^0.1"
   },
   "require-dev": {
     "phpunit/phpunit": "^11.5"
@@ -18,7 +19,7 @@
       "options": {
         "symlink": false,
         "versions": {
-          "knowkit/core": "dev-main"
+          "knowkit/core": "0.1.0"
         }
       }
     },
@@ -28,7 +29,17 @@
       "options": {
         "symlink": false,
         "versions": {
-          "knowkit/context-compilers": "dev-main"
+          "knowkit/context-compilers": "0.1.0"
+        }
+      }
+    },
+    {
+      "type": "path",
+      "url": "../../../packman/packages/core",
+      "options": {
+        "symlink": false,
+        "versions": {
+          "axiomasoft/packman": "0.1.2"
         }
       }
     }
@@ -40,10 +51,7 @@
   },
   "config": {
     "allow-plugins": false,
-    "sort-packages": true,
-    "platform": {
-      "php": "8.3.0"
-    }
+    "sort-packages": true
   },
   "minimum-stability": "stable",
   "prefer-stable": true

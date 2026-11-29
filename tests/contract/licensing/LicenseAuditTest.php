@@ -107,7 +107,7 @@ final class LicenseAuditTest extends Support
         self::assertSame($report, (new LicenseAudit($this->temporary))->audit($catalog));
         $core = $this->qa->json('packages/core/composer.json');
         self::assertSame(['php', 'ext-pdo', 'ext-json', 'ext-mbstring'], array_keys($core['require']));
-        self::assertSame('>=8.3', $core['require']['php']);
+        self::assertSame('>=8.4 <8.7', $core['require']['php']);
     }
 
     public function testTransitiveMissingAndCyclicComponentsAreRejected(): void

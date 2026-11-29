@@ -11,9 +11,10 @@ import os
 from pathlib import Path
 
 from ...models import Asset, ParsedDocument
-from ...runtime import offline_environment
+from ...runtime import MAX_DOCLING_PAGES_CEILING, docling_resource_caps, offline_environment
 from ...protocol import Envelope, Refusal, canonical, sha256
 from ...rendering.pdf import bbox, inspect_objects, open_pdf, page_png
+from ...rendering.phantom_lint import detect_phantom_text_boxes, is_offpage_or_phantom_box
 from ...structure.docling import map_table
 from ...structure.formulas import retain_formula
 from .qualification import ROOT, verify_dependencies, verify_models
@@ -80,11 +81,14 @@ def preflight(document) -> list[dict]:
             annotations = pdfium.raw.FPDFPage_GetAnnotCount(page) > 0
             if label is not None and len(label) > 64:
                 raise Refusal("invalid_page_label")
-            pages.append(dict(size=page.get_size(), rotation=page.get_rotation(),
+            page_size = page.get_size()
+            phantom_boxes = detect_phantom_text_boxes(page, *page_size)
+            pages.append(dict(size=page_size, rotation=page.get_rotation(),
                               objects=bool(objects) or annotations, raster=raster, truncated=truncated,
                               visuals=annotations or any(obj.type != pdfium.raw.FPDF_PAGEOBJ_TEXT for obj in objects),
                               nativeText=bool(native_text.strip()),
-                              label=label))
+                              label=label,
+                              phantomBoxes=phantom_boxes))
         finally:
             page.close()
     return pages
@@ -100,6 +104,7 @@ def map_document(native, document, metadata: list[dict], job: dict, structured: 
     page_bytes = [0] * len(pages)
     missing = set()
     seen_pages = set(native.pages)
+    phantom_pages = set()
     for item, _level in native.iterate_items():
         if structured and str(item.label) == "table" and map_table(
                 item, pages, metadata, blocks, int(job["limits"]["maxOutputBytes"]), missing, diagnostics):
@@ -129,8 +134,15 @@ def map_document(native, document, metadata: list[dict], job: dict, structured: 
             if not 1 <= prov.page_no <= len(pages):
                 raise Refusal("native_page_mismatch")
             page = pages[prov.page_no - 1]
-            width, height = metadata[prov.page_no - 1]["size"]
+            meta = metadata[prov.page_no - 1]
+            width, height = meta["size"]
             coordinates = prov.bbox.to_top_left_origin(height).as_tuple()
+            if is_offpage_or_phantom_box(coordinates, width, height, meta.get("phantomBoxes", [])):
+                missing.add("phantom_text_removed")
+                if prov.page_no not in phantom_pages:
+                    phantom_pages.add(prov.page_no)
+                    diagnostics.append(diagnostic("phantom_text_filtered"))
+                continue
             geometry = bbox(coordinates, width, height)
             lo, hi = prov.charspan
             if not 0 <= lo < hi <= len(text):
@@ -250,13 +262,24 @@ def _parse(source: bytes, envelope: Envelope, model_root: Path = ROOT / "models"
     if structured:
         from ...structure.qualification import verify
         verify()
-    with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
-        with open_pdf(source, job["limits"]["maxPages"]) as document:
-            metadata = preflight(document)
-            try:
-                engine = converter(model_root, job["limits"]["wallSeconds"])
-                converted = engine.convert(DocumentStream(name="source.pdf", stream=BytesIO(source)),
-                                           raises_on_error=False, max_num_pages=job["limits"]["maxPages"])
-            except (AttributeError, TypeError, ValueError, ImportError):
-                raise Refusal("docling_api_incompatible") from None
-            return map_document(converted.document, document, metadata, job, structured=structured)
+    max_pages = job["limits"]["maxPages"]
+    if isinstance(max_pages, bool) or not isinstance(max_pages, int) or max_pages < 1 or max_pages > MAX_DOCLING_PAGES_CEILING:
+        raise Refusal("page_limit")
+    memory_limit = int(job["limits"]["memoryBytes"])
+    with docling_resource_caps(max_pages, memory_limit) as check_memory:
+        with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
+            with open_pdf(source, max_pages) as document:
+                metadata = preflight(document)
+                check_memory()
+                try:
+                    engine = converter(model_root, job["limits"]["wallSeconds"])
+                    check_memory()
+                    converted = engine.convert(DocumentStream(name="source.pdf", stream=BytesIO(source)),
+                                               raises_on_error=False, max_num_pages=max_pages)
+                    check_memory()
+                except (AttributeError, TypeError, ValueError, ImportError):
+                    raise Refusal("docling_api_incompatible") from None
+                doc_pages = getattr(converted.document, "pages", None)
+                if doc_pages is not None and len(doc_pages) > max_pages:
+                    raise Refusal("page_limit")
+                return map_document(converted.document, document, metadata, job, structured=structured)

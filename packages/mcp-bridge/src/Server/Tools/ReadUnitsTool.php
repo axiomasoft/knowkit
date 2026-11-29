@@ -6,21 +6,30 @@ namespace KnowKit\Bridge\Mcp\Server\Tools;
 use KnowKit\Bridge\Mcp\Server\AuthenticatedMcpContext;
 use KnowKit\Bridge\Mcp\Server\McpBackend;
 use KnowKit\Bridge\Mcp\Server\McpTool;
+use KnowKit\Bridge\Mcp\Server\McpToolAuthorization;
+use KnowKit\Contracts\EvidenceAclChecker;
 use KnowKit\Domain\DocumentRevisionId;
 use KnowKit\Domain\DomainFailure;
+use KnowKit\Domain\Layers\ResolutionTier;
 use KnowKit\Domain\Operation;
 use KnowKit\Domain\Outcome;
 use KnowKit\Domain\ResourceRef;
 use KnowKit\Port\AccessPolicy;
 
-final readonly class ReadUnitsTool implements McpTool
+final readonly class ReadUnitsTool implements McpTool, McpToolAuthorization
 {
     private const ULID_PATTERN = '^[0-7][0-9A-HJKMNP-TV-Z]{25}$';
 
     public function __construct(
         private McpBackend $backend,
         private ?AccessPolicy $accessPolicy = null,
+        private ?EvidenceAclChecker $aclChecker = null,
     ) {
+    }
+
+    public function isPermitted(AuthenticatedMcpContext $context): bool
+    {
+        return $context->disclosureMode->allowsDirectRead();
     }
 
     public function name(): string
@@ -79,6 +88,7 @@ final readonly class ReadUnitsTool implements McpTool
         );
         $receipt->requireAuthorized($context->scope, Operation::Disclose, $resource);
         $receipt->requireDirectRead();
+        $this->aclChecker?->assertPermitted($context->scope, $resource, Operation::Disclose, ResolutionTier::R3Verbatim);
 
         return $this->backend->readUnits($context, $revisionId, $unitIds);
     }

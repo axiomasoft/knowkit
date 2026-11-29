@@ -4,9 +4,9 @@
   "type": "library",
   "license": "proprietary",
   "require": {
-    "php": ">=8.3",
-    "knowkit/context-compilers": "dev-main",
-    "knowkit/core": "dev-main",
+    "php": ">=8.4 <8.7",
+    "knowkit/context-compilers": "^0.1",
+    "knowkit/core": "^0.1",
     "psr/http-client": "^1.0",
     "psr/http-factory": "^1.1"
   },
@@ -21,7 +21,7 @@
       "options": {
         "symlink": false,
         "versions": {
-          "knowkit/context-compilers": "dev-main"
+          "knowkit/context-compilers": "0.1.0"
         }
       }
     },
@@ -31,7 +31,7 @@
       "options": {
         "symlink": false,
         "versions": {
-          "knowkit/core": "dev-main"
+          "knowkit/core": "0.1.0"
         }
       }
     }
@@ -43,10 +43,7 @@
   },
   "config": {
     "allow-plugins": false,
-    "sort-packages": true,
-    "platform": {
-      "php": "8.3.0"
-    }
+    "sort-packages": true
   },
   "archive": {
     "exclude": [

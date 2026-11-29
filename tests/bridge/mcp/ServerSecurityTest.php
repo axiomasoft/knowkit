@@ -82,7 +82,12 @@ final class ServerSecurityTest extends TestCase
                     'tenantId' => self::FOREIGN_TENANT_ID,
                 ],
             ],
-        ], ['authorization' => 'Bearer valid']);
+        ], [
+            'authorization' => 'Bearer valid',
+            'mcp-protocol-version' => '2026-07-28',
+            'mcp-method' => 'tools/call',
+            'mcp-name' => 'knowkit.search_layered',
+        ]);
 
         self::assertSame(-32602, $response['error']['code']);
         self::assertSame('unknown_field', $response['error']['message']);
@@ -93,7 +98,7 @@ final class ServerSecurityTest extends TestCase
     public function testRejectsVerbatimReadUnitsAndCitationResourceUnderDerivedOnly(): void
     {
         $server = $this->createServer(DisclosureMode::DerivedOnly);
-        $headers = ['authorization' => 'Bearer valid'];
+        $headers = ['authorization' => 'Bearer valid', 'mcp-protocol-version' => '2026-07-28'];
 
         $readUnitsResp = $server->handle([
             'jsonrpc' => '2.0',
@@ -106,7 +111,7 @@ final class ServerSecurityTest extends TestCase
                     'unitIds' => ['unit-1'],
                 ],
             ],
-        ], $headers);
+        ], $headers + ['mcp-method' => 'tools/call', 'mcp-name' => 'knowkit.read_units']);
 
         self::assertSame(-32003, $readUnitsResp['error']['code']);
         self::assertSame('verbatim_disclosure_forbidden', $readUnitsResp['error']['message']);
@@ -123,7 +128,7 @@ final class ServerSecurityTest extends TestCase
                     'resolutionTier' => 'R3',
                 ],
             ],
-        ], $headers);
+        ], $headers + ['mcp-method' => 'tools/call', 'mcp-name' => 'knowkit.disclose_evidence']);
         self::assertSame(-32003, $discloseR3Resp['error']['code']);
         self::assertSame('verbatim_disclosure_forbidden', $discloseR3Resp['error']['message']);
 
@@ -134,7 +139,7 @@ final class ServerSecurityTest extends TestCase
             'params' => [
                 'uri' => 'knowkit://support_faq/' . self::KB_ID . '/citation/' . self::CITATION_ID,
             ],
-        ], $headers);
+        ], $headers + ['mcp-method' => 'resources/read']);
         self::assertSame(-32003, $citationResourceResp['error']['code']);
         self::assertSame('verbatim_disclosure_forbidden', $citationResourceResp['error']['message']);
     }
@@ -147,7 +152,11 @@ final class ServerSecurityTest extends TestCase
             'id' => 'req-unauth',
             'method' => 'tools/call',
             'params' => ['name' => 'knowkit.search_layered', 'arguments' => ['tenantId' => 'bad']],
-        ], []);
+        ], [
+            'mcp-protocol-version' => '2026-07-28',
+            'mcp-method' => 'tools/call',
+            'mcp-name' => 'knowkit.search_layered',
+        ]);
         self::assertSame(-32003, $unauthResp['error']['code']);
         self::assertSame('unauthenticated', $unauthResp['error']['message']);
 
@@ -172,7 +181,12 @@ final class ServerSecurityTest extends TestCase
                 'name' => 'knowkit.disclose_evidence',
                 'arguments' => ['selectionToken' => str_repeat('a', 64), 'resolutionTier' => 'R1'],
             ],
-        ], ['authorization' => 'Bearer valid']);
+        ], [
+            'authorization' => 'Bearer valid',
+            'mcp-protocol-version' => '2026-07-28',
+            'mcp-method' => 'tools/call',
+            'mcp-name' => 'knowkit.disclose_evidence',
+        ]);
         self::assertSame(-32003, $policyResp['error']['code']);
         self::assertSame('policy_denied', $policyResp['error']['message']);
     }
@@ -251,7 +265,14 @@ final class ServerSecurityTest extends TestCase
         ];
 
         foreach ($requests as $label => $request) {
-            $resp = $server->handle($request, $headers);
+            $reqHeaders = $headers + [
+                'mcp-protocol-version' => '2026-07-28',
+                'mcp-method' => $request['method'],
+            ];
+            if ($request['method'] === 'tools/call') {
+                $reqHeaders['mcp-name'] = $request['params']['name'];
+            }
+            $resp = $server->handle($request, $reqHeaders);
             self::assertSame(-32003, $resp['error']['code'], $label);
             self::assertSame('policy_denied', $resp['error']['message'], $label);
             self::assertSame('denied', $resp['error']['data']['outcome'], $label);
@@ -270,7 +291,7 @@ final class ServerSecurityTest extends TestCase
             'params' => [
                 'uri' => 'knowkit://enterprise_kb/' . self::KB_ID . '/outline/' . self::REVISION_ID,
             ],
-        ], $headers);
+        ], $headers + ['mcp-protocol-version' => '2026-07-28', 'mcp-method' => 'resources/read']);
         self::assertSame(-32003, $crossInstance['error']['code']);
         self::assertSame('scope_mismatch', $crossInstance['error']['message']);
 
@@ -279,7 +300,7 @@ final class ServerSecurityTest extends TestCase
             'id' => 'req-cross-prompt',
             'method' => 'prompts/get',
             'params' => ['name' => 'knowkit.directive.' . self::DIRECTIVE_ID . '.v1'],
-        ], $headers);
+        ], $headers + ['mcp-protocol-version' => '2026-07-28', 'mcp-method' => 'prompts/get']);
         self::assertSame(-32003, $crossTenantPrompt['error']['code']);
         self::assertSame('prompt_not_found', $crossTenantPrompt['error']['message']);
     }

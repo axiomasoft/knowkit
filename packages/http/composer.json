@@ -4,15 +4,15 @@
   "type": "library",
   "license": "proprietary",
   "require": {
-    "php": ">=8.3",
-    "knowkit/core": "dev-main"
+    "php": ">=8.4 <8.7",
+    "knowkit/core": "^0.1"
   },
   "require-dev": {
     "phpunit/phpunit": "^11.5"
   },
-  "repositories": [{"type": "path", "url": "../core", "options": {"symlink": false, "versions": {"knowkit/core": "dev-main"}}}],
+  "repositories": [{"type": "path", "url": "../core", "options": {"symlink": false, "versions": {"knowkit/core": "0.1.0"}}}],
   "autoload": {"psr-4": {"KnowKit\\Http\\": "src/"}},
-  "config": {"allow-plugins": false, "sort-packages": true, "platform": {"php": "8.3.0"}},
+  "config": {"allow-plugins": false, "sort-packages": true},
   "minimum-stability": "stable",
   "prefer-stable": true
 }

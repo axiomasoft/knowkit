@@ -6,6 +6,7 @@ namespace KnowKit\Bridge\Mcp\Server\Tools;
 use KnowKit\Bridge\Mcp\Server\AuthenticatedMcpContext;
 use KnowKit\Bridge\Mcp\Server\McpBackend;
 use KnowKit\Bridge\Mcp\Server\McpTool;
+use KnowKit\Contracts\EvidenceAclChecker;
 use KnowKit\Domain\DomainFailure;
 use KnowKit\Domain\Layers\ResolutionTier;
 use KnowKit\Domain\Operation;
@@ -18,6 +19,7 @@ final readonly class DiscloseEvidenceTool implements McpTool
     public function __construct(
         private McpBackend $backend,
         private ?AccessPolicy $accessPolicy = null,
+        private ?EvidenceAclChecker $aclChecker = null,
     ) {
     }
 
@@ -81,7 +83,21 @@ final readonly class DiscloseEvidenceTool implements McpTool
         );
         $receipt->requireAuthorized($context->scope, Operation::Disclose, $resource);
         $receipt->requireTier($tier);
+        $this->aclChecker?->assertPermitted($context->scope, $resource, Operation::Disclose, $tier);
 
-        return $this->backend->discloseEvidence($context, $selectionToken, $tier, $maxFragments);
+        $disclosed = $this->backend->discloseEvidence($context, $selectionToken, $tier, $maxFragments);
+        if ($this->aclChecker === null || !isset($disclosed['fragments']) || !is_array($disclosed['fragments'])) {
+            return $disclosed;
+        }
+
+        $filtered = [];
+        foreach ($disclosed['fragments'] as $fragment) {
+            if (is_array($fragment) && $this->aclChecker->permitsFragment($context->scope, $fragment, $tier)) {
+                $filtered[] = $fragment;
+            }
+        }
+        $disclosed['fragments'] = $filtered;
+
+        return $disclosed;
     }
 }
