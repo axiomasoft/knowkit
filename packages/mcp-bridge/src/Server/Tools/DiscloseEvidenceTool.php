@@ -7,6 +7,8 @@ use KnowKit\Bridge\Mcp\Server\AuthenticatedMcpContext;
 use KnowKit\Bridge\Mcp\Server\EvidenceDocumentAuthorizer;
 use KnowKit\Bridge\Mcp\Server\McpBackend;
 use KnowKit\Bridge\Mcp\Server\McpTool;
+use KnowKit\Bridge\Mcp\Server\McpValidationException;
+use KnowKit\Bridge\Mcp\Server\StatelessMcpServer;
 use KnowKit\Contracts\EvidenceAclChecker;
 use KnowKit\Domain\DomainFailure;
 use KnowKit\Domain\Layers\ResolutionTier;
@@ -98,6 +100,13 @@ final readonly class DiscloseEvidenceTool implements McpTool
         if (!isset($disclosed['fragments']) || !is_array($disclosed['fragments']) || !array_is_list($disclosed['fragments'])) {
             throw new DomainFailure(Outcome::Denied, 'invalid_evidence_envelope');
         }
+        $response = ['selectionToken' => $selectionToken, 'tier' => $tier->value, 'fragments' => []];
+        if (isset($disclosed['resultType'])) {
+            if (!in_array($disclosed['resultType'], StatelessMcpServer::MRTR_RESULT_TYPES, true)) {
+                throw new McpValidationException('invalid_result_type');
+            }
+            $response['resultType'] = $disclosed['resultType'];
+        }
 
         /** @var array<int, list<ResourceRef>> $fragmentRefs */
         $fragmentRefs = [];
@@ -118,8 +127,7 @@ final readonly class DiscloseEvidenceTool implements McpTool
         }
 
         if ($uniqueRefs === []) {
-            $disclosed['fragments'] = [];
-            return $disclosed;
+            return $response;
         }
 
         $decisions = EvidenceDocumentAuthorizer::decideBatch(
@@ -131,7 +139,6 @@ final readonly class DiscloseEvidenceTool implements McpTool
             $this->aclChecker,
         );
 
-        $filtered = [];
         foreach ($disclosed['fragments'] as $index => $fragment) {
             if (!isset($fragmentRefs[$index]) || !is_array($fragment)) {
                 continue;
@@ -144,11 +151,10 @@ final readonly class DiscloseEvidenceTool implements McpTool
                 }
             }
             if ($permitted) {
-                $filtered[] = $fragment;
+                $response['fragments'][] = $fragment;
             }
         }
-        $disclosed['fragments'] = $filtered;
 
-        return $disclosed;
+        return $response;
     }
 }

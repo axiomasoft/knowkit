@@ -206,14 +206,25 @@ final class ServerProtocolTest extends TestCase
         ], $headers + ['mcp-method' => 'prompts/list']);
         $promptName = $promptsList['result']['prompts'][0]['name'];
 
-        $promptGet = $server->handle([
+        $promptRequest = [
             'jsonrpc' => '2.0',
             'id' => 'p2',
             'method' => 'prompts/get',
             'params' => ['name' => $promptName],
-        ], $headers + ['mcp-method' => 'prompts/get']);
+        ];
+        $promptGet = $server->handle($promptRequest, $headers + ['mcp-method' => 'prompts/get']);
         self::assertSame('trusted_directive', $promptGet['result']['meta']['trustTier']);
         self::assertSame(14, $promptGet['result']['meta']['lockedRules']['refund.max_days']);
+
+        foreach (StatelessMcpServer::SUPPORTED_PROTOCOL_VERSIONS as $version) {
+            $promptHeaders = array_replace($headers, [
+                'mcp-protocol-version' => $version,
+                'mcp-method' => 'prompts/get',
+            ]);
+            self::assertSame($promptGet, $server->handle($promptRequest, $promptHeaders + ['mcp-name' => $promptName]));
+            $mismatch = $server->handle($promptRequest, $promptHeaders + ['mcp-name' => 'other-prompt']);
+            self::assertSame('mcp_name_mismatch', $mismatch['error']['message']);
+        }
     }
 
     private function createServer(DisclosureMode $mode = DisclosureMode::VerbatimAllowed): StatelessMcpServer

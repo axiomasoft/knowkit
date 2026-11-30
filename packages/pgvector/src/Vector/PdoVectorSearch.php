@@ -31,6 +31,9 @@ final readonly class PdoVectorSearch
         VectorPayload $vector,
         string $storageFormat = 'float32',
     ): SearchResult {
+        $hnswRequested = $this->policy->mode !== 'exact';
+        $useHnsw = $hnswRequested && $this->usesPersistentHnsw($vector, $storageFormat);
+
         $this->db->execute("SELECT pg_catalog.set_config('hnsw.iterative_scan', ?, true)", [$this->policy->iterativeScan]);
         $this->db->execute("SELECT pg_catalog.set_config('hnsw.max_scan_tuples', ?, true)", [(string) $this->policy->maxScanTuples]);
 
@@ -42,11 +45,8 @@ final readonly class PdoVectorSearch
         // The exact pass already visits the authorized corpus. Count before LIMIT
         // in that statement instead of repeating all membership/lifecycle joins.
         $count = (int) ($exact[0]['permitted_count'] ?? 0);
-        if ($this->policy->mode === 'exact' || $count === 0) {
-            return $this->result($scope, $view, $exact, $count, null, false);
-        }
-        if (!$this->usesPersistentHnsw($vector, $storageFormat)) {
-            return $this->result($scope, $view, $exact, $count, null, false);
+        if (!$useHnsw || $count === 0) {
+            return $this->result($scope, $view, $exact, $count, null, $hnswRequested && !$useHnsw);
         }
         $ann = $this->persistentAnn($values, $vector, $k, $storageFormat);
         $recall = $this->policy->recall(array_column($exact, 'chunk_id'), array_column($ann, 'chunk_id'));
@@ -64,6 +64,9 @@ final readonly class PdoVectorSearch
                     D\Outcome::Incompatible,
                     $compressed ? 'persistent_hnsw_requires_1024_dimensions' : 'persistent_hnsw_requires_compressed_format',
                 );
+            }
+            if ($this->policy->fallback === 'reject') {
+                throw new D\DomainFailure(D\Outcome::Incompatible, 'authorized_hnsw_unavailable');
             }
 
             return false;

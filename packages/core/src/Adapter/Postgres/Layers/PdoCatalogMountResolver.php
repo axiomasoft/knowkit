@@ -75,18 +75,12 @@ final readonly class PdoCatalogMountResolver implements CatalogMountResolver
             throw new DomainFailure(Outcome::Denied, 'catalog_mount_denied');
         }
 
+        if ($mount->privateTenant && !$mount->catalogTenantId->equals($callerTenantId)) {
+            throw new DomainFailure(Outcome::Denied, 'private_catalog_tenant_mismatch');
+        }
         $live = $this->resolveMount($callerTenantId, $mount->mountId);
-        if (!$mount->privateTenant) {
-            if ($live === null || !$this->mountsMatch($live, $mount)) {
-                throw new DomainFailure(Outcome::Denied, 'catalog_mount_denied');
-            }
-        } else {
-            if (!$mount->catalogTenantId->equals($callerTenantId)) {
-                throw new DomainFailure(Outcome::Denied, 'private_catalog_tenant_mismatch');
-            }
-            if ($live !== null && !$this->mountsMatch($live, $mount)) {
-                throw new DomainFailure(Outcome::Denied, 'catalog_mount_denied');
-            }
+        if ($live === null || !$this->mountsMatch($live, $mount)) {
+            throw new DomainFailure(Outcome::Denied, 'catalog_mount_denied');
         }
 
         $connection = $this->catalogConnectionResolver !== null

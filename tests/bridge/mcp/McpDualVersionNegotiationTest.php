@@ -167,6 +167,10 @@ final class McpDualVersionNegotiationTest extends TestCase
                 ['jsonrpc' => '2.0', 'id' => 'e9', 'method' => 'initialize', 'params' => ['protocolVersion' => '2025-11-25']],
                 ['Authorization' => 'Bearer valid', 'MCP-Protocol-Version' => '2026-07-28', 'Mcp-Method' => 'initialize'],
             ],
+            'initialize null params.protocolVersion despite valid header' => [
+                ['jsonrpc' => '2.0', 'id' => 'e-null', 'method' => 'initialize', 'params' => ['protocolVersion' => null]],
+                ['Authorization' => 'Bearer valid', 'MCP-Protocol-Version' => '2026-07-28', 'Mcp-Method' => 'initialize'],
+            ],
             'stray Mcp-Name on tools/list 2026-07-28' => [
                 ['jsonrpc' => '2.0', 'id' => 'e10', 'method' => 'tools/list', 'params' => []],
                 ['Authorization' => 'Bearer valid', 'MCP-Protocol-Version' => '2026-07-28', 'Mcp-Method' => 'tools/list', 'Mcp-Name' => 'knowkit.search_layered'],
@@ -468,6 +472,8 @@ final class McpDualVersionNegotiationTest extends TestCase
             public function discloseEvidence(AuthenticatedMcpContext $context, string $selectionToken, ResolutionTier $tier, int $maxFragments): array
             {
                 return [
+                    'selectionToken' => 'backend-secret-token',
+                    'tier' => 'R3',
                     'fragments' => [
                         ['alias' => '[#1]', 'text' => 'missing-source-ref'],
                         ['alias' => '[#2]', 'sourceId' => 'not-a-ulid', 'text' => 'invalid-source-ref'],
@@ -492,7 +498,12 @@ final class McpDualVersionNegotiationTest extends TestCase
                 'arguments' => ['selectionToken' => str_repeat('a', 64), 'resolutionTier' => 'R2'],
             ],
         ], $headers);
-        self::assertSame([], $filtered['result']['structuredContent']['fragments']);
+        self::assertSame([
+            'selectionToken' => str_repeat('a', 64),
+            'tier' => 'R2',
+            'fragments' => [],
+        ], $filtered['result']['structuredContent']);
+        self::assertStringNotContainsString('backend-secret-token', $filtered['result']['content'][0]['text']);
         self::assertSame(0, $batchCalls, 'Must not perform extra batch checks when no valid fragment refs exist');
     }
 
@@ -504,14 +515,17 @@ final class McpDualVersionNegotiationTest extends TestCase
 
         // 1. Pre-read resolver blocks revoked citation before backend reads verbatim text
         $preReadCalls = 0;
-        $resolvingBackend = new class(self::REVOKED_SOURCE_ID, $preReadCalls) implements McpBackend, CitationDocumentResolver {
+        $resolvingBackend = new class(self::ALLOWED_SOURCE_ID, self::REVOKED_SOURCE_ID, $preReadCalls, $revoked) implements McpBackend, CitationDocumentResolver {
             public function __construct(
+                private readonly string $allowedSourceId,
                 private readonly string $revokedSourceId,
                 private int &$readCalls,
+                private bool &$revoked,
             ) {}
             public function resolveCitationDocuments(AuthenticatedMcpContext $context, string $kb, string $citationId): array
             {
-                return [new ResourceRef($context->scope->tenantId, 'source', new SourceId($this->revokedSourceId))];
+                $sourceId = $citationId === 'revoked' ? $this->revokedSourceId : $this->allowedSourceId;
+                return [new ResourceRef($context->scope->tenantId, 'source', new SourceId($sourceId))];
             }
             public function navigateOutline(AuthenticatedMcpContext $context, string $revisionId, int $maxDepth, int $limit): array { return []; }
             public function searchLayered(AuthenticatedMcpContext $context, string $query, ?string $stackId, int $topK): array { return ['selectionToken' => str_repeat('a', 64), 'candidatesMeta' => []]; }
@@ -524,7 +538,8 @@ final class McpDualVersionNegotiationTest extends TestCase
             public function readCitationResource(AuthenticatedMcpContext $context, string $kb, string $citationId): array
             {
                 ++$this->readCalls;
-                return ['uri' => 'u', 'mimeType' => 'application/json', 'text' => '{"sourceId":"' . $this->revokedSourceId . '"}'];
+                $this->revoked = true;
+                return ['uri' => 'u', 'mimeType' => 'application/json', 'text' => '{"verbatim":"secret"}'];
             }
         };
 
@@ -540,10 +555,20 @@ final class McpDualVersionNegotiationTest extends TestCase
             'mcp-protocol-version' => '2026-07-28',
             'mcp-method' => 'resources/read',
         ];
-        $preDenied = $serverPre->handle($citationReq, $headers);
+        $preDenied = $serverPre->handle(array_replace($citationReq, [
+            'params' => ['uri' => 'knowkit://support_faq/' . self::KB_ID . '/citation/revoked'],
+        ]), $headers);
         self::assertSame(-32003, $preDenied['error']['code']);
         self::assertSame('document_acl_denied', $preDenied['error']['message']);
         self::assertSame(0, $preReadCalls);
+
+        $callsBeforeRead = $batchCalls;
+        $revokedDuringRead = $serverPre->handle($citationReq, $headers);
+        self::assertSame(1, $preReadCalls);
+        self::assertSame($callsBeforeRead + 2, $batchCalls);
+        self::assertSame('document_acl_denied', $revokedDuringRead['error']['message']);
+        self::assertArrayNotHasKey('result', $revokedDuringRead);
+        $revoked = false;
 
         // 2. Post-read fallback on default dummyBackend: denied citation JSON vs allowed citation ID vs unverifiable payload
         $serverPost = $this->createServer(DisclosureMode::VerbatimAllowed, aclChecker: $aclChecker);

@@ -137,8 +137,6 @@ final readonly class ResourceTemplateHandler
         $preResolved = $this->backend instanceof CitationDocumentResolver
             ? $this->backend->resolveCitationDocuments($context, $kb, $citationId)
             : [];
-        /** @var array<string, true> $verifiedKeys */
-        $verifiedKeys = [];
         if ($preResolved !== []) {
             EvidenceDocumentAuthorizer::assertAllPermitted(
                 $context->scope,
@@ -148,46 +146,30 @@ final readonly class ResourceTemplateHandler
                 $accessPolicy,
                 $aclChecker,
             );
-            foreach ($preResolved as $ref) {
-                $verifiedKeys[$ref->key()] = true;
-            }
         }
 
         $payload = $this->backend->readCitationResource($context, $kb, $citationId);
-        $postRefs = EvidenceDocumentAuthorizer::extractDocumentRefs($context->scope, $payload);
+        $documentRefs = array_merge($preResolved, EvidenceDocumentAuthorizer::extractDocumentRefs($context->scope, $payload));
         $decoded = json_decode($payload['text'], true);
         if (is_array($decoded)) {
-            $postRefs = array_merge(
-                $postRefs,
+            $documentRefs = array_merge(
+                $documentRefs,
                 EvidenceDocumentAuthorizer::extractDocumentRefs($context->scope, $decoded),
             );
         }
 
-        /** @var array<string, ResourceRef> $unverifiedRefs */
-        $unverifiedRefs = [];
-        $foundAnyRef = $verifiedKeys !== [];
-        foreach ($postRefs as $ref) {
-            $foundAnyRef = true;
-            $key = $ref->key();
-            if (!isset($verifiedKeys[$key])) {
-                $unverifiedRefs[$key] = $ref;
-            }
-        }
-
-        if (!$foundAnyRef) {
+        if ($documentRefs === []) {
             throw new DomainFailure(Outcome::Denied, 'citation_document_unverifiable');
         }
 
-        if ($unverifiedRefs !== []) {
-            EvidenceDocumentAuthorizer::assertAllPermitted(
-                $context->scope,
-                array_values($unverifiedRefs),
-                $operation,
-                $tier,
-                $accessPolicy,
-                $aclChecker,
-            );
-        }
+        EvidenceDocumentAuthorizer::assertAllPermitted(
+            $context->scope,
+            $documentRefs,
+            $operation,
+            $tier,
+            $accessPolicy,
+            $aclChecker,
+        );
 
         return $payload;
     }

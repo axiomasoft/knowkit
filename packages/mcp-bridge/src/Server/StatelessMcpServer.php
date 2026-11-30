@@ -188,7 +188,7 @@ final readonly class StatelessMcpServer
             ], -32020);
         }
 
-        if ($method === 'initialize' && array_key_exists('protocolVersion', $params) && $params['protocolVersion'] !== null) {
+        if ($method === 'initialize' && array_key_exists('protocolVersion', $params)) {
             $requested = $params['protocolVersion'];
             if (!is_string($requested) || !in_array($requested, self::SUPPORTED_PROTOCOL_VERSIONS, true)) {
                 throw new McpValidationException('unsupported_protocol_version', [
@@ -250,21 +250,15 @@ final readonly class StatelessMcpServer
      */
     private function assertMcpNameHeader(string $method, array $params, ?string $headerName, bool $requiredForToolCall): void
     {
-        if ($method !== 'tools/call') {
-            if ($headerName !== null) {
-                throw new McpValidationException('mcp_name_mismatch', [
-                    'knowkitCode' => 'mcp_name_mismatch',
-                    'header' => 'Mcp-Name',
-                    'expected' => null,
-                    'actual' => $headerName,
-                    'httpStatus' => 400,
-                ], -32020);
-            }
+        $toolCall = $method === 'tools/call';
+        if (!$toolCall && $headerName === null) {
             return;
         }
 
-        $bodyName = $params['name'] ?? null;
-        if (!is_string($bodyName) || $bodyName === '' || ($requiredForToolCall && $headerName === null) || ($headerName !== null && $headerName !== $bodyName)) {
+        $bodyName = ($toolCall || $method === 'prompts/get') ? ($params['name'] ?? null) : null;
+        if (!is_string($bodyName) || $bodyName === ''
+            || ($requiredForToolCall && $toolCall && $headerName === null)
+            || ($headerName !== null && $headerName !== $bodyName)) {
             throw new McpValidationException('mcp_name_mismatch', [
                 'knowkitCode' => 'mcp_name_mismatch',
                 'header' => 'Mcp-Name',

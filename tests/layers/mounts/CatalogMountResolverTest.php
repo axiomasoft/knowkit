@@ -24,6 +24,7 @@ use KnowKit\Domain\SnapshotId;
 use KnowKit\Domain\SnapshotRef;
 use KnowKit\Domain\TenantId;
 use KnowKit\Domain\Ulid;
+use KnowKit\Port\CatalogMountStore;
 use KnowKit\Tests\Storage\Catalog\CatalogFixture;
 use Packman\Attributes\Spi;
 use Packman\Attributes\SpiKind;
@@ -33,6 +34,47 @@ use PHPUnit\Framework\TestCase;
 #[Group('layers:mounts')]
 final class CatalogMountResolverTest extends TestCase
 {
+    public function testPrivateConnectionRequiresMatchingActiveMount(): void
+    {
+        $tenantId = new TenantId(CatalogFixture::id(1));
+        $mountId = new Ulid(CatalogFixture::id(904));
+        $snapshot = new SnapshotRef(
+            $tenantId,
+            new KbId(CatalogFixture::id(100)),
+            new SnapshotId(CatalogFixture::id(204)),
+            new Fingerprint(str_repeat('f', 64)),
+        );
+        $mode = DisclosureMode::VerbatimAllowed;
+        $mount = new CatalogMountRef(
+            $mountId,
+            $tenantId,
+            $tenantId,
+            $snapshot,
+            $mode,
+            true,
+            CatalogMountRef::grantDigest($mountId, $tenantId, $tenantId, $snapshot, $mode),
+            privateTenant: true,
+        );
+
+        $role = $this->createStub(\PDOStatement::class);
+        $role->method('fetchColumn')->willReturn(false);
+        $pdo = $this->createStub(\PDO::class);
+        $pdo->method('getAttribute')->willReturn('pgsql');
+        $pdo->method('query')->willReturn($role);
+        $connection = new Connection($pdo, 'private_catalog');
+        $store = $this->createStub(CatalogMountStore::class);
+        $store->method('listActiveMounts')->willReturnOnConsecutiveCalls([$mount], []);
+        $resolver = new PdoCatalogMountResolver($store, privateTenantConnection: $connection);
+
+        $resolved = $resolver->resolveCatalogConnection($tenantId, $mount);
+        self::assertSame($pdo, $resolved?->pdo);
+        self::assertSame('private_catalog', $resolved?->schema);
+
+        $this->expectException(DomainFailure::class);
+        $this->expectExceptionMessage('catalog_mount_denied');
+        $resolver->resolveCatalogConnection($tenantId, $mount);
+    }
+
     public function testCatalogMountResolverSpiAttributeAndTwoDbIsolation(): void
     {
         $attrs = (new \ReflectionClass(CatalogMountResolver::class))->getAttributes(Spi::class);
@@ -241,11 +283,13 @@ final class CatalogMountResolverTest extends TestCase
                     mountGrantDigest: CatalogMountRef::grantDigest(new Ulid(CatalogFixture::id(904)), $scope->tenantId, $scope->tenantId, $ownSnapshotRef, DisclosureMode::VerbatimAllowed),
                     privateTenant: true,
                 );
-                $resolvedPrivate = $resolver->resolveCatalogConnection($scope->tenantId, $ownPrivateMount);
-                self::assertInstanceOf(CatalogConnection::class, $resolvedPrivate);
-                self::assertSame($privateConn->pdo, $resolvedPrivate->pdo);
-                self::assertSame($privateConn->schema, $resolvedPrivate->schema);
-                self::assertSame($privateDbName, (string) $resolvedPrivate->pdo->query('SELECT current_database()')->fetchColumn());
+                try {
+                    $resolver->resolveCatalogConnection($scope->tenantId, $ownPrivateMount);
+                    self::fail('Expected catalog_mount_denied for an unregistered private mount');
+                } catch (DomainFailure $e) {
+                    self::assertSame(Outcome::Denied, $e->outcome);
+                    self::assertSame('catalog_mount_denied', $e->errorCode);
+                }
 
                 // Revoking the shared mount invalidates previously held CatalogMountRef handles.
                 $store->revokeMount($scope, $mountId);

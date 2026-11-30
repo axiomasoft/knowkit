@@ -138,6 +138,13 @@ final class SearchTest extends TestCase
                 ->searchWithDiagnostics($f->scope(), new D\Query('question'), 2, Fixture::space());
             self::assertNull($nonPersistent->annRecall);
             self::assertSame('exact', $nonPersistent->effectiveMode);
+            self::assertTrue($nonPersistent->fallbackUsed);
+            LexicalFixture::failure(
+                fn () => $f->index(policy: new SearchPolicy('authorized-hnsw', fallback: 'reject'))
+                    ->searchWithDiagnostics($f->scope(), new D\Query('question'), 2, Fixture::space()),
+                'authorized_hnsw_unavailable',
+                D\Outcome::Incompatible,
+            );
             self::assertSame(
                 0,
                 (int) $db->execute("SELECT count(*) FROM pg_tables WHERE schemaname LIKE 'pg_temp_%' AND tablename LIKE 'kk_authorized_%'")->fetchColumn(),
