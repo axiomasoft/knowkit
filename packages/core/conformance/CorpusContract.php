@@ -224,16 +224,20 @@ final class CorpusContract extends AdapterContract
                     $expectedScopes[] = $scope;
                 }
                 $stored = $rig->observe('artifacts');
-                self::check(is_array($stored) && count($stored) === count($expected),'cross_project_cache_collision');
+                $storedList = is_array($stored) ? $stored : [];
+                self::check(is_array($stored) && count($storedList) === count($expected),'cross_project_cache_collision');
                 foreach ($expected as $index => $expectedPacket) {
-                    $packet = $stored[$index];
+                    $packet = $storedList[$index] ?? null;
+                    $usage = is_array($packet) ? ($packet['usage'] ?? null) : null;
                     $selection = $expectedPacket['selection'];
-                    self::check($packet == $expectedPacket
-                        && $packet['usage']->get('tenantId') === $selection->get('tenantId')
-                        && $packet['usage']->get('actorId') === $expectedScopes[$index]->actorId->value
-                        && $packet['usage']->get('purpose') === $expectedScopes[$index]->purpose
-                        && $packet['usage']->get('hostScopeHash') === $selection->get('hostScopeHash')
-                        && $packet['usage']->get('fragmentRefs')[0]->get('chunkRef') == $selection->get('candidateRefs')[0],
+                    self::check(is_array($packet)
+                        && $usage instanceof JsonObject
+                        && $packet == $expectedPacket
+                        && $usage->get('tenantId') === $selection->get('tenantId')
+                        && $usage->get('actorId') === $expectedScopes[$index]->actorId->value
+                        && $usage->get('purpose') === $expectedScopes[$index]->purpose
+                        && $usage->get('hostScopeHash') === $selection->get('hostScopeHash')
+                        && $usage->get('fragmentRefs')[0]->get('chunkRef') == $selection->get('candidateRefs')[0],
                         'cross_project_artifact_leak');
                 }
                 break;

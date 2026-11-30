@@ -212,6 +212,14 @@ final class PersistentHnswAndExtensionSchemaTest extends TestCase
                     : 'vector_documents_binary_hnsw_1024_idx';
                 self::assertStringContainsString($expectedIdx, $planJson);
                 self::assertStringNotContainsString('kk_authorized_', $planJson);
+                $extNamespace = $f->lexical->catalog->db->execute(
+                    "SELECT n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'vector'",
+                )->fetchColumn();
+                self::assertSame('ext', $extNamespace);
+                $publicHalfvecCount = (int) $f->lexical->catalog->db->execute(
+                    "SELECT count(*) FROM pg_type t JOIN pg_namespace n ON n.oid = t.typnamespace WHERE t.typname = 'halfvec' AND n.nspname = 'public'",
+                )->fetchColumn();
+                self::assertSame(0, $publicHalfvecCount);
             }, true, 'ext');
         }
         } finally {

@@ -12,7 +12,7 @@ use Packman\Attributes\Spi;
 use Packman\Attributes\SpiKind;
 
 /**
- * Upstream SPI for live ACL verification and fragment-level filtering before disclosure release.
+ * Upstream SPI for current live document-level batch ACL verification before evidence disclosure or citation release.
  */
 #[Spi(kind: SpiKind::Implement, since: '1.0')]
 interface EvidenceAclChecker
@@ -25,13 +25,19 @@ interface EvidenceAclChecker
     ): void;
 
     /**
-     * Evaluate live ACL eligibility for an individual disclosed fragment.
+     * Evaluate a current batch ACL decision for all referenced underlying document/source resources.
      *
-     * @param array<string, mixed> $fragment
+     * Implementations MUST return an associative map keyed by `$resource->key()` (`"{kind}:{id}"`)
+     * to bool (`true` only when currently permitted). Any resource omitted or mapped to `false`
+     * is denied fail-closed.
+     *
+     * @param non-empty-list<ResourceRef> $resources
+     * @return array<string, bool>
      */
-    public function permitsFragment(
+    public function decideBatch(
         Scope $scope,
-        array $fragment,
+        array $resources,
+        Operation $operation,
         ResolutionTier $tier,
-    ): bool;
+    ): array;
 }

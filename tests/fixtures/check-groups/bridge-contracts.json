@@ -109,7 +109,7 @@
   "components": {
     "composerLock": {
       "path": "packages/agentools-bridge/composer.lock",
-      "sha256": "11604d4b356ed825a5cd4cccdd979e530f77c5d881e8238c506f813c43aa88eb"
+      "sha256": "a4a57923a8b340e4f66988f853e73c8ab4cf7742b75b1ce732f0bd3710a32dba"
     },
     "phpFloor": "8.4",
     "sourceRevision": "2054acda51eb69eca1579c78900858c5ff3de01e",

@@ -39,14 +39,16 @@ final class PostgresTest extends TestCase
                 json_encode(array_column($verified,'source_version_id')),null,'[]','[]','gravity',false,json_encode($verified),1];
             $explain = json_decode($db->execute('EXPLAIN (ANALYZE,VERBOSE,FORMAT JSON) ' . SearchSql::select($db), $values)->fetchColumn(),true,512,JSON_THROW_ON_ERROR);
             self::assertSame('Limit', $explain[0]['Plan']['Node Type']);
-            self::assertSame(1,$explain[0]['Plan']['Actual Rows']);
+            $actualRows = $explain[0]['Plan']['Actual Rows'];
+            self::assertTrue($actualRows === 1 || $actualRows === 1.0, 'Expected Actual Rows === 1');
             $walk = function(array $node) use (&$walk): ?array {
                 if (($node['Subplan Name']??'')==='CTE permitted') { return $node; }
                 foreach ($node['Plans']??[] as $child) { $found=$walk($child); if ($found!==null) { return $found; } }
                 return null;
             };
             $permitted = $walk($explain[0]['Plan']); self::assertNotNull($permitted);
-            self::assertSame(2,$permitted['Actual Rows']);
+            $permittedRows = $permitted['Actual Rows'];
+            self::assertTrue($permittedRows === 2 || $permittedRows === 2.0, 'Expected permitted Actual Rows === 2');
             self::assertStringNotContainsString('ts_rank', json_encode($permitted));
             self::assertStringNotContainsString('"Node Type":"Limit"', json_encode($permitted));
             if (getenv('LEXICAL_PLAN_EVIDENCE') !== false) {

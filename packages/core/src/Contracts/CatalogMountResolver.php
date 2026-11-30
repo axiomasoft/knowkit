@@ -21,5 +21,5 @@ interface CatalogMountResolver
 
     public function resolveMount(TenantId $tenantId, Ulid $mountId): ?CatalogMountRef;
 
-    public function resolveCatalogConnection(TenantId $callerTenantId, CatalogMountRef $mount): ?\PDO;
+    public function resolveCatalogConnection(TenantId $callerTenantId, CatalogMountRef $mount): ?CatalogConnection;
 }

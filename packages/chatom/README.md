@@ -82,4 +82,4 @@ answer application with a synthetic host/ledger contract. The citation fixture
 also exercises the real PostgreSQL core reader. They are `fixture=true`,
 **HOST QUALIFICATION PENDING**. Installed host pipeline/tenant mapping and
 Chatom PostgreSQL 17/18 qualification belong to the separate host lane; these
-tests make no live provider or Edufy rollout claim.
+tests make no live provider or host rollout claim.

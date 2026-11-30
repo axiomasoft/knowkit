@@ -9,7 +9,7 @@ use KnowKit\Domain\DomainFailure;
 /**
  * Stateless MCP JSON-RPC 2.0 server adhering to primary revision `2026-07-28`
  * with bounded `2025-11-25` stateless `initialize` compatibility.
- * Rejects retired `2026-03-26` and unknown revisions or invalid header parity fail-closed.
+ * Rejects unsupported revisions or invalid header parity fail-closed.
  */
 final readonly class StatelessMcpServer
 {
@@ -179,33 +179,37 @@ final readonly class StatelessMcpServer
     private function assertRevisionAndHeaderMatrix(array $transportHeaders, string $method, array $params): string
     {
         $headerVersion = $this->readOptionalSingleHeader($transportHeaders, 'mcp-protocol-version');
-        if ($headerVersion !== null) {
-            if (!in_array($headerVersion, self::SUPPORTED_PROTOCOL_VERSIONS, true)) {
+        if ($headerVersion !== null && !in_array($headerVersion, self::SUPPORTED_PROTOCOL_VERSIONS, true)) {
+            throw new McpValidationException('unsupported_protocol_version', [
+                'knowkitCode' => 'unsupported_protocol_version',
+                'protocolVersion' => $headerVersion,
+                'supportedVersions' => self::SUPPORTED_PROTOCOL_VERSIONS,
+                'httpStatus' => 400,
+            ], -32020);
+        }
+
+        if ($method === 'initialize' && array_key_exists('protocolVersion', $params) && $params['protocolVersion'] !== null) {
+            $requested = $params['protocolVersion'];
+            if (!is_string($requested) || !in_array($requested, self::SUPPORTED_PROTOCOL_VERSIONS, true)) {
                 throw new McpValidationException('unsupported_protocol_version', [
                     'knowkitCode' => 'unsupported_protocol_version',
-                    'protocolVersion' => $headerVersion,
+                    'protocolVersion' => $requested,
                     'supportedVersions' => self::SUPPORTED_PROTOCOL_VERSIONS,
                     'httpStatus' => 400,
                 ], -32020);
             }
-            $protocolVersion = $headerVersion;
-        } elseif ($method === 'initialize') {
-            $requested = $params['protocolVersion'] ?? null;
-            if ($requested !== null) {
-                if (!is_string($requested) || !in_array($requested, self::SUPPORTED_PROTOCOL_VERSIONS, true)) {
-                    throw new McpValidationException('unsupported_protocol_version', [
-                        'knowkitCode' => 'unsupported_protocol_version',
-                        'protocolVersion' => $requested,
-                        'supportedVersions' => self::SUPPORTED_PROTOCOL_VERSIONS,
-                        'httpStatus' => 400,
-                    ], -32020);
-                }
-                $protocolVersion = $requested;
-            } else {
-                $protocolVersion = self::PRIMARY_PROTOCOL_VERSION;
+            if ($headerVersion !== null && $requested !== $headerVersion) {
+                throw new McpValidationException('protocol_version_mismatch', [
+                    'knowkitCode' => 'protocol_version_mismatch',
+                    'header' => 'MCP-Protocol-Version',
+                    'expected' => $headerVersion,
+                    'actual' => $requested,
+                    'httpStatus' => 400,
+                ], -32020);
             }
+            $protocolVersion = $requested;
         } else {
-            $protocolVersion = self::PRIMARY_PROTOCOL_VERSION;
+            $protocolVersion = $headerVersion ?? self::PRIMARY_PROTOCOL_VERSION;
         }
 
         $headerMethod = $this->readOptionalSingleHeader($transportHeaders, 'mcp-method');
@@ -221,18 +225,7 @@ final readonly class StatelessMcpServer
                     'httpStatus' => 400,
                 ], -32020);
             }
-            if ($method === 'tools/call') {
-                $bodyName = $params['name'] ?? null;
-                if (!is_string($bodyName) || $bodyName === '' || $headerName === null || $headerName !== $bodyName) {
-                    throw new McpValidationException('mcp_name_mismatch', [
-                        'knowkitCode' => 'mcp_name_mismatch',
-                        'header' => 'Mcp-Name',
-                        'expected' => is_string($bodyName) ? $bodyName : null,
-                        'actual' => $headerName,
-                        'httpStatus' => 400,
-                    ], -32020);
-                }
-            }
+            $this->assertMcpNameHeader($method, $params, $headerName, requiredForToolCall: true);
             return $protocolVersion;
         }
 
@@ -247,20 +240,39 @@ final readonly class StatelessMcpServer
                 'httpStatus' => 400,
             ], -32020);
         }
-        if ($method === 'tools/call' && $headerName !== null) {
-            $bodyName = $params['name'] ?? null;
-            if (!is_string($bodyName) || $headerName !== $bodyName) {
+        $this->assertMcpNameHeader($method, $params, $headerName, requiredForToolCall: false);
+
+        return $protocolVersion;
+    }
+
+    /**
+     * @param array<string, mixed> $params
+     */
+    private function assertMcpNameHeader(string $method, array $params, ?string $headerName, bool $requiredForToolCall): void
+    {
+        if ($method !== 'tools/call') {
+            if ($headerName !== null) {
                 throw new McpValidationException('mcp_name_mismatch', [
                     'knowkitCode' => 'mcp_name_mismatch',
                     'header' => 'Mcp-Name',
-                    'expected' => is_string($bodyName) ? $bodyName : null,
+                    'expected' => null,
                     'actual' => $headerName,
                     'httpStatus' => 400,
                 ], -32020);
             }
+            return;
         }
 
-        return $protocolVersion;
+        $bodyName = $params['name'] ?? null;
+        if (!is_string($bodyName) || $bodyName === '' || ($requiredForToolCall && $headerName === null) || ($headerName !== null && $headerName !== $bodyName)) {
+            throw new McpValidationException('mcp_name_mismatch', [
+                'knowkitCode' => 'mcp_name_mismatch',
+                'header' => 'Mcp-Name',
+                'expected' => is_string($bodyName) && $bodyName !== '' ? $bodyName : null,
+                'actual' => $headerName,
+                'httpStatus' => 400,
+            ], -32020);
+        }
     }
 
     /**

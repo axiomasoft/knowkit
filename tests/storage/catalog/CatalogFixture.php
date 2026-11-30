@@ -71,9 +71,9 @@ final class CatalogFixture
         $this->repo=new PdoCatalogRepository($this->db,$this->tx,$this->authority->requireAllow(...),$this->clock,$this->ids,$this->events->create(...),$this->outbox,str_repeat('test cursor authentication ',2));
         $this->commands=new CatalogCommands($this->repo,$this->tx,$this->authority);
     }
-    public static function run(callable $test): mixed
+    public static function run(callable $test, ?string $dsn = null): mixed
     {
-        $sandbox=new DatabaseSandbox();
+        $sandbox=new DatabaseSandbox($dsn);
         return $sandbox->run(function($sandbox) use($test) {
             (new Migrate($sandbox->connection,$sandbox->schema))->apply(self::root().'/packages/core/migrations/postgres/001_metadata.sql');
             $role='knowkit_test_'.bin2hex(random_bytes(8));

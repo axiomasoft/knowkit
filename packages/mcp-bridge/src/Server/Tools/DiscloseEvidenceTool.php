@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace KnowKit\Bridge\Mcp\Server\Tools;
 
 use KnowKit\Bridge\Mcp\Server\AuthenticatedMcpContext;
+use KnowKit\Bridge\Mcp\Server\EvidenceDocumentAuthorizer;
 use KnowKit\Bridge\Mcp\Server\McpBackend;
 use KnowKit\Bridge\Mcp\Server\McpTool;
 use KnowKit\Contracts\EvidenceAclChecker;
@@ -83,16 +84,66 @@ final readonly class DiscloseEvidenceTool implements McpTool
         );
         $receipt->requireAuthorized($context->scope, Operation::Disclose, $resource);
         $receipt->requireTier($tier);
-        $this->aclChecker?->assertPermitted($context->scope, $resource, Operation::Disclose, $tier);
+        if ($this->aclChecker === null) {
+            throw new DomainFailure(Outcome::Denied, 'acl_checker_required');
+        }
+        $this->aclChecker->assertPermitted($context->scope, $resource, Operation::Disclose, $tier);
 
         $disclosed = $this->backend->discloseEvidence($context, $selectionToken, $tier, $maxFragments);
-        if ($this->aclChecker === null || !isset($disclosed['fragments']) || !is_array($disclosed['fragments'])) {
+        foreach (array_keys($disclosed) as $topLevelKey) {
+            if (!in_array((string) $topLevelKey, ['selectionToken', 'tier', 'resultType', 'fragments'], true)) {
+                throw new DomainFailure(Outcome::Denied, 'unexpected_evidence_payload');
+            }
+        }
+        if (!isset($disclosed['fragments']) || !is_array($disclosed['fragments']) || !array_is_list($disclosed['fragments'])) {
+            throw new DomainFailure(Outcome::Denied, 'invalid_evidence_envelope');
+        }
+
+        /** @var array<int, list<ResourceRef>> $fragmentRefs */
+        $fragmentRefs = [];
+        /** @var array<string, ResourceRef> $uniqueRefs */
+        $uniqueRefs = [];
+        foreach ($disclosed['fragments'] as $index => $fragment) {
+            if (!is_array($fragment)) {
+                continue;
+            }
+            $refs = EvidenceDocumentAuthorizer::extractDocumentRefs($context->scope, $fragment);
+            if ($refs === []) {
+                continue;
+            }
+            $fragmentRefs[$index] = $refs;
+            foreach ($refs as $ref) {
+                $uniqueRefs[$ref->key()] = $ref;
+            }
+        }
+
+        if ($uniqueRefs === []) {
+            $disclosed['fragments'] = [];
             return $disclosed;
         }
 
+        $decisions = EvidenceDocumentAuthorizer::decideBatch(
+            $context->scope,
+            array_values($uniqueRefs),
+            Operation::Disclose,
+            $tier,
+            $this->accessPolicy,
+            $this->aclChecker,
+        );
+
         $filtered = [];
-        foreach ($disclosed['fragments'] as $fragment) {
-            if (is_array($fragment) && $this->aclChecker->permitsFragment($context->scope, $fragment, $tier)) {
+        foreach ($disclosed['fragments'] as $index => $fragment) {
+            if (!isset($fragmentRefs[$index]) || !is_array($fragment)) {
+                continue;
+            }
+            $permitted = true;
+            foreach ($fragmentRefs[$index] as $ref) {
+                if (($decisions[$ref->key()] ?? false) !== true) {
+                    $permitted = false;
+                    break;
+                }
+            }
+            if ($permitted) {
                 $filtered[] = $fragment;
             }
         }

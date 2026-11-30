@@ -3,6 +3,9 @@
   "description": "Development tooling for the independent KnowKit core",
   "type": "project",
   "license": "proprietary",
+  "require": {
+    "php": ">=8.4 <8.7"
+  },
   "require-dev": {
     "axiomasoft/packman": "^0.1",
     "knowkit/core": "^0.1",

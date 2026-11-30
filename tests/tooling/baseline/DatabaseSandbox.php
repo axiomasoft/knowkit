@@ -12,16 +12,16 @@ final class DatabaseSandbox
     public readonly PDO $connection;
     public readonly string $schema;
 
-    public function __construct()
+    public function __construct(?string $dsn = null)
     {
-        $dsn = getenv('TEST_PG_DSN') ?: 'pgsql:host=127.0.0.1;port=55432;dbname=knowkit_test';
+        $dsn ??= getenv('TEST_PG_DSN') ?: 'pgsql:host=127.0.0.1;port=55432;dbname=knowkit_test';
         self::assertDisposableDsn($dsn);
         $this->connection = new PDO($dsn, getenv('TEST_PG_USER') ?: 'knowkit_test', getenv('TEST_PG_PASSWORD') ?: null,
             [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION]);
         $stmt = $this->connection->query('SHOW server_version_num');
         Qa::ensure($stmt !== false, 'cannot query PostgreSQL version');
         $version = (int) $stmt->fetchColumn();
-        Qa::ensure($version >= 160000 && $version < 180000, 'PostgreSQL 16/17 test lane required');
+        Qa::ensure($version >= 160000 && $version < 200000, 'PostgreSQL 16-19 test lane required');
         $this->schema = 'knowkit_qa_' . bin2hex(random_bytes(12));
     }
 

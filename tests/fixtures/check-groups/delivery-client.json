@@ -84,7 +84,7 @@
     }
   ],
   "components": {
-    "composerLock": {"path": "packages/http/composer.lock", "sha256": "5b9c11ca88970c8324c29675518f77ab838f3638e58b3c70d3cd83401f561611"},
+    "composerLock": {"path": "packages/http/composer.lock", "sha256": "442e9df388fa894633876176f8d9c11d952448449aca0b49924a83bebdfdd2a9"},
     "phpFloor": "8.3",
     "requiredBackend": "PostgreSQL and local loopback HTTP; missing backend is failure, never skip",
     "modes": ["in-process", "cli", "remote"],

@@ -82,7 +82,13 @@ final class CatalogMountRevokeRaceTest extends TestCase
             $revokerCode = <<<'PHP'
 require $argv[1] . '/vendor/autoload.php';
 require $argv[1] . '/tests/storage/catalog/bootstrap.php';
-$pdo = new PDO($argv[2]);
+$pgUser = getenv('TEST_PG_USER');
+$pgPass = getenv('TEST_PG_PASSWORD');
+$pdo = new PDO(
+    $argv[2],
+    ($pgUser !== false && $pgUser !== '') ? $pgUser : (str_contains($argv[2], 'user=') ? null : 'knowkit_test'),
+    $pgPass !== false ? $pgPass : null,
+);
 $pdo->exec('SET ROLE ' . $argv[6]);
 $pdo->exec('SET search_path TO ' . $argv[3]);
 $db = new \KnowKit\Adapter\Postgres\Catalog\Connection($pdo, $argv[3]);

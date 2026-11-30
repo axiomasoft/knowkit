@@ -126,7 +126,7 @@
   "components": {
     "composerLock": {
       "path": "composer.lock",
-      "sha256": "d76fdb70e0f66cf5f2b7f2a85cc1f8be3cfe0941dfb6eda3969981bf91c474bd",
+      "sha256": "9a24dd95464e41f513b2dae820b584059667356e31af0aff4510c6f21a019de0",
       "platformPhp": "8.3.0",
       "updatePolicy": "Update lockfile and fixture version/rationale together; rerun installation assertions."
     },

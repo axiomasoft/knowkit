@@ -29,6 +29,11 @@ final readonly class ResourceRef
         return new JsonObject(['tenantId' => $this->tenantId->value, 'kind' => $this->kind, 'id' => $this->id->value]);
     }
 
+    public function key(): string
+    {
+        return $this->kind . ':' . $this->id->value;
+    }
+
     public function equals(self $other): bool
     {
         return $this->tenantId->equals($other->tenantId)

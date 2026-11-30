@@ -9,6 +9,7 @@ require_once dirname(__DIR__, 2) . '/storage/catalog/bootstrap.php';
 use KnowKit\Adapter\Postgres\Catalog\Connection;
 use KnowKit\Adapter\Postgres\Layers\PdoCatalogMountResolver;
 use KnowKit\Adapter\Postgres\Layers\PdoCatalogMountStore;
+use KnowKit\Contracts\CatalogConnection;
 use KnowKit\Contracts\CatalogMountResolver;
 use KnowKit\Domain\DomainFailure;
 use KnowKit\Domain\Fingerprint;
@@ -40,32 +41,73 @@ final class CatalogMountResolverTest extends TestCase
         self::assertSame(SpiKind::Implement, $spi->kind);
         self::assertSame('1.0', $spi->since);
 
-        CatalogFixture::run(function (CatalogFixture $sharedFx): void {
-            CatalogFixture::run(function (CatalogFixture $privateFx) use ($sharedFx): void {
-                $sharedFx->tenant(1);
-                $sharedFx->kb(1);
-                $scope = $sharedFx->scope(1);
+        CatalogFixture::run(function (CatalogFixture $privateFx): void {
+            $catalogDsn = $this->resolveDistinctCatalogDsn($privateFx);
+            CatalogFixture::run(function (CatalogFixture $sharedFx) use ($privateFx): void {
+                $privateDbName = (string) $privateFx->db->pdo->query('SELECT current_database()')->fetchColumn();
+                $sharedDbName = (string) $sharedFx->db->pdo->query('SELECT current_database()')->fetchColumn();
+                self::assertNotSame($privateDbName, $sharedDbName, 'Shared and private catalogs must reside in distinct PostgreSQL databases');
+                self::assertNotSame($privateFx->db->schema, $sharedFx->db->schema);
+
+                $privateFx->tenant(1);
+                $privateFx->kb(1);
+                $scope = $privateFx->scope(1);
 
                 $catalogTenantId = new TenantId(CatalogFixture::id(2));
                 $catalogKbId = new KbId(CatalogFixture::id(102));
                 $snapshotId = new SnapshotId(CatalogFixture::id(202));
                 $manifestDigest = new Fingerprint(str_repeat('f', 64));
 
-                $sharedFx->tx->run(function () use ($sharedFx, $catalogTenantId, $catalogKbId, $snapshotId, $manifestDigest): void {
-                    $sharedFx->tx->lockTenant($catalogTenantId, LockMode::Update);
-                    $sharedFx->db->execute(
-                        'INSERT INTO ' . $sharedFx->db->table('tenants') . " (id, name, serving_state, isolation_kind) VALUES (?, ?, 'ready', 'shared_catalog_readonly')",
+                $catalogTenant2Id = new TenantId(CatalogFixture::id(3));
+                $catalogKb2Id = new KbId(CatalogFixture::id(103));
+                $snapshot2Id = new SnapshotId(CatalogFixture::id(203));
+                $manifest2Digest = new Fingerprint(str_repeat('e', 64));
+
+                $privateFx->tx->run(function () use (
+                    $privateFx,
+                    $catalogTenantId,
+                    $catalogKbId,
+                    $snapshotId,
+                    $manifestDigest,
+                ): void {
+                    $privateFx->tx->lockTenant($catalogTenantId, LockMode::Update);
+                    $privateFx->db->execute(
+                        'INSERT INTO ' . $privateFx->db->table('tenants') . " (id, name, serving_state, isolation_kind) VALUES (?, ?, 'ready', 'shared_catalog_readonly')",
                         [$catalogTenantId->value, 'catalog-' . $catalogTenantId->value],
                     );
-                    $sharedFx->db->execute(
-                        'INSERT INTO ' . $sharedFx->db->table('knowledge_bases') .
+                    $privateFx->db->execute(
+                        'INSERT INTO ' . $privateFx->db->table('knowledge_bases') .
                         " (tenant_id, id, name, policy_ref, coverage_policy, default_profile) VALUES (?, ?, 'Shared Catalog', 'owner:catalog', '{}'::jsonb, 'postgres-fts-simple-v1')",
                         [$catalogTenantId->value, $catalogKbId->value],
                     );
-                    $sharedFx->db->execute(
-                        'INSERT INTO ' . $sharedFx->db->table('publication_snapshots') .
+                    $privateFx->db->execute(
+                        'INSERT INTO ' . $privateFx->db->table('publication_snapshots') .
                         ' (tenant_id, id, kb_id, manifest_digest, created_at, sealed) VALUES (?, ?, ?, ?, ?, true)',
-                        [$catalogTenantId->value, $snapshotId->value, $catalogKbId->value, $manifestDigest->value, $sharedFx->clock->now()->value],
+                        [$catalogTenantId->value, $snapshotId->value, $catalogKbId->value, $manifestDigest->value, $privateFx->clock->now()->value],
+                    );
+                });
+
+                $privateFx->tx->run(function () use (
+                    $privateFx,
+                    $catalogTenant2Id,
+                    $catalogKb2Id,
+                    $snapshot2Id,
+                    $manifest2Digest,
+                ): void {
+                    $privateFx->tx->lockTenant($catalogTenant2Id, LockMode::Update);
+                    $privateFx->db->execute(
+                        'INSERT INTO ' . $privateFx->db->table('tenants') . " (id, name, serving_state, isolation_kind) VALUES (?, ?, 'ready', 'shared_catalog_readonly')",
+                        [$catalogTenant2Id->value, 'catalog-' . $catalogTenant2Id->value],
+                    );
+                    $privateFx->db->execute(
+                        'INSERT INTO ' . $privateFx->db->table('knowledge_bases') .
+                        " (tenant_id, id, name, policy_ref, coverage_policy, default_profile) VALUES (?, ?, 'Second Catalog', 'owner:catalog-2', '{}'::jsonb, 'postgres-fts-simple-v1')",
+                        [$catalogTenant2Id->value, $catalogKb2Id->value],
+                    );
+                    $privateFx->db->execute(
+                        'INSERT INTO ' . $privateFx->db->table('publication_snapshots') .
+                        ' (tenant_id, id, kb_id, manifest_digest, created_at, sealed) VALUES (?, ?, ?, ?, ?, true)',
+                        [$catalogTenant2Id->value, $snapshot2Id->value, $catalogKb2Id->value, $manifest2Digest->value, $privateFx->clock->now()->value],
                     );
                 });
 
@@ -82,19 +124,49 @@ final class CatalogMountResolverTest extends TestCase
                     privateTenant: false,
                 );
 
-                $store = new PdoCatalogMountStore($sharedFx->db, $sharedFx->tx, $sharedFx->clock, $sharedFx->ids);
-                $receipt = $sharedFx->owner->decide($scope, new ResourceRef($scope->tenantId, 'knowledge_base', $scope->kbId), Operation::CatalogMount);
+                $snapshot2Ref = new SnapshotRef($catalogTenant2Id, $catalogKb2Id, $snapshot2Id, $manifest2Digest);
+                $mount2Id = new Ulid(CatalogFixture::id(902));
+                $sharedMount2 = new CatalogMountRef(
+                    mountId: $mount2Id,
+                    tenantId: $scope->tenantId,
+                    catalogTenantId: $catalogTenant2Id,
+                    snapshotRef: $snapshot2Ref,
+                    maxDisclosureMode: DisclosureMode::DerivedOnly,
+                    sealed: true,
+                    mountGrantDigest: CatalogMountRef::grantDigest($mount2Id, $scope->tenantId, $catalogTenant2Id, $snapshot2Ref, DisclosureMode::DerivedOnly),
+                    privateTenant: false,
+                );
+
+                $store = new PdoCatalogMountStore($privateFx->db, $privateFx->tx, $privateFx->clock, $privateFx->ids);
+                $receipt = $privateFx->owner->decide($scope, new ResourceRef($scope->tenantId, 'knowledge_base', $scope->kbId), Operation::CatalogMount);
                 $store->mount($scope, $sharedMount, $receipt);
+                $store->mount($scope, $sharedMount2, $receipt);
 
                 $privateConn = new Connection($privateFx->db->pdo, $privateFx->db->schema);
                 $sharedConn = new Connection($sharedFx->db->pdo, $sharedFx->db->schema);
-                $resolver = new PdoCatalogMountResolver($store, $sharedConn, $privateConn);
+                $routedConn2 = new Connection($sharedFx->db->pdo, $sharedFx->db->schema);
+                $resolver = new PdoCatalogMountResolver(
+                    $store,
+                    $sharedConn,
+                    $privateConn,
+                    [$catalogTenant2Id->value => $routedConn2],
+                );
 
                 $active = $resolver->activeMountsForTenant($scope->tenantId);
-                self::assertCount(1, $active);
+                self::assertCount(2, $active);
                 self::assertSame($mountId->value, $active[0]->mountId->value);
                 self::assertSame($sharedMount->mountId->value, $resolver->resolveMount($scope->tenantId, $mountId)?->mountId->value);
-                self::assertSame($sharedConn->pdo, $resolver->resolveCatalogConnection($scope->tenantId, $sharedMount));
+
+                $resolvedShared = $resolver->resolveCatalogConnection($scope->tenantId, $sharedMount);
+                self::assertInstanceOf(CatalogConnection::class, $resolvedShared);
+                self::assertSame($sharedConn->pdo, $resolvedShared->pdo);
+                self::assertSame($sharedConn->schema, $resolvedShared->schema);
+                self::assertSame($sharedDbName, (string) $resolvedShared->pdo->query('SELECT current_database()')->fetchColumn());
+
+                $resolvedPerCatalog = $resolver->resolveCatalogConnection($scope->tenantId, $sharedMount2);
+                self::assertInstanceOf(CatalogConnection::class, $resolvedPerCatalog);
+                self::assertSame($routedConn2->pdo, $resolvedPerCatalog->pdo);
+                self::assertSame($routedConn2->schema, $resolvedPerCatalog->schema);
 
                 $otherTenant = new TenantId(CatalogFixture::id(99));
                 self::assertSame([], $resolver->activeMountsForTenant($otherTenant));
@@ -102,8 +174,8 @@ final class CatalogMountResolverTest extends TestCase
 
                 $ownSnapshotRef = new SnapshotRef(
                     $scope->tenantId,
-                    new KbId(CatalogFixture::id(103)),
-                    new SnapshotId(CatalogFixture::id(203)),
+                    new KbId(CatalogFixture::id(104)),
+                    new SnapshotId(CatalogFixture::id(204)),
                     $manifestDigest,
                 );
 
@@ -111,6 +183,31 @@ final class CatalogMountResolverTest extends TestCase
                 try {
                     $resolver->resolveCatalogConnection($otherTenant, $sharedMount);
                     self::fail('Expected catalog_mount_denied for foreign caller tenant');
+                } catch (DomainFailure $e) {
+                    self::assertSame(Outcome::Denied, $e->outcome);
+                    self::assertSame('catalog_mount_denied', $e->errorCode);
+                }
+
+                // Cached stale/tampered mount ref fails closed against live store.
+                $staleCatalogSnapshotRef = new SnapshotRef(
+                    $catalogTenantId,
+                    $catalogKbId,
+                    new SnapshotId(CatalogFixture::id(299)),
+                    $manifestDigest,
+                );
+                $tamperedMount = new CatalogMountRef(
+                    mountId: $mountId,
+                    tenantId: $scope->tenantId,
+                    catalogTenantId: $catalogTenantId,
+                    snapshotRef: $staleCatalogSnapshotRef,
+                    maxDisclosureMode: DisclosureMode::DerivedOnly,
+                    sealed: true,
+                    mountGrantDigest: CatalogMountRef::grantDigest($mountId, $scope->tenantId, $catalogTenantId, $staleCatalogSnapshotRef, DisclosureMode::DerivedOnly),
+                    privateTenant: false,
+                );
+                try {
+                    $resolver->resolveCatalogConnection($scope->tenantId, $tamperedMount);
+                    self::fail('Expected catalog_mount_denied for mismatched mount metadata');
                 } catch (DomainFailure $e) {
                     self::assertSame(Outcome::Denied, $e->outcome);
                     self::assertSame('catalog_mount_denied', $e->errorCode);
@@ -144,8 +241,51 @@ final class CatalogMountResolverTest extends TestCase
                     mountGrantDigest: CatalogMountRef::grantDigest(new Ulid(CatalogFixture::id(904)), $scope->tenantId, $scope->tenantId, $ownSnapshotRef, DisclosureMode::VerbatimAllowed),
                     privateTenant: true,
                 );
-                self::assertSame($privateConn->pdo, $resolver->resolveCatalogConnection($scope->tenantId, $ownPrivateMount));
-            });
+                $resolvedPrivate = $resolver->resolveCatalogConnection($scope->tenantId, $ownPrivateMount);
+                self::assertInstanceOf(CatalogConnection::class, $resolvedPrivate);
+                self::assertSame($privateConn->pdo, $resolvedPrivate->pdo);
+                self::assertSame($privateConn->schema, $resolvedPrivate->schema);
+                self::assertSame($privateDbName, (string) $resolvedPrivate->pdo->query('SELECT current_database()')->fetchColumn());
+
+                // Revoking the shared mount invalidates previously held CatalogMountRef handles.
+                $store->revokeMount($scope, $mountId);
+                try {
+                    $resolver->resolveCatalogConnection($scope->tenantId, $sharedMount);
+                    self::fail('Expected catalog_mount_denied after mount revocation');
+                } catch (DomainFailure $e) {
+                    self::assertSame(Outcome::Denied, $e->outcome);
+                    self::assertSame('catalog_mount_denied', $e->errorCode);
+                }
+            }, $catalogDsn);
         });
+    }
+
+    private function resolveDistinctCatalogDsn(CatalogFixture $primary): string
+    {
+        $explicit = getenv('TEST_PG_CATALOG_DSN');
+        if (is_string($explicit) && $explicit !== '') {
+            return $explicit;
+        }
+
+        $baseDsn = getenv('TEST_PG_DSN') ?: 'pgsql:host=127.0.0.1;port=55432;dbname=knowkit_test';
+        $derived = preg_replace('/dbname=([a-zA-Z0-9_]+)_test\b/', 'dbname=$1_catalog_test', $baseDsn);
+        if (!is_string($derived) || $derived === $baseDsn) {
+            throw new \RuntimeException('TEST_PG_CATALOG_DSN or disposable *_test primary DSN required for 2-DB isolation test');
+        }
+
+        $user = getenv('TEST_PG_USER') ?: 'knowkit_test';
+        $password = getenv('TEST_PG_PASSWORD') ?: null;
+        try {
+            new \PDO($derived, $user, $password);
+            return $derived;
+        } catch (\PDOException $e) {
+            if (preg_match('/dbname=([a-zA-Z0-9_]+_catalog_test)\b/', $derived, $m) === 1
+                && (str_contains($e->getMessage(), 'does not exist') || $e->getCode() === '3D000')) {
+                $dbName = $m[1];
+                $primary->db->pdo->exec('CREATE DATABASE "' . $dbName . '"');
+                return $derived;
+            }
+            throw $e;
+        }
     }
 }

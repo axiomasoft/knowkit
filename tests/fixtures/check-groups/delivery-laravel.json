@@ -131,7 +131,7 @@
     "requiredBackend": "No external database or model provider required: delivery registration is inert, SQL publication copies core files without executing them. Core-only install uses an offline path Composer repository.",
     "composerLock": {
       "path": "packages/laravel/composer.lock",
-      "sha256": "b12add8c96b6e37f7cb22f512c448efe65a42b619c2428dd49578b2a7413767d"
+      "sha256": "c48901ef6bce22eef2d4428d90f18ecd982d431733a50152238f6ea7da04ae6c"
     }
   }
 }

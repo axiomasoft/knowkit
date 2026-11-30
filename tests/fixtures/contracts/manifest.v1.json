@@ -1620,7 +1620,7 @@
     {
       "id": "egress-request.model-context",
       "path": "tests/fixtures/contracts/v1/valid/egress-request.model-context.json",
-      "sha256": "2ef4eb4de537832b72652887e092f3a4ec50c1a2bd56b63b3b50921a508f3ff7",
+      "sha256": "8d0310c0b217169eb3f31c280a4507c5646933ce14f66f08fd510f6941430910",
       "schemaId": "urn:knowkit:schema:egress-request:1.0",
       "expected": "valid",
       "rights": {
@@ -1635,7 +1635,7 @@
     {
       "id": "egress-request.omits-question",
       "path": "tests/fixtures/contracts/v1/invalid/egress-request.omits-question.json",
-      "sha256": "f1ac2924117bc82854a8ead99cd6a33fdb8f880678093bb71fbb2d341bde6c15",
+      "sha256": "c05d529f834b48f7b6a7a5a2020b16fe1ef64dc2fde65a88ac74498df1ab07ab",
       "schemaId": "urn:knowkit:schema:egress-request:1.0",
       "expected": "invalid",
       "expectedErrorCode": "contains",
@@ -1652,7 +1652,7 @@
     {
       "id": "egress-request.omits-history",
       "path": "tests/fixtures/contracts/v1/invalid/egress-request.omits-history.json",
-      "sha256": "4b618c98e419908c5be8c0b5249f4db9b79f2154651694669cbf30810e1b8d96",
+      "sha256": "d13c48399329f8d38410fc0ae7e15e73d906f7a9a1294002dfe766679d1427b8",
       "schemaId": "urn:knowkit:schema:egress-request:1.0",
       "expected": "invalid",
       "expectedErrorCode": "contains",
@@ -1669,7 +1669,7 @@
     {
       "id": "egress-request.evidence-unbound",
       "path": "tests/fixtures/contracts/v1/invalid/egress-request.evidence-unbound.json",
-      "sha256": "50c1984a560de2474f3dfb6590ad977abf157f883e0c21c8c9f066c0d4fdc834",
+      "sha256": "51f3ae57a852b9807ba830e6abee0b7839386ee8b14306291a94cbe3bdd2b019",
       "schemaId": "urn:knowkit:schema:egress-request:1.0",
       "expected": "invalid",
       "expectedErrorCode": "min_items",
@@ -1686,7 +1686,7 @@
     {
       "id": "egress-request.no-destination-region",
       "path": "tests/fixtures/contracts/v1/invalid/egress-request.no-destination-region.json",
-      "sha256": "f76c0b2a6f54f8c91cc930e06beb9da142fbb6330829faed0b075a43adc1453d",
+      "sha256": "c98d7ddc90416cf682206f742a90dc3cff5035864ea11fbf87bead82cde4ad2e",
       "schemaId": "urn:knowkit:schema:egress-request:1.0",
       "expected": "invalid",
       "expectedErrorCode": "required",
@@ -1703,7 +1703,7 @@
     {
       "id": "egress-request.raw-bytes",
       "path": "tests/fixtures/contracts/v1/invalid/egress-request.raw-bytes.json",
-      "sha256": "3dc6d52516297e0b2d3f0bcef95ae8e34c7466bb8f9fff953ba88b65c024dada",
+      "sha256": "94c50d3d157480d977220e58f1174220f7bb3f499535937886177c3073212273",
       "schemaId": "urn:knowkit:schema:egress-request:1.0",
       "expected": "invalid",
       "expectedErrorCode": "unknown_field",

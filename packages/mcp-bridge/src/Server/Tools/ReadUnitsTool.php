@@ -88,7 +88,19 @@ final readonly class ReadUnitsTool implements McpTool, McpToolAuthorization
         );
         $receipt->requireAuthorized($context->scope, Operation::Disclose, $resource);
         $receipt->requireDirectRead();
-        $this->aclChecker?->assertPermitted($context->scope, $resource, Operation::Disclose, ResolutionTier::R3Verbatim);
+        if ($this->aclChecker === null) {
+            throw new DomainFailure(Outcome::Denied, 'acl_checker_required');
+        }
+        $decisions = $this->aclChecker->decideBatch(
+            $context->scope,
+            [$resource],
+            Operation::Disclose,
+            ResolutionTier::R3Verbatim,
+        );
+        if (($decisions[$resource->key()] ?? false) !== true) {
+            throw new DomainFailure(Outcome::Denied, 'document_acl_denied');
+        }
+        $this->aclChecker->assertPermitted($context->scope, $resource, Operation::Disclose, ResolutionTier::R3Verbatim);
 
         return $this->backend->readUnits($context, $revisionId, $unitIds);
     }

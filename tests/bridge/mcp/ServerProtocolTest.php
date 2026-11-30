@@ -15,6 +15,7 @@ use KnowKit\Bridge\Mcp\Server\ResourceTemplateHandler;
 use KnowKit\Bridge\Mcp\Server\StatelessMcpServer;
 use KnowKit\ContextCompilers\Domain\CitationAliasMap;
 use KnowKit\Conformance\SchemaLoader;
+use KnowKit\Contracts\EvidenceAclChecker;
 use KnowKit\Domain\ActorId;
 use KnowKit\Domain\Contract\Jcs;
 use KnowKit\Domain\Contract\JsonObject;
@@ -24,6 +25,8 @@ use KnowKit\Domain\KbId;
 use KnowKit\Domain\Layers\DirectiveArtifact;
 use KnowKit\Domain\Layers\DisclosureMode;
 use KnowKit\Domain\Layers\ResolutionTier;
+use KnowKit\Domain\Operation;
+use KnowKit\Domain\ResourceRef;
 use KnowKit\Domain\Scope;
 use KnowKit\Domain\Sha256;
 use KnowKit\Domain\TenantId;
@@ -43,6 +46,8 @@ final class ServerProtocolTest extends TestCase
     private const REVISION_ID = '01J00000000000000000000004';
     private const DIRECTIVE_ID = '01J00000000000000000000005';
     private const ARTIFACT_ID = '01J00000000000000000000006';
+    private const SOURCE_ID = '01J00000000000000000000007';
+    private const CITATION_ID = '01J00000000000000000000008';
 
     public function testServerDiscoverReturnsSingleRoundTripWithSep2549AndJcsSortedTools(): void
     {
@@ -185,6 +190,14 @@ final class ServerProtocolTest extends TestCase
         ], $headers + ['mcp-method' => 'resources/read']);
         self::assertSame('{"digest":"ok"}', $readDigest['result']['contents'][0]['text']);
 
+        $readCitation = $server->handle([
+            'jsonrpc' => '2.0',
+            'id' => 'r3',
+            'method' => 'resources/read',
+            'params' => ['uri' => 'knowkit://support_faq/' . self::KB_ID . '/citation/' . self::CITATION_ID],
+        ], $headers + ['mcp-method' => 'resources/read']);
+        self::assertStringContainsString(self::SOURCE_ID, $readCitation['result']['contents'][0]['text']);
+
         $promptsList = $server->handle([
             'jsonrpc' => '2.0',
             'id' => 'p1',
@@ -244,11 +257,25 @@ final class ServerProtocolTest extends TestCase
 
         $backend = $this->createBackend();
         $policy = $this->allowPolicy($mode);
+        $aclChecker = new class() implements EvidenceAclChecker {
+            public function assertPermitted(Scope $scope, ResourceRef $resource, Operation $operation, ResolutionTier $tier): void
+            {
+            }
+
+            public function decideBatch(Scope $scope, array $resources, Operation $operation, ResolutionTier $tier): array
+            {
+                $decisions = [];
+                foreach ($resources as $resource) {
+                    $decisions[$resource->key()] = true;
+                }
+                return $decisions;
+            }
+        };
 
         return new StatelessMcpServer(
             $auth,
-            CanonicalToolRegistry::withDefaultTools($backend, $policy),
-            new ResourceTemplateHandler($backend, $policy),
+            CanonicalToolRegistry::withDefaultTools($backend, $policy, $aclChecker),
+            new ResourceTemplateHandler($backend, $policy, $aclChecker),
             new DirectivePromptHandler([$directive]),
         );
     }
@@ -275,7 +302,8 @@ final class ServerProtocolTest extends TestCase
 
     private function createBackend(): McpBackend
     {
-        return new class() implements McpBackend {
+        return new class(self::SOURCE_ID) implements McpBackend {
+            public function __construct(private readonly string $sourceId) {}
             public function navigateOutline(AuthenticatedMcpContext $context, string $revisionId, int $maxDepth, int $limit): array
             {
                 return ['revisionId' => $revisionId, 'nodes' => [['id' => 'sec-1', 'title' => 'Refunds', 'depth' => 1]]];
@@ -301,7 +329,7 @@ final class ServerProtocolTest extends TestCase
                     'selectionToken' => $selectionToken,
                     'tier' => $tier->value,
                     'fragments' => [
-                        ['alias' => '[#1]', 'summary' => 'Refunds are allowed within 14 days.'],
+                        ['alias' => '[#1]', 'sourceId' => $this->sourceId, 'summary' => 'Refunds are allowed within 14 days.'],
                     ],
                 ];
             }
@@ -345,7 +373,7 @@ final class ServerProtocolTest extends TestCase
 
             public function readCitationResource(AuthenticatedMcpContext $context, string $kb, string $citationId): array
             {
-                return ['uri' => "knowkit://{$context->instanceId->value}/{$kb}/citation/{$citationId}", 'mimeType' => 'application/json', 'text' => '{"verbatim":"secret"}'];
+                return ['uri' => "knowkit://{$context->instanceId->value}/{$kb}/citation/{$citationId}", 'mimeType' => 'application/json', 'text' => '{"sourceId":"' . $this->sourceId . '","verbatim":"secret"}'];
             }
         };
     }

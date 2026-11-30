@@ -2,7 +2,7 @@
   "operation": "model_egress_context",
   "destination": {
     "providerId": "openai",
-    "accountId": "acct-edufy-prod",
+    "accountId": "acct-host-prod",
     "modelId": "gpt-5.1-2026-01"
   },
   "items": [

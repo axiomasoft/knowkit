@@ -52,7 +52,7 @@
   "components": {
     "composerLock": {
       "path": "packages/chatom/composer.lock",
-      "sha256": "7599acbe41c907977a845bc142c0ef6286b80bce92d82458e47f07cc12907e3c"
+      "sha256": "c685a6f109808f19de31f5b1caa5e0c27daa9082a036994369b6428c4c11b199"
     }
   }
 }

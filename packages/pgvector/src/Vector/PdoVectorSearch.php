@@ -45,9 +45,10 @@ final readonly class PdoVectorSearch
         if ($this->policy->mode === 'exact' || $count === 0) {
             return $this->result($scope, $view, $exact, $count, null, false);
         }
-        $ann = $this->usesPersistentHnsw($vector, $storageFormat)
-            ? $this->persistentAnn($values, $vector, $k, $storageFormat)
-            : $this->ann($values, $vector, $k, $storageFormat);
+        if (!$this->usesPersistentHnsw($vector, $storageFormat)) {
+            return $this->result($scope, $view, $exact, $count, null, false);
+        }
+        $ann = $this->persistentAnn($values, $vector, $k, $storageFormat);
         $recall = $this->policy->recall(array_column($exact, 'chunk_id'), array_column($ann, 'chunk_id'));
         $fallback = $this->policy->requiresFallback($recall);
 
@@ -56,22 +57,30 @@ final readonly class PdoVectorSearch
 
     private function usesPersistentHnsw(VectorPayload $vector, string $storageFormat): bool
     {
-        if (!in_array($storageFormat, ['halfvec', 'binary_quantized'], true)) {
+        $compressed = in_array($storageFormat, ['halfvec', 'binary_quantized'], true);
+        if (!$compressed || $vector->dimensions !== 1024) {
             if ($this->policy->mode === 'persistent-hnsw') {
-                throw new D\DomainFailure(D\Outcome::Incompatible, 'persistent_hnsw_requires_compressed_format');
+                throw new D\DomainFailure(
+                    D\Outcome::Incompatible,
+                    $compressed ? 'persistent_hnsw_requires_1024_dimensions' : 'persistent_hnsw_requires_compressed_format',
+                );
             }
 
             return false;
         }
 
-        return $this->policy->mode === 'persistent-hnsw' || $vector->dimensions === 1024;
+        return true;
     }
 
     /** @param list<string|null> $values */
     private function persistentAnn(array $values, VectorPayload $vector, int $k, string $storageFormat): array
     {
-        $scanMode = $this->policy->iterativeScan === 'strict_order' ? 'strict_order' : 'relaxed_order';
-        $this->db->execute('SET LOCAL hnsw.iterative_scan = ' . $scanMode);
+        $scanMode = match ($this->policy->iterativeScan) {
+            'strict_order' => 'strict_order',
+            'relaxed_order' => 'relaxed_order',
+            default => 'off',
+        };
+        $this->db->execute("SELECT pg_catalog.set_config('hnsw.iterative_scan', ?, true)", [$scanMode]);
         $this->db->execute("SELECT pg_catalog.set_config('hnsw.ef_search', ?, true)", [(string) $this->policy->efSearch]);
         $this->db->execute("SELECT pg_catalog.set_config('hnsw.max_scan_tuples', ?, true)", [(string) $this->policy->maxScanTuples]);
         $this->db->execute("SELECT pg_catalog.set_config('enable_seqscan', 'off', true)");
@@ -96,76 +105,6 @@ final readonly class PdoVectorSearch
             }
         }
 
-        usort($rows, static fn (array $a, array $b): int => ((float) $a['distance'] <=> (float) $b['distance'])
-            ?: strcmp($a['chunk_id'], $b['chunk_id']));
-
-        return $rows;
-    }
-
-    /** @param list<string|null> $values */
-    private function ann(array $values, VectorPayload $vector, int $k, string $storageFormat): array
-    {
-        $ext = $this->extensionSchema;
-        $name = 'kk_authorized_' . bin2hex(random_bytes(12));
-        $table = 'pg_temp.' . $name;
-        $dimensions = $vector->dimensions;
-        if ($storageFormat === 'binary_quantized') {
-            $this->db->execute("CREATE TEMP TABLE $name (chunk_id text PRIMARY KEY, quantized bit($dimensions) NOT NULL, rescore_halfvec $ext.halfvec($dimensions) NOT NULL) ON COMMIT DROP");
-        } elseif ($storageFormat === 'halfvec') {
-            $this->db->execute("CREATE TEMP TABLE $name (chunk_id text PRIMARY KEY, embedding $ext.halfvec($dimensions) NOT NULL) ON COMMIT DROP");
-        } else {
-            $this->db->execute("CREATE TEMP TABLE $name (chunk_id text PRIMARY KEY, embedding $ext.vector($dimensions) NOT NULL) ON COMMIT DROP");
-        }
-        $failed = null;
-        $rows = [];
-        try {
-            // On error, the surrounding transaction rolls back CREATE TEMP TABLE as well.
-            $this->db->execute("INSERT INTO $table " . SearchSql::permitted($this->db, $storageFormat), $values);
-            if ($storageFormat === 'binary_quantized') {
-                $this->db->execute("CREATE INDEX ON $table USING hnsw (quantized $ext.bit_hamming_ops) WITH (m=16)");
-            } elseif ($storageFormat === 'halfvec') {
-                $this->db->execute("CREATE INDEX ON $table USING hnsw (embedding $ext.halfvec_cosine_ops) WITH (m=16)");
-            } else {
-                $this->db->execute("CREATE INDEX ON $table USING hnsw (embedding $ext.vector_l2_ops) WITH (m=16)");
-            }
-            $this->db->execute("SELECT pg_catalog.set_config('hnsw.ef_search', ?, true)", [(string) $this->policy->efSearch]);
-            $this->db->execute("SELECT pg_catalog.set_config('hnsw.iterative_scan', ?, true)", [$this->policy->iterativeScan]);
-            $this->db->execute("SELECT pg_catalog.set_config('hnsw.max_scan_tuples', ?, true)", [(string) $this->policy->maxScanTuples]);
-            $this->db->execute("SELECT pg_catalog.set_config('enable_seqscan', 'off', true)");
-            if ($storageFormat === 'binary_quantized') {
-                $bits = self::bitString($vector->literal);
-                $rows = $this->db->execute("WITH coarse AS (
-                        SELECT chunk_id, rescore_halfvec FROM $table
-                        ORDER BY quantized OPERATOR($ext.<~>) CAST(? AS bit varying), chunk_id COLLATE \"C\"
-                        LIMIT LEAST(512, CAST(? AS integer) * CAST(? AS integer))
-                    )
-                    SELECT chunk_id, rescore_halfvec OPERATOR($ext.<=>) CAST(? AS $ext.halfvec) AS distance
-                    FROM coarse ORDER BY distance ASC, chunk_id COLLATE \"C\" ASC LIMIT CAST(? AS integer)",
-                    [$bits, $k, $this->policy->oversampleFactor, $vector->literal, $k])->fetchAll(\PDO::FETCH_ASSOC);
-            } elseif ($storageFormat === 'halfvec') {
-                $rows = $this->db->execute("SELECT chunk_id, embedding OPERATOR($ext.<=>) CAST(? AS $ext.halfvec) AS distance
-                    FROM $table ORDER BY embedding OPERATOR($ext.<=>) CAST(? AS $ext.halfvec) LIMIT CAST(? AS integer)",
-                    [$vector->literal, $vector->literal, $k])->fetchAll(\PDO::FETCH_ASSOC);
-            } else {
-                $rows = $this->db->execute("SELECT chunk_id, embedding OPERATOR($ext.<->) CAST(? AS $ext.vector) AS distance
-                    FROM $table ORDER BY embedding OPERATOR($ext.<->) CAST(? AS $ext.vector) LIMIT CAST(? AS integer)",
-                    [$vector->literal, $vector->literal, $k])->fetchAll(\PDO::FETCH_ASSOC);
-            }
-        } catch (\Throwable $caught) {
-            $failed = $caught;
-            throw $caught;
-        } finally {
-            // An aborted transaction rejects cleanup. Local GUCs and ON COMMIT DROP
-            // are restored by rollback; do not replace the original failure.
-            try {
-                $this->db->execute("SELECT pg_catalog.set_config('enable_seqscan', 'on', true)");
-                $this->db->execute("DROP TABLE IF EXISTS $table");
-            } catch (\Throwable $cleanup) {
-                if ($failed === null) {
-                    throw $cleanup;
-                }
-            }
-        }
         usort($rows, static fn (array $a, array $b): int => ((float) $a['distance'] <=> (float) $b['distance'])
             ?: strcmp($a['chunk_id'], $b['chunk_id']));
 

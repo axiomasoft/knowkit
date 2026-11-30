@@ -117,7 +117,7 @@ final class FixtureTest extends TestCase
         self::assertArrayNotHasKey('scripts', $composer);
         self::assertArrayNotHasKey('files', $composer['autoload']);
         self::assertArrayNotHasKey('laravel', $composer['extra'] ?? []);
-        self::assertSame('>=8.3', $composer['require']['php']);
+        self::assertSame('>=8.4 <8.7', $composer['require']['php']);
         self::assertSame(['php', 'knowkit/core'], array_keys($composer['require']));
         self::assertArrayNotHasKey('knowkit/http', $qa->json('composer.json')['require-dev']);
     }
