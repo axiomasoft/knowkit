@@ -7,7 +7,7 @@ from .models import Asset, ParsedDocument, Profile
 from .protocol import Refusal, fingerprint
 from .parsers.pdf.qualification import ROOT as PDF_ROOT, ready as pdf_ready, record as pdf_record
 from .ocr.profile import ocr_profile
-from .structure.formula_verify import MAX_BRACE_DEPTH, MAX_LATEX_BYTES, MAX_PARSE_MS
+from .structure.formula_limits import MAX_BRACE_DEPTH, MAX_LATEX_BYTES, MAX_PARSE_MS
 from .structure.qualification import ready as structure_ready, record as structure_record
 
 

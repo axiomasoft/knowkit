@@ -15,9 +15,8 @@ from typing import Callable
 import sympy
 from sympy.core.expr import Expr
 
-MAX_LATEX_BYTES = 4096
-MAX_BRACE_DEPTH = 32
-MAX_PARSE_MS = 200
+from .formula_limits import MAX_BRACE_DEPTH, MAX_LATEX_BYTES, MAX_PARSE_MS
+
 _MAX_TOKENS = 1024
 
 _DANGEROUS_PATTERNS = (
