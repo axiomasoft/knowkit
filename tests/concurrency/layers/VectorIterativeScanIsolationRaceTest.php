@@ -64,7 +64,8 @@ spl_autoload_register(static function (string $class) use ($base): void {
         }
     }
 });
-$pdo = new PDO($argv[2]);
+// The DSN may omit the user (coverage job passes TEST_PG_USER separately); an explicit user in the DSN still wins.
+$pdo = new PDO($argv[2], getenv('TEST_PG_USER') ?: null, getenv('TEST_PG_PASSWORD') ?: null);
 $pdo->exec('SET ROLE ' . $argv[6]);
 $pdo->exec('SET search_path TO ' . $argv[3]);
 $db = new \KnowKit\Adapter\Postgres\Catalog\Connection($pdo, $argv[3]);
