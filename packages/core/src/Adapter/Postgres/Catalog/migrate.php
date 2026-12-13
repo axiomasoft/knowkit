@@ -19,7 +19,11 @@ spl_autoload_register(static function (string $class): void {
 });
 try {
     $dsn = getenv('KNOWKIT_PG_DSN');
-    if ($argc !== 2 || !is_string($dsn) || $dsn === '') {
+    // Read argv from $_SERVER: PHP 8.5 reports register_argc_argv=0 even under the CLI SAPI,
+    // so static analysis cannot treat the implicit $argc/$argv globals as defined.
+    $arguments = $_SERVER['argv'] ?? null;
+    $schema = is_array($arguments) && count($arguments) === 2 ? ($arguments[1] ?? null) : null;
+    if (!is_string($schema) || !is_string($dsn) || $dsn === '') {
         throw new InvalidArgumentException();
     }
     $pdo = new PDO(
@@ -28,7 +32,7 @@ try {
         getenv('KNOWKIT_PG_PASSWORD') ?: null,
         [PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION],
     );
-    (new Migrate($pdo, $argv[1]))->apply(dirname(__DIR__, 4) . '/migrations/postgres/001_metadata.sql');
+    (new Migrate($pdo, $schema))->apply(dirname(__DIR__, 4) . '/migrations/postgres/001_metadata.sql');
     // Emit the 3 legacy summary lines expected by SchemaTest::testExplicitMigrationCliUsesChecksumWithoutImplicitInstall.
     fwrite(STDOUT, "001_metadata applied\n002_metadata_uint32 applied\n003_jobs applied\n");
 } catch (Throwable) {
