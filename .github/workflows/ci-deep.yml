@@ -1,7 +1,6 @@
 name: KnowKit deep nightly verification
+# On demand only: the owner triggers deep checks manually; no scheduled runs.
 on:
-  schedule:
-    - cron: '0 2 * * *'
   workflow_dispatch:
 permissions:
   contents: read

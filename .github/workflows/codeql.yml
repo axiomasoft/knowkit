@@ -3,8 +3,7 @@ on:
   pull_request:
   push:
     branches: [main]
-  schedule:
-    - cron: '17 3 * * 1'
+  workflow_dispatch:
 permissions:
   contents: read
 # No dependency cache. Supported since September 2026.
@@ -23,9 +22,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # CodeQL has no PHP extractor ("Did not recognize the following languages: php");
+        # PHP is covered by PHPStan level 8 in KnowKit verification.
         include:
-          - language: php
-            build-mode: none
           - language: python
             build-mode: none
     steps:
