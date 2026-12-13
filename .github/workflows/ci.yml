@@ -228,10 +228,21 @@ jobs:
         run: python -m compileall -q python/knowkit-worker/src deploy
       - run: python -m pip install uv==0.12.0
       - run: uv sync --project python/knowkit-worker --frozen
+      # The real-backend structure test needs the qualified docling layout model; tests never skip
+      # when it is missing, so CI provisions the exact assets pinned in qualification.json.
+      - name: Restore pinned PDF model assets
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/pdf-models
+          key: pdf-models-${{ hashFiles('python/knowkit-worker/src/knowkit_worker/parsers/pdf/qualification.json') }}
+      - name: Fetch and verify pinned PDF model assets
+        # Revision-pinned HTTPS sources; every file is length- and sha256-checked by the qualification record.
+        run: uv run --project python/knowkit-worker --frozen --offline python python/knowkit-worker/build_pdf_runtime.py --fetch-models --model-root "$RUNNER_TEMP/pdf-models"
       - name: Worker protocol and structure fuzzing (offline)
         run: uv run --project python/knowkit-worker --frozen --offline pytest python/knowkit-worker/tests/protocol python/knowkit-worker/tests/structure -q --junitxml=worker-protocol.xml
         env:
           KNOWKIT_FUZZ_SEED: '20261127'
+          KNOWKIT_PDF_MODELS: ${{ runner.temp }}/pdf-models
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
@@ -244,7 +255,8 @@ jobs:
     timeout-minutes: 20
     services:
       postgres:
-        image: postgres:17
+        # The Core suite includes pgvector concurrency races (VectorIterativeScanIsolationRaceTest).
+        image: pgvector/pgvector:pg17
         env:
           POSTGRES_USER: knowkit_test
           POSTGRES_DB: knowkit_test
@@ -271,6 +283,7 @@ jobs:
         run: vendor/bin/phpunit --testsuite Core --exclude-group delivery:readiness --coverage-clover coverage/clover.xml --coverage-text=coverage/summary.txt
         env:
           TEST_PG_DSN: pgsql:host=127.0.0.1;port=${{ job.services.postgres.ports['5432'] }};dbname=knowkit_test
+          TEST_VECTOR_PG_DSN: pgsql:host=127.0.0.1;port=${{ job.services.postgres.ports['5432'] }};dbname=knowkit_test
           TEST_PG_USER: knowkit_test
       - name: Spec contract, license audit, and composer audit
         run: |

@@ -183,7 +183,10 @@ def copy_native_dependencies(root: Path) -> None:
                 copied.add(target)
 
 
-_STDLIB_SKIP = {"site-packages", "dist-packages", "__pycache__", "test", "tests", "ensurepip"}
+_STDLIB_SKIP = {"site-packages", "dist-packages", "__pycache__", "test", "tests", "ensurepip",
+                # Tk GUI: never imported by the headless worker, and _tkinter links host Tcl/Tk
+                # libraries that are not bundled, which failed native dependency inspection.
+                "tkinter", "idlelib", "turtledemo"}
 
 
 def ignored_stdlib_entries(stdlib_root: Path, directory: str, names: list[str]) -> set[str]:
@@ -191,7 +194,7 @@ def ignored_stdlib_entries(stdlib_root: Path, directory: str, names: list[str]) 
     ignored: set[str] = set()
     base = Path(directory)
     for name in names:
-        if name in _STDLIB_SKIP or name.endswith(".a"):
+        if name in _STDLIB_SKIP or name.endswith(".a") or name.startswith("_tkinter."):
             ignored.add(name)
             continue
         path = base / name
@@ -228,8 +231,16 @@ def build(root: Path, repo: Path, *, requirements: tuple[str, ...] = ("knowkit-w
         for item in dist.files or []:
             if "__pycache__" in item.parts:
                 continue
-            if ".." in item.parts or item.is_absolute():
+            if item.is_absolute():
                 raise RuntimeError("unsafe distribution path")
+            leading = next((i for i, part in enumerate(item.parts) if part != ".."), len(item.parts))
+            if ".." in item.parts[leading:]:
+                raise RuntimeError("unsafe distribution path")
+            if leading:
+                # pip/uv record console scripts and data files relative to site-packages
+                # (e.g. ../../../bin/jsonschema). They are outside the importable closure and
+                # are never copied; raising here broke every runtime build.
+                continue
             source = Path(dist.locate_file(item))
             try:
                 info = source.lstat()

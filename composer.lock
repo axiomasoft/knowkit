@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "10543fb39b3d29cec3380c713a6221ad",
+    "content-hash": "96a3ea2a3e36c5858d895510b2820c52",
     "packages": [],
     "packages-dev": [
         {
@@ -13,7 +13,7 @@
             "dist": {
                 "type": "path",
                 "url": "packages/core",
-                "reference": "1b9a697dbde6658989b01c25c7931b2bc0f97e1c"
+                "reference": "1128f2c1cfca548945bf7225ba0ebdf1736c8db0"
             },
             "require": {
                 "ext-json": "*",
@@ -22,7 +22,9 @@
                 "php": ">=8.3"
             },
             "suggest": {
-                "ext-pdo_pgsql": "Required when explicitly using the PostgreSQL adapter"
+                "ext-pdo_pgsql": "Required when explicitly using the PostgreSQL adapter",
+                "ext-zlib": "Required when using gzip blob compression",
+                "ext-zstd": "Required when using zstd blob compression"
             },
             "bin": [
                 "bin/knowkit"
@@ -346,7 +348,8 @@
                     "type": "github"
                 }
             ],
-            "time": "2026-11-03T12:14:22+00:00"
+            "time": "2026-11-03T12:14:22+00:00",
+            "published-time": "2026-11-03T12:14:36+00:00"
         },
         {
             "name": "phpunit/php-code-coverage",
@@ -2120,5 +2123,5 @@
     "platform-overrides": {
         "php": "8.3.0"
     },
-    "plugin-api-version": "2.6.0"
+    "plugin-api-version": "2.11.0"
 }

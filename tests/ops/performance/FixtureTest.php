@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace KnowKit\Tests\Ops\Performance;
 
 use KnowKit\Load\Report;
+use KnowKit\Tests\Tooling\DonorWitness;
 use KnowKit\Tooling\Qa;
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
@@ -30,7 +31,7 @@ final class FixtureTest extends TestCase
         self::assertCount(5, $receipt['sources']);
         foreach ($receipt['sources'] as $source) {
             self::assertSame($source['sha256'], $source['observedSha256']);
-            self::assertSame($source['sha256'], hash_file('sha256', $qa->file($source['cachePath'])));
+            self::assertSame($source['sha256'], DonorWitness::sha256($qa->root, $source['cachePath'], $source['url']));
             self::assertContains($source['decision'], ['adapt', 'reject']);
             self::assertNotEmpty($source['license']);
             self::assertNotEmpty($source['reason']);

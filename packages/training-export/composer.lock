@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "0d10f7df27585cb5763751b5c1290ce3",
+    "content-hash": "9e3fa334a45dc20abcb128df8a681d81",
     "packages": [
         {
             "name": "knowkit/context-compilers",
@@ -12,10 +12,10 @@
             "dist": {
                 "type": "path",
                 "url": "../context-compilers",
-                "reference": "051e05373e05c4e976efc927e6a34dc648626836"
+                "reference": "e662b50e3e8c536918a673c1ccc82c93636bdafb"
             },
             "require": {
-                "knowkit/core": "dev-main",
+                "knowkit/core": "^0.1 || ^1.0 || ^2.0 || dev-main",
                 "php": ">=8.3"
             },
             "require-dev": {
@@ -1862,5 +1862,5 @@
     "platform-overrides": {
         "php": "8.3.0"
     },
-    "plugin-api-version": "2.6.0"
+    "plugin-api-version": "2.11.0"
 }

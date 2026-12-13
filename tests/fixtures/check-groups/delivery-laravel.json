@@ -1,8 +1,8 @@
 {
   "schemaVersion": "check-group:1",
   "group": "delivery:laravel",
-  "fixtureVersion": "1.1.0",
-  "versionRationale": "Add authored raw argv negatives for duplicate flags and invalid command/option ordering: Artisan must preserve core grammar rejection before dispatch. Existing expected digests/outcomes are unchanged. Initial opt-in, host identity and CLI vectors derive from approved API/delivery contracts; profile JSON preserves empty objects for core validation.",
+  "fixtureVersion": "1.1.1",
+  "versionRationale": "Add authored raw argv negatives for duplicate flags and invalid command/option ordering: Artisan must preserve core grammar rejection before dispatch. Existing expected digests/outcomes are unchanged. Initial opt-in, host identity and CLI vectors derive from approved API/delivery contracts; profile JSON preserves empty objects for core validation. 1.1.1: packages/laravel/composer.lock digest refreshed after composer.json constraints moved to ^0.1 || ^1.0 || ^2.0 || dev-main (regenerated with composer update --lock; no dependency versions changed); authored fixtures and outcomes are unchanged.",
   "rights": {
     "license": "LicenseRef-KnowKit-Private",
     "origin": "Project-authored synthetic request/host/profile fixtures. Donor patterns and provenance are recorded separately in P7.1-reuse.json.",
@@ -131,7 +131,7 @@
     "requiredBackend": "No external database or model provider required: delivery registration is inert, SQL publication copies core files without executing them. Core-only install uses an offline path Composer repository.",
     "composerLock": {
       "path": "packages/laravel/composer.lock",
-      "sha256": "b12add8c96b6e37f7cb22f512c448efe65a42b619c2428dd49578b2a7413767d"
+      "sha256": "3c31e81da51c991e80f983bb7ad341d268f831341f3019626329b37eaa101e45"
     }
   }
 }

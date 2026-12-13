@@ -1,7 +1,6 @@
 name: KnowKit deep nightly verification
+# On demand only: the owner triggers deep checks manually; no scheduled runs.
 on:
-  schedule:
-    - cron: '0 2 * * *'
   workflow_dispatch:
 permissions:
   contents: read
@@ -124,16 +123,40 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962 # 2.40.0
+        with:
+          php-version: '8.3'
+          extensions: pdo, pdo_pgsql, mbstring, dom, xml, xmlwriter, intl
+          tools: composer:v2
+          coverage: none
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.12'
-      - name: Install bubblewrap and uv
+      - name: Install bubblewrap, the worker environment and PHP dependencies
         run: |
           sudo apt-get update && sudo apt-get install -y bubblewrap
           python -m pip install uv==0.12.0
           uv sync --project python/knowkit-worker --frozen
-      - name: Run knowkit-worker sandbox probe under unshare-net bubblewrap
+          composer install --no-interaction --no-progress --prefer-dist
+      - name: Allow user namespaces and delegate a cpu/memory/pids cgroup to the runner user
         run: |
-          bwrap --unshare-net --ro-bind / / --dev /dev --proc /proc --tmpfs /tmp \
-            uv run --project python/knowkit-worker --frozen --offline \
-            python -m knowkit_worker.sandbox_probe
+          set -euo pipefail
+          # Ubuntu 24.04 AppArmor blocks the unprivileged user namespaces bubblewrap needs.
+          if [ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          parent=/sys/fs/cgroup/knowkit-ci
+          sudo mkdir -p "$parent/runner"
+          echo '+cpu +memory +pids' | sudo tee /sys/fs/cgroup/cgroup.subtree_control >/dev/null
+          echo '+cpu +memory +pids' | sudo tee "$parent/cgroup.subtree_control" >/dev/null
+          sudo chown -R "$(id -u):$(id -g)" "$parent"
+      # The production supervisor path: build the runtime (BOM + seccomp filter), run the
+      # in-sandbox probe, then jobs under bubblewrap --unshare-all + seccomp + cgroup limits.
+      - name: Real bubblewrap + seccomp + cgroup sandbox with the in-sandbox probe
+        run: |
+          set -euo pipefail
+          # Join the delegated subtree so the supervisor can move workers into job cgroups.
+          echo $$ | sudo tee /sys/fs/cgroup/knowkit-ci/runner/cgroup.procs >/dev/null
+          vendor/bin/phpunit --configuration phpunit.xml tests/worker/protocol/SandboxTest.php
+        env:
+          KNOWKIT_TEST_CGROUP_PARENT: /sys/fs/cgroup/knowkit-ci

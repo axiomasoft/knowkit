@@ -1,8 +1,8 @@
 {
   "schemaVersion": "check-group:1",
   "group": "delivery:cli",
-  "fixtureVersion": "1.0.0",
-  "versionRationale": "Initial independent authored outcomes and immutable text fixture; empty member migration closes a discovered persistence gap. No expected-output snapshot rewrite.",
+  "fixtureVersion": "1.0.1",
+  "versionRationale": "Initial independent authored outcomes and immutable text fixture; empty member migration closes a discovered persistence gap. No expected-output snapshot rewrite. 1.0.1: composer.lock digest refreshed after composer.json constraints moved to ^0.1 || ^1.0 || ^2.0 || dev-main (regenerated with composer update --lock; no dependency versions changed); authored fixtures and outcomes are unchanged.",
   "rights": {
     "license": "LicenseRef-KnowKit-Private",
     "origin": "Project-authored synthetic support/empty TXT and CLI assertions. No external dataset or credentials.",
@@ -120,7 +120,7 @@
   "components": {
     "composerLock": {
       "path": "composer.lock",
-      "sha256": "d76fdb70e0f66cf5f2b7f2a85cc1f8be3cfe0941dfb6eda3969981bf91c474bd"
+      "sha256": "dbbc7b0222487e20176750e028896663a33eb1bf3a5faba8294b673e06de385e"
     },
     "phpFloor": "8.3",
     "requiredBackend": "PostgreSQL (unavailable is failure, never skip)"

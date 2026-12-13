@@ -1,8 +1,8 @@
 {
   "schemaVersion": "check-group:1",
   "group": "tooling:baseline",
-  "fixtureVersion": "1.0.1",
-  "versionRationale": "Initial deliberate synthetic bootstrap corpus plus P4.5 packages/core bin/knowkit root composer.lock digest update: fail-closed JUnit adversaries, PHP-only discovery canary and actual isolated Composer/PostgreSQL assertions. Expected digests bind authored fixture bytes; changing expectations requires a new fixture version and an explanatory rationale.",
+  "fixtureVersion": "1.0.2",
+  "versionRationale": "Initial deliberate synthetic bootstrap corpus plus P4.5 packages/core bin/knowkit root composer.lock digest update: fail-closed JUnit adversaries, PHP-only discovery canary and actual isolated Composer/PostgreSQL assertions. Expected digests bind authored fixture bytes; changing expectations requires a new fixture version and an explanatory rationale. 1.0.2: composer.lock digest refreshed after composer.json constraints moved to ^0.1 || ^1.0 || ^2.0 || dev-main (regenerated with composer update --lock; no dependency versions changed); authored fixtures and outcomes are unchanged. The 1.0.2 child.php fixture reads $_SERVER['argv'] because PHP 8.5 reports register_argc_argv=0 under the CLI SAPI; its scenarios and expected outcomes are unchanged.",
   "rights": {
     "license": "LicenseRef-KnowKit-Private",
     "origin": "Project-authored synthetic QA inputs; adapted test patterns are qualified in docs/architecture/P1.2-reuse.json. No document/provider data.",
@@ -98,7 +98,7 @@
     },
     {
       "path": "tests/tooling/baseline/fixtures/v1/child.php",
-      "sha256": "6af71b73435f149b3d773239a148d95fd0342f44e8da6917359fb38db7ff8795",
+      "sha256": "aa79f33d209c76a88fe20a0847dabf67d434163655abca37e6a366006c91c7eb",
       "expected": {
         "valid": "passed",
         "child-failure": "rejected_exit_17",
@@ -126,7 +126,7 @@
   "components": {
     "composerLock": {
       "path": "composer.lock",
-      "sha256": "d76fdb70e0f66cf5f2b7f2a85cc1f8be3cfe0941dfb6eda3969981bf91c474bd",
+      "sha256": "dbbc7b0222487e20176750e028896663a33eb1bf3a5faba8294b673e06de385e",
       "platformPhp": "8.3.0",
       "updatePolicy": "Update lockfile and fixture version/rationale together; rerun installation assertions."
     },

@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "b6ddff64d932b8e3b58afb0c083477a0",
+    "content-hash": "3e7c8ddd13a232874a829dcb1cc4a546",
     "packages": [
         {
             "name": "knowkit/core",
@@ -12,7 +12,7 @@
             "dist": {
                 "type": "path",
                 "url": "../core",
-                "reference": "1b9a697dbde6658989b01c25c7931b2bc0f97e1c"
+                "reference": "1128f2c1cfca548945bf7225ba0ebdf1736c8db0"
             },
             "require": {
                 "ext-json": "*",
@@ -21,7 +21,9 @@
                 "php": ">=8.3"
             },
             "suggest": {
-                "ext-pdo_pgsql": "Required when explicitly using the PostgreSQL adapter"
+                "ext-pdo_pgsql": "Required when explicitly using the PostgreSQL adapter",
+                "ext-zlib": "Required when using gzip blob compression",
+                "ext-zstd": "Required when using zstd blob compression"
             },
             "bin": [
                 "bin/knowkit"
@@ -2056,7 +2058,6 @@
     "aliases": [],
     "minimum-stability": "stable",
     "stability-flags": {
-        "knowkit/context-compilers": 20,
         "knowkit/core": 20
     },
     "prefer-stable": true,
@@ -2064,9 +2065,9 @@
     "platform": {
         "php": ">=8.3"
     },
-    "platform-dev": [],
+    "platform-dev": {},
     "platform-overrides": {
         "php": "8.3.0"
     },
-    "plugin-api-version": "2.6.0"
+    "plugin-api-version": "2.11.0"
 }

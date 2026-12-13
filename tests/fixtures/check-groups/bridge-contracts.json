@@ -1,8 +1,8 @@
 {
   "schemaVersion": "check-group:1",
   "group": "bridge:contracts",
-  "fixtureVersion": "1.0.1",
-  "versionRationale": "1.0.1 corrects authored canonical CitationRef origin to approved schema value source (verbatim is provenanceKind, not origin), and aligns the golden old locator fragment:v1 with the exact identity-map locator. Independently authored outcomes and hash-domain expectations are unchanged. This is a pre-acceptance fixture contract correction, not a response snapshot rewrite. Future digest changes require a new version and explicit behavior/provenance rationale.",
+  "fixtureVersion": "1.0.2",
+  "versionRationale": "1.0.1 corrects authored canonical CitationRef origin to approved schema value source (verbatim is provenanceKind, not origin), and aligns the golden old locator fragment:v1 with the exact identity-map locator. Independently authored outcomes and hash-domain expectations are unchanged. This is a pre-acceptance fixture contract correction, not a response snapshot rewrite. Future digest changes require a new version and explicit behavior/provenance rationale. 1.0.2: packages/agentools-bridge/composer.lock digest refreshed after composer.json constraints moved to ^0.1 || ^1.0 || ^2.0 || dev-main (regenerated with composer update --lock; no dependency versions changed); authored fixtures and outcomes are unchanged.",
   "rights": {
     "license": "LicenseRef-KnowKit-Private",
     "origin": "Project-authored synthetic compatibility inputs and independently authored expectations, plus pinned private Agentools source digests. Donor copyright 2026 Dmitry Vostrikov retained. Private local reuse authority only.",
@@ -109,7 +109,7 @@
   "components": {
     "composerLock": {
       "path": "packages/agentools-bridge/composer.lock",
-      "sha256": "11604d4b356ed825a5cd4cccdd979e530f77c5d881e8238c506f813c43aa88eb"
+      "sha256": "ec8faf4972c29f3770abd06f4b8f516fb8c2797c0dcb9360a96f936c5438e912"
     },
     "phpFloor": "8.4",
     "sourceRevision": "2054acda51eb69eca1579c78900858c5ff3de01e",

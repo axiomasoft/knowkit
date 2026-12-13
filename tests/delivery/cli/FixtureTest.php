@@ -21,7 +21,7 @@ final class FixtureTest extends TestCase
         $qa = new Qa($root);
         $manifest = $qa->json('tests/fixtures/check-groups/delivery-cli.json');
         $qa->fixtures($manifest);
-        self::assertSame('1.0.0', $manifest['fixtureVersion']);
+        self::assertSame('1.0.1', $manifest['fixtureVersion']);
         self::assertSame(['R01-A02'], array_column($manifest['deferredCases'], 'id'));
         self::assertNotContains('R01-A02', $manifest['requiredCaseIds']);
         $commands = $qa->json('tests/delivery/cli/fixtures/v1/commands.json');

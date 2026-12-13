@@ -657,7 +657,14 @@ final class Qa
 if (realpath($_SERVER['SCRIPT_FILENAME'] ?? '') === __FILE__) {
     try {
         $qa = new Qa(dirname(__DIR__));
-        $args = array_slice($argv, 1);
+        // $_SERVER['argv'], not $argv: PHP 8.5 reports register_argc_argv=0 under the CLI SAPI.
+        $argv = $_SERVER['argv'] ?? null;
+        Qa::ensure(is_array($argv) && array_is_list($argv), 'missing CLI arguments');
+        $args = [];
+        foreach (array_slice($argv, 1) as $arg) {
+            Qa::ensure(is_string($arg), 'CLI arguments must be strings');
+            $args[] = $arg;
+        }
         if (($args[0] ?? '') === '--check') {
             Qa::ensure(count($args) === 2 && in_array($args[1], ['dag', 'config'], true), 'unknown static check');
             $report = ['outcome' => 'success', 'check' => $args[1], 'details' => $qa->{$args[1]}()];

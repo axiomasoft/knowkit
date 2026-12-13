@@ -1,8 +1,8 @@
 {
   "schemaVersion": "check-group:1",
   "group": "delivery:http",
-  "fixtureVersion": "1.0.0",
-  "versionRationale": "Initial independently authored HTTP route/status cases, immutable identities, hostile boundary inputs and committed-usage regressions. Digests qualify the reviewed local contract, not generated response snapshots.",
+  "fixtureVersion": "1.0.1",
+  "versionRationale": "Initial independently authored HTTP route/status cases, immutable identities, hostile boundary inputs and committed-usage regressions. Digests qualify the reviewed local contract, not generated response snapshots. 1.0.1: packages/http/composer.lock digest refreshed after composer.json constraints moved to ^0.1 || ^1.0 || ^2.0 || dev-main (regenerated with composer update --lock; no dependency versions changed); authored fixtures and outcomes are unchanged.",
   "rights": {
     "license": "LicenseRef-KnowKit-Private",
     "origin": "Project-authored synthetic HTTP corpus. No real document, personal data or credentials.",
@@ -127,7 +127,7 @@
   "components": {
     "composerLock": {
       "path": "packages/http/composer.lock",
-      "sha256": "5b9c11ca88970c8324c29675518f77ab838f3638e58b3c70d3cd83401f561611"
+      "sha256": "eb3a047f9914d75a0708c0d2d9a4b22eae22d242a61b583325623b4b2c0bc799"
     },
     "phpFloor": "8.3",
     "requiredBackend": "PostgreSQL; absence is failure, never skip"
