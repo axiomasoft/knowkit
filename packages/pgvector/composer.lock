@@ -4,7 +4,7 @@
         "Read more about it at https://getcomposer.org/doc/01-basic-usage.md#installing-dependencies",
         "This file is @generated automatically"
     ],
-    "content-hash": "33c05c54c004154f935423801f039c8c",
+    "content-hash": "fc3148d47e5ca1f8c606b45e115f24b0",
     "packages": [
         {
             "name": "knowkit/core",

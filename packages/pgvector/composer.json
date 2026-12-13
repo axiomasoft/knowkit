@@ -6,7 +6,7 @@
     "require": {
         "php": ">=8.3",
         "ext-pdo_pgsql": "*",
-        "knowkit/core": "^0.1 || ^1.0 || ^2.0 || @dev"
+        "knowkit/core": "^0.1 || ^1.0 || ^2.0 || dev-main"
     },
     "require-dev": {
         "phpunit/phpunit": "^11.5"
