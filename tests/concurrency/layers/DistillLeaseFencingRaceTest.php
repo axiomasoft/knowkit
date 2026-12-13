@@ -43,7 +43,8 @@ final class DistillLeaseFencingRaceTest extends TestCase
             $worker2Code = <<<'PHP'
 require $argv[1] . '/vendor/autoload.php';
 require $argv[1] . '/tests/jobs/leases/Fixture.php';
-$pdo = new PDO($argv[2]);
+// The DSN may omit the user (coverage job passes TEST_PG_USER separately); an explicit user in the DSN still wins.
+$pdo = new PDO($argv[2], getenv('TEST_PG_USER') ?: null, getenv('TEST_PG_PASSWORD') ?: null);
 $pdo->exec('SET ROLE ' . $argv[6]);
 $pdo->exec('SET search_path TO ' . $argv[3]);
 $db = new \KnowKit\Adapter\Postgres\Catalog\Connection($pdo, $argv[3]);

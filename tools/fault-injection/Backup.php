@@ -21,16 +21,20 @@ final class Backup
         mkdir($this->directory, 0700);
         $this->environment = getenv();
         $dsn = getenv('TEST_PG_DSN') ?: 'pgsql:host=127.0.0.1;port=55432;dbname=knowkit_test';
+        $fromDsn = [];
         foreach (explode(';', substr($dsn, 6)) as $component) {
             [$name, $value] = explode('=', $component, 2);
-            $variable = ['host' => 'PGHOST', 'port' => 'PGPORT', 'dbname' => 'PGDATABASE', 'sslmode' => 'PGSSLMODE'][$name] ?? null;
+            $variable = ['host' => 'PGHOST', 'port' => 'PGPORT', 'dbname' => 'PGDATABASE', 'sslmode' => 'PGSSLMODE',
+                'user' => 'PGUSER', 'password' => 'PGPASSWORD'][$name] ?? null;
             if ($variable === null) {
                 throw new \RuntimeException('Unsupported disposable PostgreSQL DSN option');
             }
-            $this->environment[$variable] = $value;
+            $fromDsn[$variable] = $value;
         }
-        $this->environment['PGUSER'] = getenv('TEST_PG_USER') ?: 'knowkit_test';
-        $this->environment['PGPASSWORD'] = getenv('TEST_PG_PASSWORD') ?: '';
+        // Credentials embedded in the DSN (as the CI concurrency job passes them) win over TEST_PG_USER/PASSWORD.
+        $fromDsn['PGUSER'] ??= getenv('TEST_PG_USER') ?: 'knowkit_test';
+        $fromDsn['PGPASSWORD'] ??= getenv('TEST_PG_PASSWORD') ?: '';
+        $this->environment = array_replace($this->environment, $fromDsn);
         $this->environment['PGCONNECT_TIMEOUT'] = '5';
         $configured = getenv('TEST_PG_BIN');
         if ($configured === false || $configured === '') {

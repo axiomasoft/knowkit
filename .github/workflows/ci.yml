@@ -244,7 +244,8 @@ jobs:
     timeout-minutes: 20
     services:
       postgres:
-        image: postgres:17
+        # The Core suite includes pgvector concurrency races (VectorIterativeScanIsolationRaceTest).
+        image: pgvector/pgvector:pg17
         env:
           POSTGRES_USER: knowkit_test
           POSTGRES_DB: knowkit_test
@@ -271,6 +272,7 @@ jobs:
         run: vendor/bin/phpunit --testsuite Core --exclude-group delivery:readiness --coverage-clover coverage/clover.xml --coverage-text=coverage/summary.txt
         env:
           TEST_PG_DSN: pgsql:host=127.0.0.1;port=${{ job.services.postgres.ports['5432'] }};dbname=knowkit_test
+          TEST_VECTOR_PG_DSN: pgsql:host=127.0.0.1;port=${{ job.services.postgres.ports['5432'] }};dbname=knowkit_test
           TEST_PG_USER: knowkit_test
       - name: Spec contract, license audit, and composer audit
         run: |
