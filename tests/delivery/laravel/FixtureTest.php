@@ -23,7 +23,7 @@ final class FixtureTest extends TestCase
         $qa = new Qa($root);
         $manifest = $qa->json('tests/fixtures/check-groups/delivery-laravel.json');
         $qa->fixtures($manifest);
-        self::assertSame('1.1.0', $manifest['fixtureVersion']);
+        self::assertSame('1.1.1', $manifest['fixtureVersion']);
         self::assertContains('R18-A01', $manifest['requiredCaseIds']);
         self::assertContains('R18-A02', $manifest['requiredCaseIds']);
         $receipt = $qa->json('tests/delivery/laravel/evidence/P7.1-reuse.json');

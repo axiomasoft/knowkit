@@ -23,7 +23,7 @@ final class FixtureTest extends TestCase
         $qa = new Qa(Fixture::root());
         $manifest = $qa->json('tests/fixtures/check-groups/delivery-http.json');
         $qa->fixtures($manifest);
-        self::assertSame('1.0.0', $manifest['fixtureVersion']);
+        self::assertSame('1.0.1', $manifest['fixtureVersion']);
         foreach (['UNAUTHENTICATED', 'TENANT-SPOOF', 'IDEMPOTENCY-REPLAY', 'EPOCH-CONFLICT', 'SCHEMA-MISMATCH',
             'OVERSIZED-UPLOAD', 'REVOKED-PREVIEW', 'UNKNOWN-POLICY', 'R18-A01', 'R18-A02', 'R35-A01', 'R35-A02'] as $id) {
             self::assertContains($id, $manifest['requiredCaseIds']);

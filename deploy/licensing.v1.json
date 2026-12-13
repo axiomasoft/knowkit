@@ -3,7 +3,7 @@
   "scope": "Unpublished local source reuse and development inventory; no runtime adapter certification.",
   "composerLock": {
     "path": "composer.lock",
-    "sha256": "d76fdb70e0f66cf5f2b7f2a85cc1f8be3cfe0941dfb6eda3969981bf91c474bd"
+    "sha256": "dbbc7b0222487e20176750e028896663a33eb1bf3a5faba8294b673e06de385e"
   },
   "qualificationFiles": [
     "licenses/qualifications/agentools-source-patterns.json",

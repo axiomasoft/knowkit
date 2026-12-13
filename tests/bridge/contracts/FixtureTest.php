@@ -19,7 +19,7 @@ final class FixtureTest extends TestCase
         $qa = new Qa(Support::root());
         $manifest = $qa->json('tests/fixtures/check-groups/bridge-contracts.json');
         $qa->fixtures($manifest);
-        self::assertSame('1.0.1', $manifest['fixtureVersion']);
+        self::assertSame('1.0.2', $manifest['fixtureVersion']);
         self::assertNotEmpty($manifest['versionRationale']);
         self::assertFalse($manifest['rights']['redistributionAllowed']);
         self::assertSame(Support::PIN, InstalledVersions::getReference('agentools/platform-core'));
