@@ -54,8 +54,7 @@ final class AdapterRegistry
 
     public function boot(): void
     {
-        $validators = [];
-        foreach ($this->entries as $key => [$descriptor]) {
+        foreach ($this->entries as [$descriptor]) {
             $graph = [];
             foreach ($descriptor->capabilities as $capability) {
                 if (isset($graph[$capability->id->value])) {
@@ -84,14 +83,9 @@ final class AdapterRegistry
             foreach (array_keys($graph) as $name) {
                 $visit($name);
             }
-            $schema = $descriptor->configSchema->toWire();
-            $schemaId = $schema->string('$id');
-            $validators[$key] = [
-                'validator' => new ContractValidator(new SchemaSet([$schemaId => $schema])),
-                'schemaId' => $schemaId,
-            ];
         }
-        $this->validators = $validators;
+        // Config schemas compile lazily in validate() so unsupported adapters fail capability checks first.
+        $this->validators = [];
         $this->booted = true;
     }
 
