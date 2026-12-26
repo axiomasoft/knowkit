@@ -32,8 +32,8 @@ final readonly class CacheTelemetryNormalizer
             $details['cache_write_tokens'] ?? null,
         ]);
 
-        $anthropicStyle = array_key_exists('cache_read_input_tokens', $usage)
-            || array_key_exists('cache_creation_input_tokens', $usage);
+        $anthropicStyle = isset($usage['cache_read_input_tokens'])
+            || isset($usage['cache_creation_input_tokens']);
         $uncached = null;
         if ($anthropicStyle) {
             // Anthropic reports input_tokens as the uncached remainder.

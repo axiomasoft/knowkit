@@ -13,6 +13,9 @@ use KnowKit\Domain\ValueGuard;
 /** Immutable read adapter record; identity resolution is never access authorization. */
 final readonly class Mapping
 {
+    /** @var array<string, CitationRef> */
+    private array $citationsByLocator;
+
     /** @param list<Locator> $locators */
     private function __construct(
         public ReleaseIdentity $release,
@@ -26,6 +29,13 @@ final readonly class Mapping
                 throw new DomainFailure(outcome: Outcome::Incompatible, errorCode: 'immutable_conflict');
             }
         }
+        $index = [];
+        if ($target !== null) {
+            foreach ($target->citations as $binding) {
+                $index[Jcs::canonicalize($binding->legacy->toWire())] = $binding->canonical;
+            }
+        }
+        $this->citationsByLocator = $index;
     }
 
     public static function fromOriginals(ReleaseIdentity $release, CanonicalTarget $target): self
@@ -63,12 +73,7 @@ final readonly class Mapping
         if ($this->target === null || $locator->release->key() !== $this->release->key()) {
             return null;
         }
-        foreach ($this->target->citations as $binding) {
-            if (Jcs::canonicalize($binding->legacy->toWire()) === Jcs::canonicalize($locator->toWire())) {
-                return $binding->canonical;
-            }
-        }
 
-        return null;
+        return $this->citationsByLocator[Jcs::canonicalize($locator->toWire())] ?? null;
     }
 }

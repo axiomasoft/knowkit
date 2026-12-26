@@ -77,7 +77,9 @@ final readonly class ThinkingBlockStripper
                 $visible .= substr($content, $offset, $start - $offset);
             }
             if ($match[1][0] !== '') {
-                $openTags[] = strtolower($match[1][0]);
+                if (!str_ends_with($tag, '/>')) {
+                    $openTags[] = strtolower($match[1][0]);
+                }
             } elseif ($openTags === []) {
                 $visible .= $tag;
             } elseif (end($openTags) === strtolower($match[2][0])) {

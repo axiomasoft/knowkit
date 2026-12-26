@@ -27,7 +27,8 @@ final readonly class ContextMap
         if ($context->identity->tenant->value !== $scope->tenantId->value
             || $context->identity->actorRef->value !== $scope->actorId->value
             || $context->purpose !== $scope->purpose
-            || substr($hostScopeHash->value, strlen('sha-256:')) !== $scope->hostScopeHash->value) {
+            || !str_starts_with($hostScopeHash->value, 'sha-256:')
+            || !hash_equals(substr($hostScopeHash->value, strlen('sha-256:')), $scope->hostScopeHash->value)) {
             throw new DomainFailure(outcome: Outcome::Denied, errorCode: 'scope_mismatch');
         }
 
