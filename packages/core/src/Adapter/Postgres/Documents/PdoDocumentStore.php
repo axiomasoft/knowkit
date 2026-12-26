@@ -196,6 +196,7 @@ final readonly class PdoDocumentStore
         }
     }
 
+    /** @param array<string, mixed> $values */
     private function insert(string $table, array $values): bool
     {
         $columns = array_keys($values);

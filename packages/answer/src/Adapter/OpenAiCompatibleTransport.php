@@ -64,6 +64,7 @@ final readonly class OpenAiCompatibleTransport implements ModelTransport
     private function deploymentFor(A\TransportRequest $request): Deployment
     {
         if ($this->deploymentResolver !== null) {
+            /** @var mixed $resolved */
             $resolved = ($this->deploymentResolver)($request->identity->binding);
             if (!$resolved instanceof Deployment) {
                 throw new A\TransportUnavailable(A\UnavailableComponent::Transport);

@@ -178,7 +178,10 @@ final readonly class PdoDependencyStore implements DependencyStore
         }
     }
 
-    /** @param list<string> $chunks @return list<string> */
+    /**
+     * @param list<string> $chunks
+     * @return list<string>
+     */
     private function usageSources(array $chunks): array
     {
         $rows = $this->db->execute('WITH RECURSIVE ancestors(id) AS (SELECT value::text COLLATE "C" FROM jsonb_array_elements_text(?::jsonb)'
@@ -187,7 +190,7 @@ final readonly class PdoDependencyStore implements DependencyStore
             . $this->db->table('dependency_nodes') . ' n JOIN ancestors a ON a.id=n.id WHERE n.tenant_id=? ORDER BY n.source_id',
             [json_encode($chunks, JSON_THROW_ON_ERROR), $this->tenant->value, $this->tenant->value])->fetchAll(\PDO::FETCH_COLUMN);
 
-        return $rows;
+        return array_values(array_map(static fn (mixed $v): string => (string) $v, $rows));
     }
 
     public function invalidate(D\LifecycleEvent $event): void
@@ -253,8 +256,10 @@ final readonly class PdoDependencyStore implements DependencyStore
         if (!$tenant->equals($this->tenant)) { self::fail('scope_mismatch',D\Outcome::Denied); }
         $this->tx->requireTenant($tenant,$write);
     }
+    /** @return array<string, mixed>|null */
     private function row(string $id): ?array
     { return $this->db->row('SELECT * FROM '.$this->db->table('dependency_nodes').' WHERE tenant_id=? AND id=?',[$this->tenant->value,$id]); }
+    /** @return array<string, mixed> */
     private function requireNode(D\ResourceRef $ref): array
     {
         $row=$this->row($ref->id->value);

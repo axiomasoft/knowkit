@@ -197,6 +197,7 @@ final readonly class PrivateFilesystem
         }
     }
 
+    /** @param array<int|string, mixed> $s */
     private function safeFile(array $s): void
     {
         if (

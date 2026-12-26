@@ -17,7 +17,7 @@ final readonly class PdoStagingGenerations
     /** Host-supplied application callbacks keep the Adapter -> Domain/Port boundary.
      * @param \Closure(D\Scope,D\ResourceRef,D\Operation): void $preparePolicy Outside SQL only.
      * @param \Closure(D\Scope,D\ResourceRef,D\Operation,JsonObject): void $requireAllow Local prepared-receipt validation only.
-     * @param \Closure(Candidate): array $verifyResources Full object and backend probe, outside SQL only.
+     * @param \Closure(Candidate): list<JsonObject> $verifyResources Full object and backend probe, outside SQL only.
      * @param \Closure(Candidate): void $verifyBackend Local persisted SQL reads only, under guards.
      * @param \Closure(Candidate): JsonObject $optionalProjections Persisted optional readiness, outside SQL only.
      * @param \Closure(D\TenantId,string,D\Ulid,D\Decimal,string,JsonObject): D\DomainEvent $createEvent Local assembly only.
@@ -166,6 +166,7 @@ final readonly class PdoStagingGenerations
         }
         $this->tx->lockGeneration(new D\GenerationId($w->get('generationId')), D\LockMode::Update); $this->tx->lockJob($lease->jobId, D\LockMode::Update);
     }
+    /** @return array<string, mixed> */
     private function generation(D\Lease $lease, Candidate $candidate): array
     {
         $w = $candidate->manifest->toWire();
@@ -174,6 +175,7 @@ final readonly class PdoStagingGenerations
         if ($g === null || $g['profile_id'] !== $w->get('profile')->get('id') || $g['embedding_space_digest'] !== $w->get('embeddingSpaceDigest')) { self::fail('generation_mismatch'); }
         return $g;
     }
+    /** @return array<string, mixed>|null */
     private function check(D\Lease $lease, Candidate $candidate): ?array
     {
         return $this->db->row('SELECT * FROM ' . $this->db->table('generation_checks') . ' WHERE tenant_id=? AND generation_id=?',

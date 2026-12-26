@@ -31,7 +31,11 @@ final readonly class StreamTransport implements Transport
      */
     public const MAX_RESPONSE_BYTES = 11184812 + 262144 + 262144 + 65536;
 
-    /** Host-owned authentication headers only; operation headers belong to Client. */
+    /**
+     * Host-owned authentication headers only; operation headers belong to Client.
+     *
+     * @param array<string, string> $authenticationHeaders
+     */
     public function __construct(
         private string $baseUrl,
         private array $authenticationHeaders = [],
@@ -81,6 +85,7 @@ final readonly class StreamTransport implements Transport
         }
     }
 
+    /** @return list<string> */
     private function headers(Request $request): array
     {
         $headers = ['Connection: close'];
@@ -126,6 +131,10 @@ final readonly class StreamTransport implements Transport
         return $body;
     }
 
+    /**
+     * @param list<string> $lines
+     * @return array{0: int, 1: array<string, string>}
+     */
     private function responseHeaders(array $lines): array
     {
         $status = 0;

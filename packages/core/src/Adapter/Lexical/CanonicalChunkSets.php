@@ -10,6 +10,7 @@ use KnowKit\Domain\Contract\{Jcs, JsonObject};
  */
 final readonly class CanonicalChunkSets
 {
+    /** @var array<string, D\ChunkingResult> */
     private array $sets;
     /** @param list<D\ChunkingResult> $sets */
     public function __construct(array $sets)

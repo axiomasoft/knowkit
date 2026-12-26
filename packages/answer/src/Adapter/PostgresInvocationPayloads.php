@@ -187,6 +187,7 @@ final readonly class PostgresInvocationPayloads implements InvocationPayloads
         }
     }
 
+    /** @return array<string, mixed> */
     private function metadata(InvocationPayloadRef $ref): array
     {
         if (!$ref->tenantId->equals($this->tenant)) {

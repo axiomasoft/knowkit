@@ -34,6 +34,7 @@ final readonly class PdoResourceLedger
         });
     }
 
+    /** @param array<string, mixed>|null $writer */
     private function source(BlobWriteReservation $r,?array $writer=null): void
     {
         $s=$this->db->row('SELECT lifecycle_state,lifecycle_epoch FROM '.$this->db->table('sources').' WHERE tenant_id=? AND id=?',
@@ -54,6 +55,7 @@ final readonly class PdoResourceLedger
         }
     }
 
+    /** @return array<string, mixed> */
     private function resource(BlobWriteReservation $r): array
     {
         $this->scoped($r->resource->tenantId);
@@ -88,6 +90,7 @@ final readonly class PdoResourceLedger
     public function canonicalKey(BlobWriteReservation $r,Sha256 $digest): string
     { $this->scoped($r->resource->tenantId); return $this->tenant->value.'/'.$r->sourceId->value.'/sha256/'.$digest->value.'/'.$r->resource->id->value; }
 
+    /** @return array{resource: array<string, mixed>, writer: array<string, mixed>} */
     public function inspectWriter(BlobWriteReservation $r): array
     {
         $this->scoped($r->resource->tenantId);
@@ -177,6 +180,7 @@ final readonly class PdoResourceLedger
         });
     }
 
+    /** @param array<string, mixed> $row */
     private function ref(array $row): BlobRef
     { return new BlobRef($this->tenant,new SourceId($row['source_id']),new Sha256($row['digest']),new Uint64((string)$row['byte_length']),$row['storage_id'],$row['object_version'],$row['owner_kind']); }
 
@@ -230,7 +234,11 @@ final readonly class PdoResourceLedger
         return new ResourcePage($this->tenant,$refs,$more && is_array($last)?new Cursor($this->tenant,(string)$last['id']):null);
     }
 
-    /** Frozen task/attempt binding only; P3.6 owns persistence/aggregation of the resulting receipt. */
+    /**
+     * Frozen task/attempt binding only; P3.6 owns persistence/aggregation of the resulting receipt.
+     *
+     * @return array<string, mixed>
+     */
     public function deletionBinding(ResourceRef $resource,AttemptId $attempt): array
     {
         $this->scoped($resource->tenantId);

@@ -47,7 +47,10 @@ final readonly class PdoVectorSearch
         return $this->result($scope, $view, $fallback ? $exact : $ann, $count, $recall, $fallback);
     }
 
-    /** @param list<string|null> $values */
+    /**
+     * @param list<string|null> $values
+     * @return list<array<string, mixed>>
+     */
     private function ann(array $values, VectorPayload $vector, int $k, string $storageFormat): array
     {
         $name = 'kk_authorized_' . bin2hex(random_bytes(12));
@@ -116,6 +119,7 @@ final readonly class PdoVectorSearch
         return $rows;
     }
 
+    /** @param array<int, array<string, mixed>> $rows */
     private function result(D\AuthorizedSearchScope $scope, ManifestView $view, array $rows, int $count, ?float $recall, bool $fallback): SearchResult
     {
         $candidates = [];

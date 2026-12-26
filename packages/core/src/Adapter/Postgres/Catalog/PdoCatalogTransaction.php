@@ -12,7 +12,9 @@ final class PdoCatalogTransaction implements CatalogTransaction
     private ?TenantId $tenant = null;
     private ?LockMode $tenantMode = null;
     private int $stage = 0;
+    /** @var array<int, string> */
     private array $last = [];
+    /** @var array<int, array<string, LockMode>> */
     private array $held = [];
 
     public function __construct(
@@ -89,7 +91,11 @@ final class PdoCatalogTransaction implements CatalogTransaction
         }
     }
 
-    /** A tenant update barrier is sufficient; shared usage writes require every affected source guard. */
+    /**
+     * A tenant update barrier is sufficient; shared usage writes require every affected source guard.
+     *
+     * @param list<string> $sources
+     */
     public function requireUsageGuards(TenantId $tenant, KbId $kb, array $sources): void
     {
         $this->requireTenant($tenant);

@@ -65,6 +65,7 @@ final readonly class GroundingEvidenceReader
         return $evidence;
     }
 
+    /** @param D\Result<object> $result */
     private function requireSuccess(D\Result $result): void
     {
         if ($result->outcome !== D\Outcome::Success) {

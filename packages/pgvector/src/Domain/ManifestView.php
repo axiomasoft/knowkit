@@ -87,6 +87,7 @@ final readonly class ManifestView
         self::invalid();
     }
 
+    /** @param array<string, mixed> $row */
     public function assertGeneration(array $row): void
     {
         if ($row['tenant_id'] !== $this->tenant->value || $row['kb_id'] !== $this->kb->value
@@ -98,6 +99,7 @@ final readonly class ManifestView
         }
     }
 
+    /** @param array<string, mixed> $row */
     public function assertMembership(array $row): void
     {
         $chunk = $this->chunk($row['chunk_id']);

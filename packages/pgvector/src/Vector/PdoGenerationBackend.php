@@ -50,6 +50,7 @@ final readonly class PdoGenerationBackend implements GenerationReadBackend
         return new ManifestView($manifest, $sets, $this->space);
     }
 
+    /** @return array<string, mixed> */
     public function generation(ManifestView $view): array
     {
         $row = $this->db->row('SELECT * FROM ' . $this->db->table('index_generations')
@@ -108,6 +109,7 @@ final readonly class PdoGenerationBackend implements GenerationReadBackend
         return [$format->table($this->db), $format->selectColumns()];
     }
 
+    /** @param array<string, mixed> $row */
     private function assertVector(array $row): void
     {
         if ($row['vector_literal'] === null || $row['space_digest'] !== $this->space->digest()->value) {

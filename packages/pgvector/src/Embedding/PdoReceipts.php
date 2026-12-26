@@ -135,6 +135,7 @@ final readonly class PdoReceipts implements EmbeddingReceiptStore
             && $left->failureOutcome === $right->failureOutcome;
     }
 
+    /** @return array<string, mixed>|null */
     private function head(Scope $scope, Fingerprint $request, bool $lock = false): ?array
     {
         $sql = $this->sql(self::HEAD_SQL, 'embedding_requests') . ($lock ? ' FOR UPDATE' : '');
@@ -146,6 +147,7 @@ final readonly class PdoReceipts implements EmbeddingReceiptStore
         return $head;
     }
 
+    /** @param array<string, mixed> $row */
     private function hydrate(array $row, Fingerprint $scope, Fingerprint $request, Fingerprint $space): RequestReceipt
     {
         return new RequestReceipt($scope, $request, $space, (int) $row['attempt'], ReceiptStatus::from($row['status']),
@@ -153,6 +155,7 @@ final readonly class PdoReceipts implements EmbeddingReceiptStore
             $row['provider_request_id'], $row['failure_outcome'] === null ? null : Outcome::from($row['failure_outcome']));
     }
 
+    /** @return list<string> */
     private function key(Scope $scope, Fingerprint $request): array
     {
         return [$scope->tenantId->value, $scope->kbId->value, $request->value];

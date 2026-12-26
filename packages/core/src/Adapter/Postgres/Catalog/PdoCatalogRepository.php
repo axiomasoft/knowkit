@@ -694,6 +694,10 @@ final readonly class PdoCatalogRepository implements CatalogRepository
         }
     }
 
+    /**
+     * @param list<JsonObject> $sources
+     * @return array{0: array<string, mixed>, 1: ?KnowledgeBase}
+     */
     private function authorize(Scope $access, ResourceRef $resource, Operation $operation, array $sources = []): array
     {
         $this->transaction->requireTenant($access->tenantId, true);
@@ -718,6 +722,7 @@ final readonly class PdoCatalogRepository implements CatalogRepository
         return [$tenant, $kb];
     }
 
+    /** @return array<string, mixed>|null */
     private function replay(Scope $s, MutationContext $c, Operation $operation, Fingerprint $digest): ?array
     {
         $r = $this->db->row(
@@ -733,6 +738,7 @@ final readonly class PdoCatalogRepository implements CatalogRepository
         return json_decode((string) $r['response_blob'], true, 512, JSON_THROW_ON_ERROR);
     }
 
+    /** @param array<string, mixed> $response */
     private function accept(Scope $s, MutationContext $c, Operation $operation, Fingerprint $digest, array $response): void
     {
         $this->db->execute(
@@ -882,6 +888,7 @@ final readonly class PdoCatalogRepository implements CatalogRepository
         return $membership;
     }
 
+    /** @return list<string> */
     public function removeKnowledgeBase(Scope $scope, MutationContext $context): array
     {
         $operation = Operation::LifecycleDelete;

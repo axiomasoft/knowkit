@@ -52,6 +52,7 @@ final readonly class PdoSelectionCatalog implements SelectionCatalog
         return $this->inventory($snapshot, $generation, $row);
     }
 
+    /** @param array<string, mixed> $row */
     private function inventory(D\SnapshotRef $snapshot, D\GenerationId $generation, array $row): D\SelectionInventory
     {
         $manifest = new D\IndexManifest(StrictJson::decode($row['manifest_json']), $this->validator);

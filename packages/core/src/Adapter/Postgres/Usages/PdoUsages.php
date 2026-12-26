@@ -242,7 +242,10 @@ final readonly class PdoUsages implements DisclosureStore
         ])->rowCount() === 1;
     }
 
-    /** @param array<string,D\SourceId> $sources @param array<string,D\ResourceRef> $resources */
+    /**
+     * @param array<string, D\SourceId> $sources
+     * @param array<string, D\ResourceRef> $resources
+     */
     private function ancestors(D\Scope $scope, D\ResourceRef $ref, array &$sources, array &$resources): void
     {
         $sql = sprintf(self::ANCESTORS_SQL, $this->db->table('dependency_nodes'),

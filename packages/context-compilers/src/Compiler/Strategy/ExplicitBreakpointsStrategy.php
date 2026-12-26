@@ -43,7 +43,7 @@ final readonly class ExplicitBreakpointsStrategy
         $history = [...$stable, ...array_slice($history, $stableCount)];
 
         $cached = 0;
-        $toolsTokens = ($base->canonicalTools !== [] && ($hints['cache_breakpoint_tools'] ?? null) === 'ephemeral')
+        $toolsTokens = $base->canonicalTools !== []
             ? intdiv(strlen(Jcs::canonicalize($base->canonicalTools)) + 3, 4)
             : 0;
         $lastStatic = $static !== [] ? $static[array_key_last($static)] : null;

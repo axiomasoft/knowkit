@@ -11,7 +11,10 @@ use KnowKit\Domain\Contract\{Jcs, JsonObject, StrictJson};
 final readonly class ResourceInventory
 {
     public function __construct(private Connection $db) {}
-    /** @param list<D\ChunkingResult> $sets @return list<JsonObject> */
+    /**
+     * @param list<D\ChunkingResult> $sets
+     * @return list<JsonObject>
+     */
     public function resources(D\TenantId $tenant, array $sets): array
     {
         $refs = [];
@@ -77,7 +80,11 @@ final readonly class ResourceInventory
         if (Jcs::canonicalize($this->coverage(new D\TenantId($candidate->manifest->toWire()->get('tenantId')), $candidate->sets))
             !== Jcs::canonicalize($candidate->manifest->toWire()->get('coverage'))) { self::fail(); }
     }
-    /** Aggregate authoritative revision coverage once per exact revision. */
+    /**
+     * Aggregate authoritative revision coverage once per exact revision.
+     *
+     * @param list<D\ChunkingResult> $sets
+     */
     public function coverage(D\TenantId $tenant, array $sets): JsonObject
     {
         $revisions = [];

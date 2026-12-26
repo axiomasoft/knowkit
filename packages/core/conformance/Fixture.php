@@ -132,7 +132,11 @@ final readonly class Fixture
             'spans'=>[$span->toWire()->with('textDigest',$textDigest)],'contentDigest'=>$textDigest,'origin'=>'source']),$this->validator);
     }
 
-    /** Schema-valid packets for exercising a host's isolated test cache/usage persistence. */
+    /**
+     * Schema-valid packets for exercising a host's isolated test cache/usage persistence.
+     *
+     * @return array<string, mixed>
+     */
     public function artifacts(D\Scope $scope,D\SnapshotRef $snapshot,JsonObject $selection): array
     {
         $project = $this->projectOf($scope);

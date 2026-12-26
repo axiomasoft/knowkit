@@ -275,7 +275,10 @@ final readonly class PdoReadingStore implements ReadingStore
         }
     }
 
-    /** @param list<string> $ids @return array<string, true> */
+    /**
+     * @param list<string> $ids
+     * @return array<string, true>
+     */
     private function acceptedUnits(R\CitationRecord $record, bool $page, array $ids): array
     {
         if ($ids === []) {
@@ -294,6 +297,7 @@ final readonly class PdoReadingStore implements ReadingStore
         return array_fill_keys($rows, true);
     }
 
+    /** @param array<string, mixed> $row */
     private function blob(array $row, D\ExactSourceRef $source): R\BlobObject
     {
         if ($row['state'] !== 'accepted') {

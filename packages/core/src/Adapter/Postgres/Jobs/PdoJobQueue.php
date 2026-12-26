@@ -300,6 +300,7 @@ final readonly class PdoJobQueue implements WorkerJobs
             throw new D\DomainFailure(D\Outcome::Denied,'scope_mismatch');
         }
     }
+    /** @return array<string, mixed>|null */
     private function seed(D\JobId $id): ?array
     { return $this->db->row('SELECT * FROM '.$this->db->table('jobs').' WHERE tenant_id=? AND kb_id=? AND id=?',[$this->tenant(),$this->partition->kbId->value,$id->value]); }
     private function withLease(D\Lease $lease, \Closure $operation, bool $effect=false): mixed
@@ -311,6 +312,7 @@ final readonly class PdoJobQueue implements WorkerJobs
             return $operation($row);
         },false,$effect);
     }
+    /** @param array<string, mixed> $seed */
     private function guarded(array $seed, \Closure $operation, bool $skip=false, bool $effect=false): mixed
     {
         $prepared=false;
@@ -345,8 +347,13 @@ final readonly class PdoJobQueue implements WorkerJobs
             throw $error;
         }
     }
+    /** @param array<string, mixed> $row */
     private function durable(array $row): bool
     { return $row['scope_json']!==null && $row['processing_identity_json']!==null && $row['stage_plan_json']!==null && $row['processing_digest']!==null; }
+    /**
+     * @param array<string, mixed> $row
+     * @param array<string, mixed> $source
+     */
     private function binding(array $row,array $source,D\Lease $lease): bool
     {
         return Jcs::canonicalizeJson($row['scope_json'])===Jcs::canonicalize($lease->scope->toWire())
@@ -358,10 +365,15 @@ final readonly class PdoJobQueue implements WorkerJobs
     }
     private function predicate(): string
     { return 'tenant_id=? AND id=? AND state=\'leased\' AND NOT cancel_requested AND fence=? AND lease_token_hash=? AND attempt_id=? AND source_epoch=? AND lease_until>clock_timestamp() AND attempt_deadline>clock_timestamp()'; }
+    /** @return list<string> */
     private function capability(D\Lease $lease): array
     { return [$this->tenant(),$lease->jobId->value,$lease->fence->value,$lease->tokenHash()->value,$lease->attemptId->value,$lease->sourceEpoch->value]; }
     private function current(D\Lease $lease): bool
     { return $this->db->row('SELECT 1 FROM '.$this->db->table('jobs').' WHERE '.$this->predicate(),$this->capability($lease))!==null; }
+    /**
+     * @param array<string, mixed> $row
+     * @param array<string, mixed> $source
+     */
     private function leaseValue(array $row,array $source,string $token): D\Lease
     {
         $w=StrictJson::decode($row['scope_json']);
@@ -374,6 +386,7 @@ final readonly class PdoJobQueue implements WorkerJobs
     }
     private static function instant(string $value): D\UtcInstant
     { return new D\UtcInstant((new \DateTimeImmutable($value))->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d\TH:i:s.u\Z')); }
+    /** @param array<string, mixed> $row */
     private function manifestBinding(array $row,D\JobCheckpointManifest $manifest): bool
     {
         $w=$manifest->toWire();
@@ -381,6 +394,7 @@ final readonly class PdoJobQueue implements WorkerJobs
             && $w->get('sourceId')===$row['source_id'] && $w->get('sourceVersionId')===$row['source_version_id']
             && $w->get('sourceEpoch')===(string)$row['source_epoch'] && $w->get('processingDigest')===$row['processing_digest'];
     }
+    /** @param array<string, mixed> $job */
     private function resources(array $job,D\JobCheckpointManifest $manifest): bool
     {
         foreach ($manifest->toWire()->get('resources') as $ref) {
@@ -392,6 +406,7 @@ final readonly class PdoJobQueue implements WorkerJobs
         }
         return true;
     }
+    /** @param array<string, mixed> $row */
     private function uncertainWriters(array $row): bool
     {
         return $this->db->execute('UPDATE '.$this->db->table('resource_writers').' SET state=\'uncertain\'

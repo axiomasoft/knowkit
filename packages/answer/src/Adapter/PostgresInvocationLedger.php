@@ -334,6 +334,7 @@ final readonly class PostgresInvocationLedger implements InvocationLedger
         $this->tx->lockSources($dependencies?->sourceIds() ?? [], D\LockMode::Share);
     }
 
+    /** @return array<string, mixed>|null */
     private function row(A\InvocationRef $ref): ?array
     {
         $this->scoped($ref);
@@ -341,11 +342,13 @@ final readonly class PostgresInvocationLedger implements InvocationLedger
         return $this->db->row('SELECT * FROM ' . $this->table() . ' WHERE tenant_id=? AND invocation_key=?', [$this->tenant->value, $ref->key->value]);
     }
 
+    /** @return array<string, mixed> */
     private function requireRow(A\InvocationRef $ref): array
     {
         return $this->row($ref) ?? throw new D\DomainFailure(D\Outcome::Incompatible, 'stale_claim');
     }
 
+    /** @param array<string, mixed> $row */
     private function record(array $row, ?A\InvocationPins $cachedPins = null, ?A\DependencyManifest $cachedDependencies = null): A\InvocationRecord
     {
         $ref = new A\InvocationRef($this->tenant, new A\InvocationKey($row['invocation_key']));
@@ -381,12 +384,14 @@ final readonly class PostgresInvocationLedger implements InvocationLedger
         return new A\InvocationPayloadRef($this->tenant, new D\ResourceId($id), new D\Sha256($digest));
     }
 
+    /** @param array<string, mixed> $row */
     private function scope(array $row): D\Scope
     {
         return new D\Scope($this->tenant, new D\KbId($row['kb_id']), new D\ActorId($row['actor_id']),
             $row['business_purpose'], new D\Decimal((string) $row['policy_epoch']), new D\Sha256($row['host_scope_hash']));
     }
 
+    /** @return list<string> */
     private function claimValues(A\LedgerClaim $claim): array
     {
         return [$this->tenant->value, $claim->invocationRef->key->value, $claim->rowVersion->value, $claim->leaseOwner, $claim->fencingEpoch->value];
