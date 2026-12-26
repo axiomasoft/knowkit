@@ -10,6 +10,21 @@ use KnowKit\Http\Server\Response;
 /** Native PHP HTTP(S), verified TLS defaults, bounded buffers and no redirects. */
 final readonly class StreamTransport implements Transport
 {
+    /** RFC 9110 §5.3 comma-combinable list headers permitted to appear multiple times. */
+    private const MULTI_VALUE_HEADERS = [
+        'accept',
+        'accept-encoding',
+        'allow',
+        'cache-control',
+        'connection',
+        'link',
+        'proxy-authenticate',
+        'vary',
+        'via',
+        'warning',
+        'www-authenticate',
+    ];
+
     /**
      * Read bodies are capped at 8 MiB and then base64-encoded. Citation and metadata
      * documents are each capped at 256 KiB. The remainder is envelope framing.
@@ -126,10 +141,18 @@ final readonly class StreamTransport implements Transport
                 throw new ProtocolFailure();
             }
             $name = strtolower($parts[0]);
-            if (isset($headers[$name])) {
+            $value = trim($parts[1]);
+            if (preg_match('/[\x00-\x1f\x7f]/', $value) === 1) {
                 throw new ProtocolFailure();
             }
-            $headers[$name] = trim($parts[1]);
+            if (isset($headers[$name])) {
+                if (!in_array($name, self::MULTI_VALUE_HEADERS, true)) {
+                    throw new ProtocolFailure();
+                }
+                $headers[$name] .= ', ' . $value;
+            } else {
+                $headers[$name] = $value;
+            }
         }
         if ($status < 200 || ($status >= 300 && $status < 400)) {
             throw new ProtocolFailure();
