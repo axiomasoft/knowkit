@@ -43,7 +43,11 @@ final readonly class ConfiguredProvider implements EmbeddingProvider
         return new EmbeddingCapabilities([Capability::EmbeddingDocuments, Capability::EmbeddingQuery], ['ir-1.0']);
     }
 
-    /** @phpstan-impure */
+    /**
+     * @param list<EmbeddingInput> $inputs
+     * @return Result<EmbeddingBatch>
+     * @phpstan-impure
+     */
     public function embedDocuments(EmbeddingAccess $access, array $inputs, SpaceRef $space): Result
     {
         try {
@@ -59,7 +63,10 @@ final readonly class ConfiguredProvider implements EmbeddingProvider
         }
     }
 
-    /** @phpstan-impure */
+    /**
+     * @return Result<Vector>
+     * @phpstan-impure
+     */
     public function embedQuery(EmbeddingAccess $access, QueryInput $input, SpaceRef $space): Result
     {
         try {

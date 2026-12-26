@@ -62,14 +62,22 @@ final readonly class BoundedSelector
                 continue;
             }
             $text = $unit->budgetText();
+            $textLen = strlen($text);
             $nextAssets = $assets;
             foreach ($unit->assetKeys as $key) {
                 $nextAssets[$key] = true;
             }
+            if (count($refs) >= $limits->maxFragments || $textLen > $limits->maxBytesPerFragment
+                || $bytes + $textLen > $limits->maxBytes || count($nextAssets) > $limits->maxAssets) {
+                $warnings[] = 'budget_exhausted';
+                if ($unit->table) {
+                    $reads[] = $unit->chunk->ref;
+                    $warnings[] = 'table_read_required';
+                }
+                continue;
+            }
             $count = $this->tokens($text, $limits);
-            if (count($refs) >= $limits->maxFragments || strlen($text) > $limits->maxBytesPerFragment
-                || $bytes + strlen($text) > $limits->maxBytes || count($nextAssets) > $limits->maxAssets
-                || ($limits->maxTokens !== null && $tokens + $count > $limits->maxTokens)) {
+            if ($limits->maxTokens !== null && $count > $limits->maxTokens - $tokens) {
                 $warnings[] = 'budget_exhausted';
                 if ($unit->table) {
                     $reads[] = $unit->chunk->ref;
@@ -79,7 +87,7 @@ final readonly class BoundedSelector
             }
             $selected[] = $unit;
             $refs[] = $unit->chunk->ref;
-            $bytes += strlen($text);
+            $bytes += $textLen;
             $tokens += $count;
             $assets = $nextAssets;
         }

@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 namespace KnowKit\Application\Artifacts;
 
-use KnowKit\Domain\{Bbox, DomainFailure, IrDocument, LocalId, Outcome, TextLocator};
+use KnowKit\Domain\{DomainFailure, IrDocument, LocalId, Outcome, TextLocator};
 use KnowKit\Domain\Artifacts\{DigestArtifact, PropositionSetArtifact, ProtectedAtom};
 use KnowKit\Domain\Contract\{Jcs, JsonObject};
 use KnowKit\Port\AtomVerifier;
@@ -55,7 +55,7 @@ final readonly class AtomicSpanGuard
             $firstLocator = null;
             foreach ($block->get('spans') as $span) {
                 if ($span instanceof JsonObject) {
-                    $firstLocator = $this->toLocator($span);
+                    $firstLocator = TextLocator::fromWire($span);
                     break;
                 }
             }
@@ -83,9 +83,15 @@ final readonly class AtomicSpanGuard
         }
 
         $derivedAtoms = $artifact->allVerbatimAtoms();
+        $exactIndex = [];
+        $byKind = [];
+        foreach ($derivedAtoms as $derivedAtom) {
+            $exactIndex[$derivedAtom->kind . "\0" . $derivedAtom->contentDigest->value][] = $derivedAtom;
+            $byKind[$derivedAtom->kind][] = $derivedAtom;
+        }
 
         foreach ($required as $sourceAtom) {
-            if ($this->isAtomPreserved($sourceAtom, $derivedAtoms, $verifier)) {
+            if ($this->isAtomPreservedIndexed($sourceAtom, $exactIndex, $byKind, $verifier)) {
                 continue;
             }
             throw new DomainFailure(Outcome::Incompatible, 'atom_integrity_failed');
@@ -93,22 +99,24 @@ final readonly class AtomicSpanGuard
     }
 
     /**
-     * @param list<ProtectedAtom> $derivedAtoms
+     * @param array<string, list<ProtectedAtom>> $exactIndex
+     * @param array<string, list<ProtectedAtom>> $byKind
      */
-    private function isAtomPreserved(
+    private function isAtomPreservedIndexed(
         ProtectedAtom $sourceAtom,
-        array $derivedAtoms,
+        array $exactIndex,
+        array $byKind,
         ?AtomVerifier $verifier,
     ): bool {
-        foreach ($derivedAtoms as $derivedAtom) {
+        foreach ($exactIndex[$sourceAtom->kind . "\0" . $sourceAtom->contentDigest->value] ?? [] as $derivedAtom) {
             if ($sourceAtom->equals($derivedAtom)) {
                 return true;
             }
         }
 
         if ($verifier !== null) {
-            foreach ($derivedAtoms as $derivedAtom) {
-                if ($derivedAtom->kind === $sourceAtom->kind && $verifier->equivalent($sourceAtom, $derivedAtom)) {
+            foreach ($byKind[$sourceAtom->kind] ?? [] as $derivedAtom) {
+                if ($verifier->equivalent($sourceAtom, $derivedAtom)) {
                     return true;
                 }
             }
@@ -144,37 +152,5 @@ final readonly class AtomicSpanGuard
             return $joined !== '' ? $joined . "\n" . $canonicalTable : $canonicalTable;
         }
         return $joined;
-    }
-
-    private function toLocator(JsonObject $span): TextLocator
-    {
-        $kind = (string) $span->get('kind');
-        if ($kind === 'page') {
-            $bboxWire = $span->has('bbox') ? $span->get('bbox') : null;
-            $bbox = $bboxWire instanceof JsonObject
-                ? new Bbox(
-                    (int) $bboxWire->get('x0'),
-                    (int) $bboxWire->get('y0'),
-                    (int) $bboxWire->get('x1'),
-                    (int) $bboxWire->get('y1'),
-                )
-                : null;
-            $printed = $span->get('printedLabel');
-            return TextLocator::page(
-                new LocalId((string) $span->get('pageId')),
-                (int) $span->get('physicalNo'),
-                is_string($printed) ? $printed : null,
-                new LocalId((string) $span->get('blockId')),
-                (int) $span->get('byteStart'),
-                (int) $span->get('byteEnd'),
-                $bbox,
-            );
-        }
-        return TextLocator::segment(
-            new LocalId((string) $span->get('segmentId')),
-            new LocalId((string) $span->get('blockId')),
-            (int) $span->get('byteStart'),
-            (int) $span->get('byteEnd'),
-        );
     }
 }

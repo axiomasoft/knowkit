@@ -5,7 +5,7 @@ namespace KnowKit\Application\Access;
 
 use KnowKit\Domain\{AuthorizedSearchScope, CurrentMemberships, DecisionReceipt, DomainFailure, EgressRequest, GenerationId, Operation, Outcome, Query, ResourceRef, Sha256, SnapshotRef, SourceId, SourceVersionId, TenantId};
 use KnowKit\Domain\Contract\{HashDomain, JsonObject};
-use KnowKit\Port\{AccessPolicy, Clock, EgressPolicy};
+use KnowKit\Port\{AccessPolicy, Clock, EgressPolicy, FreshnessAwarePolicy};
 
 /** Admission, processing/egress and disclosure/publication are separate current decisions. */
 final readonly class PolicyChecks
@@ -69,6 +69,7 @@ final readonly class PolicyChecks
         $all = [new ResourceRef($scope->tenantId, 'knowledge_base', $scope->kbId), ...$resources];
         $receipts = [];
         $seen = [];
+        $bindingDigest = new Sha256(HashDomain::PolicyBinding->digest($binding));
         foreach ($all as $resource) {
             $scope->assertTenant($resource->tenantId);
             if ($resource->kind === 'knowledge_base' && !$resource->id->equals($scope->kbId)) {
@@ -85,7 +86,7 @@ final readonly class PolicyChecks
                 $resource,
                 $operation,
                 $this->clock->now(),
-                new Sha256(HashDomain::PolicyBinding->digest($binding)),
+                $bindingDigest,
             );
             $receipts[] = [$resource, $receipt];
         }
@@ -95,6 +96,7 @@ final readonly class PolicyChecks
             $operation,
             $receipts,
             $this->access instanceof ExternalOwnerPolicy ? $this->access->freshness() : null,
+            $this->access instanceof FreshnessAwarePolicy ? $this->access : null,
         );
     }
 
@@ -167,8 +169,8 @@ final readonly class PolicyChecks
         foreach ($targets as $resource) {
             $receipt->requireAllow($context->scope(), $resource, $operation, $this->clock->now(), $digest);
         }
-        if ($this->egress instanceof ExternalOwnerPolicy) {
-            $this->egress->freshness()?->requireFresh($receipt, $this->clock->now());
+        if ($this->egress instanceof FreshnessAwarePolicy) {
+            $this->egress->assertFresh($receipt);
         }
         return $provider($contents);
     }

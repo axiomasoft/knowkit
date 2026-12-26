@@ -7,6 +7,7 @@ use KnowKit\Domain\{DecisionReceipt, DisclosureDeadline, DomainFailure, Operatio
 use KnowKit\Domain\Access\OwnerFreshness;
 use KnowKit\Domain\Contract\{HashDomain, JsonObject};
 use KnowKit\Domain\Layers\{DisclosureMode, ResolutionTier};
+use KnowKit\Port\FreshnessAwarePolicy;
 
 /** One bounded boundary attempt, checked with authoritative epochs and DB time under shared guards. */
 final class PreparedDecision
@@ -14,9 +15,13 @@ final class PreparedDecision
     private bool $consumed = false;
 
     /** @param list<array{ResourceRef, DecisionReceipt}> $receipts Nonempty, checked at construction. */
-    public function __construct(private readonly AccessContext $context, private readonly Operation $operation,
-        private readonly array $receipts, private readonly ?OwnerFreshness $freshness)
-    {
+    public function __construct(
+        private readonly AccessContext $context,
+        private readonly Operation $operation,
+        private readonly array $receipts,
+        private readonly ?OwnerFreshness $freshness,
+        private readonly ?FreshnessAwarePolicy $freshnessPolicy = null,
+    ) {
         if ($receipts === []) { throw new \InvalidArgumentException('Nonempty owner receipt set required'); }
     }
 
@@ -28,7 +33,11 @@ final class PreparedDecision
         $this->context->policy->assertSame($current->policy);
         $digest = new Sha256(HashDomain::PolicyBinding->digest($binding));
         foreach ($this->receipts as [$resource, $receipt]) {
-            $this->freshness?->requireFresh($receipt, $databaseNow);
+            if ($this->freshness !== null) {
+                $this->freshness->requireFresh($receipt, $databaseNow);
+            } elseif ($this->freshnessPolicy !== null) {
+                $this->freshnessPolicy->assertFresh($receipt);
+            }
             $receipt->requireAllow($current->scope(), $resource, $this->operation, $databaseNow, $digest);
         }
     }
@@ -36,7 +45,9 @@ final class PreparedDecision
     public function disclosureDeadline(): DisclosureDeadline
     {
         $deadline = null;
-        $window = $this->freshness === null ? 5 : $this->freshness->maxWindowSeconds;
+        $window = $this->freshness !== null
+            ? $this->freshness->maxWindowSeconds
+            : ($this->freshnessPolicy !== null ? $this->freshnessPolicy->maxAgeSeconds() : 5);
         foreach ($this->receipts as [$resource, $receipt]) {
             $wire = $receipt->toWire();
             $checked = new UtcInstant($wire->get('checkedAt'));
@@ -48,7 +59,10 @@ final class PreparedDecision
             }
         }
 
-        return new DisclosureDeadline($deadline ?? throw new \LogicException('Nonempty receipt set required'), $this->freshness !== null);
+        return new DisclosureDeadline(
+            $deadline ?? throw new \LogicException('Nonempty receipt set required'),
+            $this->freshness !== null || $this->freshnessPolicy !== null,
+        );
     }
 
     public function maxDisclosureMode(): DisclosureMode

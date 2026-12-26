@@ -8,16 +8,25 @@ use KnowKit\Application\Access\AccessContext;
 use KnowKit\Application\Retrieval\Rerank\ConstrainedRerank;
 use KnowKit\Domain as D;
 use KnowKit\Port\LexicalIndex;
+use KnowKit\Port\RankFuser;
 use KnowKit\Port\VectorIndex;
 
 /** Reference discovery only. Results still require bounded selection and fresh disclosure. */
 final readonly class HybridSearch
 {
+    public const DEFAULT_VECTOR_PROFILES = [
+        'float32' => 'pgvector-l2-v1',
+        'halfvec' => 'pgvector-halfvec-cos-v1',
+        'binary_quantized' => 'pgvector-bit-rescore-v1',
+    ];
+
+    /** @param array<string, string> $vectorProfiles storageFormat => expected vector profile ID */
     public function __construct(
         private LexicalIndex $lexical,
-        private ReciprocalRankFusion $fusion,
+        private RankFuser $fusion,
         private ?VectorIndex $vector = null,
         private ?ConstrainedRerank $rerank = null,
+        private array $vectorProfiles = self::DEFAULT_VECTOR_PROFILES,
     ) {}
 
     /** @return D\Result<D\CandidateList> */
@@ -76,12 +85,8 @@ final readonly class HybridSearch
         }
         $vector->assertBinding($context->scope());
         $vector->assertSpace($profile->space->digest());
-        $vectorProfile = match ($profile->space->storageFormat) {
-            'float32' => 'pgvector-l2-v1',
-            'halfvec' => 'pgvector-halfvec-cos-v1',
-            'binary_quantized' => 'pgvector-bit-rescore-v1',
-            default => throw new D\DomainFailure(D\Outcome::Incompatible, 'profile_invalid'),
-        };
+        $vectorProfile = $this->vectorProfiles[$profile->space->storageFormat]
+            ?? throw new D\DomainFailure(D\Outcome::Incompatible, 'profile_invalid');
         $vector->assertProfile($vectorProfile, 'vector');
         $lexical->assertCompanion($vector);
     }

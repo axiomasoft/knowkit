@@ -53,32 +53,39 @@ final readonly class LayerStackResolver
             }
         }
 
-        /** @var list<string> $ready */
-        $ready = [];
+        /** @var array<string, string> $utf16Keys */
+        $utf16Keys = [];
+        foreach ($byId as $id => $node) {
+            $utf16Keys[$id] = $node->layerId->utf16BeKey();
+        }
+
+        $ready = new class extends \SplHeap {
+            protected function compare(mixed $value1, mixed $value2): int
+            {
+                /** @var array{0: string, 1: string} $value1 */
+                /** @var array{0: string, 1: string} $value2 */
+                return strcmp($value2[0], $value1[0]) ?: strcmp($value2[1], $value1[1]);
+            }
+        };
         foreach ($inDegree as $id => $degree) {
             if ($degree === 0) {
-                $ready[] = $id;
+                $ready->insert([$utf16Keys[$id], $id]);
             }
         }
 
         /** @var list<LayerNode> $sorted */
         $sorted = [];
-        while ($ready !== []) {
-            usort(
-                $ready,
-                static fn(string $left, string $right): int => strcmp(
-                    $byId[$left]->layerId->utf16BeKey(),
-                    $byId[$right]->layerId->utf16BeKey(),
-                ),
-            );
-            $currentId = array_shift($ready);
+        while (!$ready->isEmpty()) {
+            /** @var array{0: string, 1: string} $next */
+            $next = $ready->extract();
+            $currentId = $next[1];
             $current = $byId[$currentId];
             $sorted[] = $current;
 
             foreach ($dependents[$currentId] as $childId) {
                 $inDegree[$childId]--;
                 if ($inDegree[$childId] === 0) {
-                    $ready[] = $childId;
+                    $ready->insert([$utf16Keys[$childId], $childId]);
                 }
             }
         }
@@ -114,35 +121,50 @@ final readonly class LayerStackResolver
             }
         }
 
+        // Index locked keys and their ancestor prefixes for O(1) dot-prefix conflict checks.
+        /** @var array<string, true> $lockedAncestors */
+        $lockedAncestors = [];
+        foreach (array_keys($lockedOwners) as $lockedKey) {
+            $offset = strpos($lockedKey, '.');
+            while ($offset !== false) {
+                $lockedAncestors[substr($lockedKey, 0, $offset)] = true;
+                $offset = strpos($lockedKey, '.', $offset + 1);
+            }
+        }
+        $conflictsWithLock = static function (string $key) use ($lockedOwners, $lockedAncestors): bool {
+            if (isset($lockedAncestors[$key])) {
+                return true;
+            }
+            $offset = strpos($key, '.');
+            while ($offset !== false) {
+                if (isset($lockedOwners[substr($key, 0, $offset)])) {
+                    return true;
+                }
+                $offset = strpos($key, '.', $offset + 1);
+            }
+            return false;
+        };
+
         foreach ($sorted as $node) {
             foreach ($node->ruleValues as $candKey => $candVal) {
-                foreach ($lockedOwners as $lockedKey => $owner) {
-                    if ($candKey === $lockedKey) {
-                        if (Jcs::canonicalize($candVal) !== $owner['canonicalValue']) {
-                            throw new DomainFailure(Outcome::Denied, 'invariant_violation');
-                        }
-                    } elseif (
-                        str_starts_with($candKey, $lockedKey . '.')
-                        || str_starts_with($lockedKey, $candKey . '.')
-                    ) {
+                $candKey = (string) $candKey;
+                if (isset($lockedOwners[$candKey])) {
+                    if (Jcs::canonicalize($candVal) !== $lockedOwners[$candKey]['canonicalValue']) {
                         throw new DomainFailure(Outcome::Denied, 'invariant_violation');
                     }
+                } elseif ($conflictsWithLock($candKey)) {
+                    throw new DomainFailure(Outcome::Denied, 'invariant_violation');
                 }
             }
 
             if ($node->mergeStrategy === MergeStrategy::ImmutableSeal) {
                 foreach ($node->lockedKeys as $candLock) {
-                    foreach ($lockedOwners as $lockedKey => $owner) {
-                        if ($candLock === $lockedKey) {
-                            if (!$node->ruleValues->has($lockedKey) && $owner['canonicalValue'] !== 'null') {
-                                throw new DomainFailure(Outcome::Denied, 'invariant_violation');
-                            }
-                        } elseif (
-                            str_starts_with($candLock, $lockedKey . '.')
-                            || str_starts_with($lockedKey, $candLock . '.')
-                        ) {
+                    if (isset($lockedOwners[$candLock])) {
+                        if (!$node->ruleValues->has($candLock) && $lockedOwners[$candLock]['canonicalValue'] !== 'null') {
                             throw new DomainFailure(Outcome::Denied, 'invariant_violation');
                         }
+                    } elseif ($conflictsWithLock($candLock)) {
+                        throw new DomainFailure(Outcome::Denied, 'invariant_violation');
                     }
                 }
             }

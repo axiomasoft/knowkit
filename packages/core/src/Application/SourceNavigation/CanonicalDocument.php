@@ -15,8 +15,10 @@ final readonly class CanonicalDocument
     public array $units;
     /** @var list<N\CanonicalBlock> */
     public array $blocks;
-    /** @var array<string, N\CanonicalBlock> */
-    private array $blocksById;
+    /** @var array<string, array<string, true>> Precomputed ancestor sets for O(N) outline & section lookup. */
+    private array $ancestorSets;
+    /** @var array<string, int> Precomputed 1-based depth per blockId. */
+    private array $depths;
     /** @var array<string, list<N\CanonicalUnit>> */
     private array $unitsByKey;
     private CanonicalMap $map;
@@ -54,7 +56,47 @@ final readonly class CanonicalDocument
         foreach ($blocks as $block) {
             $byId[$block->id->value] ??= $block;
         }
-        $this->blocksById = $byId;
+        $ancestorSets = [];
+        $depths = [];
+        $resolveAncestors = static function (string $blockId) use (&$ancestorSets, &$depths, $byId): array {
+            if (isset($ancestorSets[$blockId])) {
+                return $ancestorSets[$blockId];
+            }
+            $chain = [];
+            $seen = [];
+            $current = $byId[$blockId];
+            while ($current->parentId !== null) {
+                $parentId = $current->parentId->value;
+                if ($parentId === $blockId || isset($seen[$parentId]) || count($seen) >= 1024) {
+                    throw new D\DomainFailure(D\Outcome::Incompatible, 'invalid_structure');
+                }
+                if (isset($ancestorSets[$parentId])) {
+                    if (count($ancestorSets[$parentId]) + 1 + count($chain) > 1023) {
+                        throw new D\DomainFailure(D\Outcome::Incompatible, 'invalid_structure');
+                    }
+                    $ancestors = $ancestorSets[$parentId];
+                    $ancestors[$parentId] = true;
+                    foreach ($chain as $visitedId) {
+                        $ancestors[$visitedId] = true;
+                    }
+                    $ancestorSets[$blockId] = $ancestors;
+                    $depths[$blockId] = count($ancestors) + 1;
+                    return $ancestors;
+                }
+                $seen[$parentId] = true;
+                $chain[] = $parentId;
+                $current = $byId[$parentId]
+                    ?? throw new D\DomainFailure(D\Outcome::Incompatible, 'invalid_structure');
+            }
+            $ancestorSets[$blockId] = $seen;
+            $depths[$blockId] = count($seen) + 1;
+            return $seen;
+        };
+        foreach ($blocks as $block) {
+            $resolveAncestors($block->id->value);
+        }
+        $this->ancestorSets = $ancestorSets;
+        $this->depths = $depths;
         $byUnit = [];
         foreach ($units as $unit) {
             $byUnit[$unit->ref->kind . ':' . $unit->ref->id->value][] = $unit;
@@ -74,7 +116,7 @@ final readonly class CanonicalDocument
         $bytes = 0;
         $truncated = false;
         foreach ($this->blocks as $block) {
-            $level = count($this->ancestors($block)) + 1;
+            $level = $this->depths[$block->id->value];
             if ($level > $depth || count($nodes) >= $limit) {
                 $truncated = true;
                 continue;
@@ -151,42 +193,26 @@ final readonly class CanonicalDocument
     {
         $selected = [];
         $heading = false;
+        $rootValue = $root->value;
         foreach ($this->blocks as $block) {
-            if (count($selected) >= $maxUnits
-                && ($block->id->equals($root) || in_array($root->value, $this->ancestors($block), true))) {
-                throw new D\DomainFailure(D\Outcome::Incompatible, 'limit_exceeded');
-            }
-            if ($block->id->equals($root)) {
-                $heading = $block->kind === 'heading';
-                $selected[] = $block;
+            $isRoot = $block->id->value === $rootValue;
+            $isDescendant = !$isRoot && isset($this->ancestorSets[$block->id->value][$rootValue]);
+            if (!$isRoot && !$isDescendant) {
                 continue;
             }
-            if (in_array($root->value, $this->ancestors($block), true)) {
-                $selected[] = $block;
+            if (count($selected) >= $maxUnits) {
+                throw new D\DomainFailure(D\Outcome::Incompatible, 'limit_exceeded');
             }
+            if ($isRoot) {
+                $heading = $block->kind === 'heading';
+            }
+            $selected[] = $block;
         }
         if (!$heading) {
             throw new D\DomainFailure(D\Outcome::Incompatible, 'invalid_locator');
         }
 
         return $selected;
-    }
-
-    /** @return list<string> */
-    private function ancestors(N\CanonicalBlock $block): array
-    {
-        $parents = [];
-        while ($block->parentId !== null) {
-            if (in_array($block->parentId->value, $parents, true) || count($parents) >= 1024) {
-                throw new D\DomainFailure(D\Outcome::Incompatible, 'invalid_structure');
-            }
-            $parentId = $block->parentId->value;
-            $parents[] = $parentId;
-            $block = $this->blocksById[$parentId]
-                ?? throw new D\DomainFailure(D\Outcome::Incompatible, 'invalid_structure');
-        }
-
-        return $parents;
     }
 
     private function wholeUnit(N\CanonicalUnit $unit): N\Unit

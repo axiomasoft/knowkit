@@ -5,12 +5,11 @@ declare(strict_types=1);
 namespace KnowKit\Application\Retrieval\Pruning;
 
 use KnowKit\Application\Chunking\CanonicalMap;
-use KnowKit\Domain\Bbox;
 use KnowKit\Domain\Chunk;
+use KnowKit\Domain\Contract\HashDomain;
 use KnowKit\Domain\Contract\JsonObject;
 use KnowKit\Domain\DomainFailure;
 use KnowKit\Domain\IrDocument;
-use KnowKit\Domain\LocalId;
 use KnowKit\Domain\Outcome;
 use KnowKit\Domain\Pruning\AtomicByteRange;
 use KnowKit\Domain\Pruning\PrunedSelection;
@@ -66,20 +65,29 @@ final readonly class SubspanProjector
             $prevEnd = $end;
         }
 
-        // 2. Enforce indivisible AtomicByteRange protection.
+        // 2. Enforce indivisible AtomicByteRange protection via sorted sweep.
+        $sortedAtoms = $atomicRanges;
+        usort($sortedAtoms, static fn (AtomicByteRange $a, AtomicByteRange $b): int =>
+            ($a->startByte <=> $b->startByte) ?: ($b->endByte <=> $a->endByte));
+        $atomCount = count($sortedAtoms);
         $protected = [];
         foreach ($ranges as [$start, $end]) {
-            $changed = true;
-            while ($changed) {
-                $changed = false;
-                foreach ($atomicRanges as $atom) {
-                    if ($atom->overlaps($start, $end) && !$atom->isContainedIn($start, $end)) {
-                        if ($strictAtomRejection) {
-                            throw new DomainFailure(Outcome::Incompatible, 'invalid_pruned_subspan');
+            if ($atomCount > 0) {
+                $changed = true;
+                while ($changed) {
+                    $changed = false;
+                    foreach ($sortedAtoms as $atom) {
+                        if ($atom->startByte >= $end) {
+                            break;
                         }
-                        $start = min($start, $atom->startByte);
-                        $end = max($end, $atom->endByte);
-                        $changed = true;
+                        if ($atom->overlaps($start, $end) && !$atom->isContainedIn($start, $end)) {
+                            if ($strictAtomRejection) {
+                                throw new DomainFailure(Outcome::Incompatible, 'invalid_pruned_subspan');
+                            }
+                            $start = min($start, $atom->startByte);
+                            $end = max($end, $atom->endByte);
+                            $changed = true;
+                        }
                     }
                 }
             }
@@ -148,8 +156,18 @@ final readonly class SubspanProjector
         }
         $supportingRefs = $chunkMetadata?->get('supportingRefs');
 
+        $effectiveCitationId = $citationId ?? Ulid::fromHashDomain(
+            HashDomain::EvidenceSet,
+            new JsonObject([
+                'kind' => 'pruned_citation',
+                'chunkId' => $chunk->ref->chunkId->value,
+                'contentDigest' => $fragmentDigest,
+                'spans' => $map->wire($mappedSpans),
+            ]),
+        );
+
         $citation = new JsonObject([
-            'citationId' => $citationId !== null ? $citationId->value : '01ARZ3NDEKTSV4RRFFQ69G5FAV',
+            'citationId' => $effectiveCitationId->value,
             'tenantId' => $source->tenantId->value,
             'sourceId' => $source->sourceId->value,
             'sourceVersionId' => $source->sourceVersionId->value,
@@ -252,33 +270,26 @@ final readonly class SubspanProjector
 
     private function sliceSpan(Span $span, int $deltaStart, int $deltaEnd): Span
     {
-        $wire = $span->locator->toWire();
-        $origStart = (int) $wire->get('byteStart');
-        $newStart = $origStart + $deltaStart;
-        $newEnd = $origStart + $deltaEnd;
+        $loc = $span->locator;
+        $newStart = $loc->byteStart + $deltaStart;
+        $newEnd = $loc->byteStart + $deltaEnd;
 
-        if ($wire->get('kind') === 'page') {
-            $box = $wire->get('bbox');
-            $bbox = $box instanceof JsonObject
-                ? new Bbox($box->get('x0'), $box->get('y0'), $box->get('x1'), $box->get('y1'))
-                : null;
-            $locator = TextLocator::page(
-                new LocalId((string) $wire->get('pageId')),
-                (int) $wire->get('physicalNo'),
-                $wire->get('printedLabel'),
-                new LocalId((string) $wire->get('blockId')),
+        $locator = $loc->kind === 'page'
+            ? TextLocator::page(
+                $loc->unitId,
+                $loc->physicalNo ?? throw new DomainFailure(Outcome::Incompatible, 'invalid_pruned_subspan'),
+                $loc->printedLabel,
+                $loc->blockId,
                 $newStart,
                 $newEnd,
-                $bbox,
-            );
-        } else {
-            $locator = TextLocator::segment(
-                new LocalId((string) $wire->get('segmentId')),
-                new LocalId((string) $wire->get('blockId')),
+                $loc->bbox,
+            )
+            : TextLocator::segment(
+                $loc->unitId,
+                $loc->blockId,
                 $newStart,
                 $newEnd,
             );
-        }
 
         return new Span($locator, $span->textDigest);
     }

@@ -316,9 +316,11 @@ final readonly class DeterministicOutlineBuilder
         if ($text === '') {
             return;
         }
-        if (preg_match_all('/\p{L}[\p{L}\p{N}_-]{2,31}/u', $text, $matches) !== false) {
-            foreach ($matches[0] as $raw) {
-                $term = mb_strtolower($raw, 'UTF-8');
+        $lower = preg_match('/[\x80-\xff]/', $text) === 1
+            ? mb_strtolower($text, 'UTF-8')
+            : strtolower($text);
+        if (preg_match_all('/\p{L}[\p{L}\p{N}_-]{2,31}/u', $lower, $matches) !== false) {
+            foreach ($matches[0] as $term) {
                 if (isset(self::STOPWORDS[$term])) {
                     continue;
                 }

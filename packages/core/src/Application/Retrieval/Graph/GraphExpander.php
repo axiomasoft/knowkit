@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace KnowKit\Application\Retrieval\Graph;
 
 use KnowKit\Domain as D;
+use KnowKit\Domain\Layers\DenySelectorMatcher;
 use KnowKit\Port\ConceptEdgeIndex;
 
 /**
@@ -29,17 +30,14 @@ final readonly class GraphExpander
             throw new D\DomainFailure(D\Outcome::Denied, 'scope_mismatch');
         }
 
-        $denyLookup = [];
-        foreach ($policy->effectiveDenySet as $selector) {
-            $denyLookup[$selector->value] = true;
-        }
+        $denyLookup = DenySelectorMatcher::buildLookup($policy->effectiveDenySet);
 
         $baseCandidates = [];
         $visited = [];
         $frontier = [];
         foreach ($seed->candidates as $candidate) {
             $scope->assertCandidate($candidate->ref);
-            if ($this->isDenied($candidate->ref, $denyLookup)) {
+            if (DenySelectorMatcher::isDenied($candidate->ref, $denyLookup)) {
                 continue;
             }
             $baseCandidates[] = new D\Candidate($candidate->ref, count($baseCandidates) + 1, $candidate->score);
@@ -82,7 +80,7 @@ final readonly class GraphExpander
                 if ($ref === null) {
                     continue;
                 }
-                if (!$this->isAuthorized($scope, $ref) || $this->isDenied($ref, $denyLookup)) {
+                if (!$this->isAuthorized($scope, $ref) || DenySelectorMatcher::isDenied($ref, $denyLookup)) {
                     continue;
                 }
 
@@ -124,34 +122,5 @@ final readonly class GraphExpander
         } catch (D\DomainFailure) {
             return false;
         }
-    }
-
-    /** @param array<string, true> $denyLookup */
-    private function isDenied(D\ChunkRef $ref, array $denyLookup): bool
-    {
-        if ($denyLookup === []) {
-            return false;
-        }
-
-        $keys = [
-            $ref->chunkId->value,
-            'chunk:' . $ref->chunkId->value,
-            $ref->revisionRef->sourceRef->sourceVersionId->value,
-            'source_version:' . $ref->revisionRef->sourceRef->sourceVersionId->value,
-            $ref->revisionRef->sourceRef->sourceId->value,
-            'source:' . $ref->revisionRef->sourceRef->sourceId->value,
-            $ref->revisionRef->documentRevisionId->value,
-            'revision:' . $ref->revisionRef->documentRevisionId->value,
-            $ref->chunkSetId->value,
-            'chunk_set:' . $ref->chunkSetId->value,
-        ];
-
-        foreach ($keys as $key) {
-            if (isset($denyLookup[$key])) {
-                return true;
-            }
-        }
-
-        return false;
     }
 }
