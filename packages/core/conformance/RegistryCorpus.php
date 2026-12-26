@@ -29,9 +29,10 @@ final class RegistryCorpus extends AdapterContract
             new JsonObject(['$schema'=>'https://json-schema.org/draft/2020-12/schema','$id'=>'urn:knowkit:sdk:empty-config:1',
                 'type'=>'object','properties'=>new JsonObject(),'unevaluatedProperties'=>false]), $caps, [], $features, $package, $weights);
     }
-    /** @return Factory&object{calls: int} */
+    /** @return Factory<object>&object{calls: int} */
     public static function factory(): Factory
     {
+        /** @implements Factory<object> */
         return new class implements Factory {
             public int $calls = 0;
             public function create(D\EffectiveProfile $profile): object { $this->calls++; throw new \LogicException('Factory must stay lazy'); }
