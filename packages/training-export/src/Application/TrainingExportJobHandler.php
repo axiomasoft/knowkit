@@ -7,6 +7,7 @@ namespace KnowKit\TrainingExport\Application;
 use KnowKit\Domain\{
     DomainFailure,
     JobType,
+    Outcome,
     ProfileId,
     Sha256,
     SnapshotRef,
@@ -69,13 +70,32 @@ final readonly class TrainingExportJobHandler
 
         foreach ($sortedTraces as $trace) {
             try {
+                if (!$trace->scope->tenantId->equals($tenantId)) {
+                    throw new DomainFailure(Outcome::Denied, 'scope_mismatch');
+                }
+                foreach ($trace->snapshotRefs as $snap) {
+                    if (!$snap->tenantId->equals($tenantId)) {
+                        throw new DomainFailure(Outcome::Denied, 'scope_mismatch');
+                    }
+                }
+                foreach ($trace->sourceRefs as $src) {
+                    if (!$src->tenantId->equals($tenantId)) {
+                        throw new DomainFailure(Outcome::Denied, 'scope_mismatch');
+                    }
+                }
                 $admitted = $this->admissionGate->admit($trace);
+                if (!$admitted->scope->tenantId->equals($tenantId)) {
+                    throw new DomainFailure(Outcome::Denied, 'scope_mismatch');
+                }
                 $lines[] = match ($format) {
                     TrainingFormat::DistillPairsV1 => $this->distillExporter->exportJsonlLine($admitted),
                     TrainingFormat::GroundedSftV1 => $this->sftExporter->exportJsonlLine($admitted),
                     TrainingFormat::GrpoTasksV1 => $this->grpoExporter->exportJsonlLine($admitted),
                 };
                 foreach ($admitted->snapshotRefs as $snap) {
+                    if (!$snap->tenantId->equals($tenantId)) {
+                        throw new DomainFailure(Outcome::Denied, 'scope_mismatch');
+                    }
                     $key = $snap->tenantId->value . ':' . $snap->kbId->value . ':' . $snap->snapshotId->value . ':' . $snap->manifestDigest->value;
                     $snapshotRefs[$key] ??= $snap;
                 }

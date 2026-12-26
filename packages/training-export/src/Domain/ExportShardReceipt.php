@@ -15,7 +15,13 @@ final readonly class ExportShardReceipt
         public Sha256 $sha256,
         public int $byteLength,
     ) {
-        if (preg_match('/^[A-Za-z0-9._\/-]{1,256}$/D', $path) !== 1) {
+        if (preg_match('/^[A-Za-z0-9._\/-]{1,256}$/D', $path) !== 1
+            || str_starts_with($path, '/')
+            || str_starts_with($path, './')
+            || str_ends_with($path, '/')
+            || str_contains($path, '..')
+            || str_contains($path, '/./')
+            || str_contains($path, '//')) {
             throw new \InvalidArgumentException('Invalid shard path');
         }
         if ($recordCount < 0 || $recordCount > 10000000) {

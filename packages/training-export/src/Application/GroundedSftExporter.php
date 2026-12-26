@@ -27,7 +27,7 @@ final readonly class GroundedSftExporter
             throw new DomainFailure(Outcome::Incompatible, 'invalid_sft_trace');
         }
 
-        if ($trace->layerStack !== null && $trace->lockedInvariants !== []) {
+        if ($trace->layerStack !== null && ($trace->lockedInvariants !== [] || $trace->layerStack->lockedKeyOwners !== [])) {
             $compliance = $this->invariants->evaluate($trace->layerStack, $trace->lockedInvariants, $trace->lockedInvariants);
             if ($compliance < 0) {
                 throw new DomainFailure(Outcome::Denied, 'locked_invariant_violated');
