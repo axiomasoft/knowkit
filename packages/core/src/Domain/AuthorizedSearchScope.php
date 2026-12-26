@@ -119,6 +119,38 @@ final readonly class AuthorizedSearchScope
             'allowedSourceVersionIds'=>array_map(static fn(SourceVersionId $id): string => $id->value, $this->allowedSourceVersionIds),
             'policyBindingDigest'=>$this->policyBindingDigest->value,'embeddingSpaceDigest'=>$this->embeddingSpaceDigest?->value]);
     }
+    /** @param list<self> $scopes */
+    public function withMergedAllowedVersions(array $scopes): self
+    {
+        $merged = [];
+        foreach ($this->allowedSourceVersionIds as $id) {
+            $merged[$id->value] = $id;
+        }
+        foreach ($scopes as $other) {
+            if (!$this->tenantId->equals($other->tenantId)
+                || !$this->hostScopeHash->equals($other->hostScopeHash)) {
+                throw new DomainFailure(Outcome::Denied, 'scope_mismatch');
+            }
+            foreach ($other->allowedSourceVersionIds as $id) {
+                $merged[$id->value] ??= $id;
+            }
+        }
+        $ids = array_values($merged);
+        usort($ids, static fn(SourceVersionId $a, SourceVersionId $b): int => strcmp($a->value, $b->value));
+
+        return new self(
+            $this->tenantId,
+            $this->kbId,
+            $this->snapshotId,
+            $this->generationId,
+            $ids,
+            $this->policyBindingDigest,
+            $this->embeddingSpaceDigest,
+            $this->hostScopeHash,
+            $this->scopeBindingDigest,
+        );
+    }
+
     public function assertCandidate(ChunkRef $ref): void
     {
         if (!$this->tenantId->equals($ref->revisionRef->sourceRef->tenantId)

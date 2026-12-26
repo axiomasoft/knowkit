@@ -36,8 +36,10 @@ final class DenySelectorMatcher
             || isset($denyLookup[$ref->revisionRef->sourceRef->sourceId->value])
             || isset($denyLookup['chunk:' . $ref->chunkId->value])
             || isset($denyLookup['source:' . $ref->revisionRef->sourceRef->sourceId->value])
+            || isset($denyLookup['source_version:' . $ref->revisionRef->sourceRef->sourceVersionId->value])
             || isset($denyLookup['version:' . $ref->revisionRef->sourceRef->sourceVersionId->value])
             || isset($denyLookup['revision:' . $ref->revisionRef->documentRevisionId->value])
+            || isset($denyLookup['chunk_set:' . $ref->chunkSetId->value])
             || isset($denyLookup['chunkset:' . $ref->chunkSetId->value]);
     }
 }
