@@ -9,6 +9,7 @@ use KnowKit\Domain\Contract\JsonObject;
 final readonly class EffectiveProfile
 {
     private FrozenJson $value;
+    private Fingerprint $digest;
 
     /**
      * @param array<array-key, mixed> $adapterBindings Native arrays require runtime validation at this boundary.
@@ -48,11 +49,12 @@ final readonly class EffectiveProfile
             'version' => $version,
             'adapterBindings' => new JsonObject($bindings),
         ]));
+        $this->digest = new Fingerprint(hash('sha256', $this->value->canonical()));
     }
 
     public function digest(): Fingerprint
     {
-        return new Fingerprint(hash('sha256', $this->value->canonical()));
+        return $this->digest;
     }
 
     public function toWire(): JsonObject

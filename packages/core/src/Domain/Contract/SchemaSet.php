@@ -23,6 +23,9 @@ final class SchemaSet
         'x-knowkit-maxDocumentBytes', 'x-knowkit-schemaVersion',
     ];
 
+    /** @var array<string, array<string, array{0: mixed, 1: string}>> Pre-resolved $ref targets keyed by base schema ID then $ref string. */
+    private array $refCache = [];
+
     /** @param array<string, mixed> $schemas decoded schema documents keyed by $id (validated here) */
     public function __construct(private readonly array $schemas)
     {
@@ -87,6 +90,9 @@ final class SchemaSet
     public static function jsonEqual(mixed $left, mixed $right): bool
     {
         if ($left instanceof JsonObject && $right instanceof JsonObject) {
+            if ($left->count() !== $right->count()) {
+                return false;
+            }
             $keys = $left->keys();
             $other = $right->keys();
             sort($keys, SORT_STRING);
@@ -162,6 +168,10 @@ final class SchemaSet
     /** @return array{0: mixed, 1: string} */
     private function resolve(string $ref, string $base): array
     {
+        $cached = $this->refCache[$base][$ref] ?? null;
+        if ($cached !== null) {
+            return $cached;
+        }
         $hash = strpos($ref, '#');
         $document = $hash === false ? $ref : substr($ref, 0, $hash);
         $fragment = $hash === false ? '' : substr($ref, $hash + 1);
@@ -179,7 +189,9 @@ final class SchemaSet
                 $node = $node->get($token);
             }
         }
-        return [$node, $document];
+        $resolved = [$node, $document];
+        $this->refCache[$base][$ref] = $resolved;
+        return $resolved;
     }
 
     private static function typeOk(mixed $expected, mixed $value): bool
@@ -350,12 +362,19 @@ final class SchemaSet
             $errors[] = ['code' => 'max_items', 'path' => $path];
         }
         if ($schema->get('uniqueItems') === true) {
+            $seenItems = [];
             foreach ($value as $index => $item) {
-                for ($other = 0; $other < $index; $other++) {
-                    if (self::jsonEqual($item, $value[$other])) {
-                        $errors[] = ['code' => 'unique_items', 'path' => $path . '/' . $index];
-                        break;
-                    }
+                $signature = is_string($item)
+                    ? 's:' . $item
+                    : (is_int($item)
+                        ? 'i:' . $item
+                        : (is_bool($item)
+                            ? ($item ? 'b:1' : 'b:0')
+                            : ($item === null ? 'n' : 'j:' . Jcs::canonicalize($item))));
+                if (isset($seenItems[$signature])) {
+                    $errors[] = ['code' => 'unique_items', 'path' => $path . '/' . $index];
+                } else {
+                    $seenItems[$signature] = true;
                 }
             }
         }
@@ -425,12 +444,14 @@ final class SchemaSet
     /** @param list<array{code: string, path: string}> $errors */
     private function string(JsonObject $schema, string $value, string $path, array &$errors): void
     {
-        $length = mb_strlen($value, 'UTF-8');
-        if ($schema->has('minLength') && $length < $schema->get('minLength')) {
-            $errors[] = ['code' => 'min_length', 'path' => $path];
-        }
-        if ($schema->has('maxLength') && $length > $schema->get('maxLength')) {
-            $errors[] = ['code' => 'max_length', 'path' => $path];
+        if ($schema->has('minLength') || $schema->has('maxLength')) {
+            $length = mb_strlen($value, 'UTF-8');
+            if ($schema->has('minLength') && $length < $schema->get('minLength')) {
+                $errors[] = ['code' => 'min_length', 'path' => $path];
+            }
+            if ($schema->has('maxLength') && $length > $schema->get('maxLength')) {
+                $errors[] = ['code' => 'max_length', 'path' => $path];
+            }
         }
         if ($schema->has('pattern') && preg_match('#' . $schema->get('pattern') . '#Du', $value) !== 1) {
             $errors[] = ['code' => 'pattern', 'path' => $path];

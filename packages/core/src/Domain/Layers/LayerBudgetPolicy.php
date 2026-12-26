@@ -40,4 +40,16 @@ final readonly class LayerBudgetPolicy
             'compactFallbackTier' => $this->compactFallbackTier->value,
         ]);
     }
+
+    public static function fromWire(JsonObject $wire): self
+    {
+        return new self(
+            $wire->int('minGuaranteedTokens'),
+            $wire->int('maxCeilingTokens'),
+            $wire->int('maxBytes'),
+            $wire->int('weightBps'),
+            ResolutionTier::from($wire->string('preferredTier')),
+            ResolutionTier::from($wire->string('compactFallbackTier')),
+        );
+    }
 }

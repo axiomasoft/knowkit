@@ -35,11 +35,15 @@ final class Jcs
             return self::string($value);
         }
         if ($value instanceof JsonObject) {
-            return self::object(iterator_to_array($value->getIterator()));
+            return self::object($value->members());
         }
         if (is_array($value)) {
             if (array_is_list($value)) {
-                return '[' . implode(',', array_map(self::canonicalize(...), $value)) . ']';
+                $parts = [];
+                foreach ($value as $item) {
+                    $parts[] = self::canonicalize($item);
+                }
+                return '[' . implode(',', $parts) . ']';
             }
             return self::object($value);
         }
@@ -55,12 +59,41 @@ final class Jcs
     /** @param array<array-key, mixed> $members */
     private static function object(array $members): string
     {
-        $keys = array_map(static fn(int|string $key): string => (string) $key, array_keys($members));
-        $encoded = [];
-        foreach ($keys as $key) {
-            $encoded[$key] = self::utf16($key);
+        if ($members === []) {
+            return '{}';
         }
-        usort($keys, static fn(string $left, string $right): int => strcmp($encoded[$left], $encoded[$right]));
+        $asciiOnly = true;
+        $hasIntKey = false;
+        foreach ($members as $key => $_) {
+            if (is_int($key)) {
+                $hasIntKey = true;
+                continue;
+            }
+            if (preg_match('/[\x80-\xff]/', $key) === 1) {
+                $asciiOnly = false;
+                break;
+            }
+        }
+        if ($asciiOnly && !$hasIntKey) {
+            if (count($members) > 1) {
+                ksort($members, SORT_STRING);
+            }
+            $parts = [];
+            foreach ($members as $key => $item) {
+                $parts[] = self::string((string) $key) . ':' . self::canonicalize($item);
+            }
+            return '{' . implode(',', $parts) . '}';
+        }
+        $keys = array_map(static fn(int|string $key): string => (string) $key, array_keys($members));
+        if ($asciiOnly) {
+            sort($keys, SORT_STRING);
+        } else {
+            $encoded = [];
+            foreach ($keys as $key) {
+                $encoded[$key] = self::utf16($key);
+            }
+            usort($keys, static fn(string $left, string $right): int => strcmp($encoded[$left], $encoded[$right]));
+        }
         $parts = [];
         foreach ($keys as $key) {
             $parts[] = self::string($key) . ':' . self::canonicalize($members[$key]);
@@ -75,11 +108,13 @@ final class Jcs
 
     private static function string(string $value): string
     {
-        if (preg_match('//u', $value) !== 1) {
+        try {
+            return json_encode(
+                $value,
+                JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_LINE_TERMINATORS | JSON_THROW_ON_ERROR,
+            );
+        } catch (\JsonException) {
             throw new ContractViolation('invalid_utf8');
         }
-        $short = ['"' => '\\"', '\\' => '\\\\', "\x08" => '\\b', "\x0c" => '\\f', "\n" => '\\n', "\r" => '\\r', "\t" => '\\t'];
-        return '"' . preg_replace_callback('/[\x00-\x1f"\\\\]/', static fn(array $match): string
-            => $short[$match[0]] ?? sprintf('\\u%04x', ord($match[0])), $value) . '"';
     }
 }

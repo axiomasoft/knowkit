@@ -25,6 +25,16 @@ readonly class Decimal implements \Stringable
         return $other::class === static::class && $this->value === $other->value;
     }
 
+    public function compare(self $other): int
+    {
+        $left = strlen($this->value);
+        $right = strlen($other->value);
+        if ($left !== $right) {
+            return $left <=> $right;
+        }
+        return strcmp($this->value, $other->value);
+    }
+
     public function next(): static
     {
         if ($this->value === static::MAX) {

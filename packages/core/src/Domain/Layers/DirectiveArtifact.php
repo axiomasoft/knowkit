@@ -4,11 +4,11 @@ declare(strict_types=1);
 namespace KnowKit\Domain\Layers;
 
 use KnowKit\Domain\{ActorId, Fingerprint, Sha256, SourceVersionRef, TenantId, Ulid, UtcInstant, ValueGuard};
-use KnowKit\Domain\Contract\{ContractViolation, HashDomain, JsonObject};
+use KnowKit\Domain\Contract\{HashDomain, JsonObject};
 
 final readonly class DirectiveArtifact
 {
-    private const RULE_KEY_PATTERN = '/^[a-z][a-z0-9_]{0,31}(\.[a-z][a-z0-9_]{0,31}){0,3}$/D';
+    private Fingerprint $digest;
 
     /**
      * @param list<SourceVersionRef> $derivedFrom
@@ -37,24 +37,9 @@ final readonly class DirectiveArtifact
         if ($body === '' || preg_match('//u', $body) !== 1 || mb_strlen($body, 'UTF-8') > 131072) {
             throw new \InvalidArgumentException('Bounded nonempty UTF-8 body required');
         }
-        if ($lockedRules->count() > 64) {
-            throw new \InvalidArgumentException('lockedRules exceeds 64 entries');
-        }
-        foreach ($lockedRules as $key => $value) {
-            if (preg_match(self::RULE_KEY_PATTERN, $key) !== 1) {
-                throw new \InvalidArgumentException('Invalid lockedRules key');
-            }
-            if (is_float($value)) {
-                throw new ContractViolation('non_integer_number');
-            }
-            if (!is_string($value) && !is_int($value) && !is_bool($value)) {
-                throw new \InvalidArgumentException('lockedRules values must be string, int, or bool');
-            }
-            if (is_string($value) && mb_strlen($value, 'UTF-8') > 256) {
-                throw new \InvalidArgumentException('lockedRules string exceeds 256 chars');
-            }
-        }
+        RuleValueValidator::assertRuleMap($lockedRules, 'lockedRules');
         ValueGuard::objects($derivedFrom, SourceVersionRef::class, 64);
+        $this->digest = new Fingerprint(HashDomain::DirectiveArtifact->digest($this->toWire()));
     }
 
     public function toWire(): JsonObject
@@ -81,6 +66,6 @@ final readonly class DirectiveArtifact
 
     public function artifactDigest(): Fingerprint
     {
-        return new Fingerprint(HashDomain::DirectiveArtifact->digest($this->toWire()));
+        return $this->digest;
     }
 }

@@ -10,6 +10,8 @@ use KnowKit\Domain\Contract\JsonObject;
 /** Original query and filters are retained independently of optional text rewriting. */
 final readonly class QueryBinding
 {
+    private Fingerprint $digest;
+
     public function __construct(
         public Query $original,
         public Query $normalized,
@@ -26,11 +28,12 @@ final readonly class QueryBinding
         if (self::protectedTerms($original->text()) !== self::protectedTerms($normalized->text())) {
             throw new DomainFailure(Outcome::Incompatible, 'rewrite_identifier_mismatch');
         }
+        $this->digest = new Fingerprint(HashDomain::QueryBinding->digest($this->toWire()));
     }
 
     public function digest(): Fingerprint
     {
-        return new Fingerprint(HashDomain::QueryBinding->digest($this->toWire()));
+        return $this->digest;
     }
 
     public function toWire(): JsonObject

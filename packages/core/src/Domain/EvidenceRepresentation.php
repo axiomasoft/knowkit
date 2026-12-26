@@ -17,20 +17,43 @@ final readonly class EvidenceRepresentation
         if (!is_string($text) || preg_match('//u', $text) !== 1) {
             throw new DomainFailure(Outcome::Incompatible, 'invalid_utf8');
         }
-        $this->assertSpansCover($fragment, $text);
+        $spanEntries = $this->spanIntervals($fragment, $text);
         preg_match_all('/\s+|[^\s]+/u', $text, $matches, PREG_OFFSET_CAPTURE);
         $normalized = '';
         $mapping = [];
+        $textLength = strlen($text);
+        $spanCursor = 0;
+        $spanCount = count($spanEntries);
         foreach ($matches[0] as [$token, $start]) {
-            $whitespace = preg_match('/^\s+$/u', $token) === 1;
-            if ($whitespace && ($normalized === '' || $start + strlen($token) === strlen($text))) {
+            $tokenLength = strlen($token);
+            $whitespace = strspn($token, " \t\n\r\f\v") === $tokenLength
+                || (preg_match('/[\x80-\xff]/', $token) === 1 && preg_match('/^\s+$/u', $token) === 1);
+            if ($whitespace && ($normalized === '' || $start + $tokenLength === $textLength)) {
                 continue;
             }
+            $end = $start + $tokenLength;
+            while ($spanCursor < $spanCount && $spanEntries[$spanCursor]['end'] <= $start) {
+                $spanCursor++;
+            }
+            $ranges = [];
+            for ($i = $spanCursor; $i < $spanCount && $spanEntries[$i]['start'] < $end; $i++) {
+                $entry = $spanEntries[$i];
+                $left = max($start, $entry['start']);
+                $right = min($end, $entry['end']);
+                if ($left < $right) {
+                    $ranges[] = new JsonObject([
+                        'spanIndex' => $entry['index'],
+                        'byteStart' => $entry['byteStart'] + $left - $entry['start'],
+                        'byteEnd' => $entry['byteStart'] + $right - $entry['start'],
+                    ]);
+                }
+            }
             $value = $whitespace ? ' ' : $token;
+            $normStart = strlen($normalized);
             $mapping[] = new JsonObject([
-                'normalizedByteStart' => strlen($normalized),
-                'normalizedByteEnd' => strlen($normalized) + strlen($value),
-                'sourceRanges' => $this->ranges($fragment, $start, $start + strlen($token)),
+                'normalizedByteStart' => $normStart,
+                'normalizedByteEnd' => $normStart + strlen($value),
+                'sourceRanges' => $ranges,
             ]);
             $normalized .= $value;
         }
@@ -49,10 +72,11 @@ final readonly class EvidenceRepresentation
     }
 
     /**
-     * Fragment text is the span slices joined between spans, not after the last one.
-     * A length mismatch would otherwise publish search ranges that skip source bytes.
+     * Validate span coverage and precompute fragment-relative byte intervals for O(Tokens + Spans) mapping.
+     *
+     * @return list<array{index: int, start: int, end: int, byteStart: int}>
      */
-    private function assertSpansCover(JsonObject $fragment, string $text): void
+    private function spanIntervals(JsonObject $fragment, string $text): array
     {
         $spans = $fragment->get('citation')?->get('spans');
         if (!is_array($spans) || $spans === []) {
@@ -60,47 +84,27 @@ final readonly class EvidenceRepresentation
         }
         $joiner = $fragment->get('joiner');
         $joinerBytes = is_string($joiner) ? strlen($joiner) : 0;
-        $expected = 0;
+        $intervals = [];
+        $offset = 0;
         $last = count($spans) - 1;
         foreach ($spans as $index => $span) {
             if (!$span instanceof JsonObject || !is_int($span->get('byteStart')) || !is_int($span->get('byteEnd'))) {
                 throw new DomainFailure(Outcome::Incompatible, 'binding_mismatch');
             }
-            $length = $span->get('byteEnd') - $span->get('byteStart');
+            $byteStart = $span->get('byteStart');
+            $length = $span->get('byteEnd') - $byteStart;
             if ($length < 1) {
                 throw new DomainFailure(Outcome::Incompatible, 'binding_mismatch');
             }
-            $expected += $length;
+            $intervals[] = ['index' => (int) $index, 'start' => $offset, 'end' => $offset + $length, 'byteStart' => $byteStart];
+            $offset += $length;
             if ($index !== $last) {
-                $expected += $joinerBytes;
+                $offset += $joinerBytes;
             }
         }
-        if ($expected !== strlen($text)) {
+        if ($offset !== strlen($text)) {
             throw new DomainFailure(Outcome::Incompatible, 'binding_mismatch');
         }
-    }
-
-    /**
-     * Joiner bytes have no source range; source ranges never bridge separate page/segment spans.
-     *
-     * @return list<JsonObject>
-     */
-    private function ranges(JsonObject $fragment, int $start, int $end): array
-    {
-        $ranges = [];
-        $offset = 0;
-        foreach ($fragment->get('citation')->get('spans') as $index => $span) {
-            $length = $span->get('byteEnd') - $span->get('byteStart');
-            $left = max($start, $offset);
-            $right = min($end, $offset + $length);
-            if ($left < $right) {
-                $ranges[] = new JsonObject(['spanIndex' => $index,
-                    'byteStart' => $span->get('byteStart') + $left - $offset,
-                    'byteEnd' => $span->get('byteStart') + $right - $offset]);
-            }
-            $offset += $length + strlen($fragment->get('joiner') ?? '');
-        }
-
-        return $ranges;
+        return $intervals;
     }
 }

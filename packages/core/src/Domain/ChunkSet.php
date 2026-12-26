@@ -19,4 +19,31 @@ final readonly class ChunkSet
             $seen[$chunk->ref->chunkId->value] = true;
         }
     }
+
+    public function equals(self $other): bool
+    {
+        if (!$this->revisionRef->equals($other->revisionRef)
+            || !$this->chunkSetId->equals($other->chunkSetId)
+            || !$this->chunkerSignature->equals($other->chunkerSignature)
+            || count($this->chunks) !== count($other->chunks)) {
+            return false;
+        }
+        foreach ($this->chunks as $index => $chunk) {
+            $otherChunk = $other->chunks[$index];
+            if (!$chunk->ref->equals($otherChunk->ref)
+                || !$chunk->documentId->equals($otherChunk->documentId)
+                || $chunk->text() !== $otherChunk->text()
+                || count($chunk->spans) !== count($otherChunk->spans)) {
+                return false;
+            }
+            foreach ($chunk->spans as $spanIndex => $span) {
+                $otherSpan = $otherChunk->spans[$spanIndex];
+                if (!$span->textDigest->equals($otherSpan->textDigest)
+                    || !$span->locator->equals($otherSpan->locator)) {
+                    return false;
+                }
+            }
+        }
+        return true;
+    }
 }

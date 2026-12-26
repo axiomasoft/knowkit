@@ -35,13 +35,9 @@ final readonly class SelectionUnit
             return false;
         }
         foreach ($this->chunk->spans as $left) {
-            $a = $left->locator->toWire();
             foreach ($other->chunk->spans as $right) {
-                $b = $right->locator->toWire();
-                $key = $a->get('kind') === 'page' ? 'pageId' : 'segmentId';
-                if ($a->get('kind') === $b->get('kind') && $a->get($key) === $b->get($key)
-                    && $left->textDigest->equals($right->textDigest)
-                    && $a->get('byteStart') < $b->get('byteEnd') && $b->get('byteStart') < $a->get('byteEnd')) {
+                if ($left->textDigest->equals($right->textDigest)
+                    && $left->locator->overlaps($right->locator)) {
                     return true;
                 }
             }

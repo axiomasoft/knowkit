@@ -32,7 +32,7 @@ readonly class ChunkingResult
         JsonObject $manifest,
     ) {
         $this->manifest = new FrozenJson($manifest);
-        $this->manifestDigest = new Fingerprint(HashDomain::ChunkSetManifest->digest($manifest));
+        $this->manifestDigest = new Fingerprint(hash('sha256', HashDomain::ChunkSetManifest->value . "\x00" . $this->manifest->canonical()));
         $this->chunksById = self::indexChunks($this->manifest->toWire()->get('chunks'));
     }
 

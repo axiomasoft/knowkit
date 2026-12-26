@@ -106,14 +106,26 @@ final readonly class SelectionRecordCodec
     {
         $values = [];
         foreach ($wire as $key => $value) {
-            if ($value instanceof JsonObject) {
-                $value = $value->has('handle') && $value->has('present')
-                    ? new D\CredentialRef($value->get('handle'), $value->get('present'))
-                    : $this->configuration($value);
-            }
-            $values[$key] = $value;
+            $values[$key] = $this->configurationValue($value);
         }
 
         return $values;
+    }
+
+    private function configurationValue(mixed $value): mixed
+    {
+        if ($value instanceof JsonObject) {
+            if ($value->count() === 2
+                && $value->has('handle') && is_string($value->get('handle'))
+                && $value->has('present') && is_bool($value->get('present'))) {
+                return new D\CredentialRef($value->string('handle'), $value->bool('present'));
+            }
+            return $this->configuration($value);
+        }
+        if (is_array($value)) {
+            return array_map($this->configurationValue(...), $value);
+        }
+
+        return $value;
     }
 }

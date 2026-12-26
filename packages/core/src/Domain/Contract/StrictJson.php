@@ -17,6 +17,18 @@ final class StrictJson
     public const SAFE_INTEGER = 9007199254740991;
     public const DEFAULT_MAX_BYTES = 1048576;
 
+    private const SIMPLE_ESCAPES = [
+        '"' => '"',
+        '\\' => '\\',
+        '/' => '/',
+        'b' => "\x08",
+        'f' => "\x0c",
+        'n' => "\n",
+        'r' => "\r",
+        't' => "\t",
+    ];
+    private const STRING_STOP = "\"\\\x00\x01\x02\x03\x04\x05\x06\x07\x08\x09\x0a\x0b\x0c\x0d\x0e\x0f\x10\x11\x12\x13\x14\x15\x16\x17\x18\x19\x1a\x1b\x1c\x1d\x1e\x1f";
+
     private int $offset = 0;
     private readonly int $length;
     private bool $surrogate = false;
@@ -53,24 +65,36 @@ final class StrictJson
     private static function maxDepth(string $text): int
     {
         $depth = $deepest = 0;
-        $inString = $escaped = false;
+        $inString = false;
+        $index = 0;
         $length = strlen($text);
-        for ($index = 0; $index < $length; $index++) {
-            $char = $text[$index];
+        while ($index < $length) {
             if ($inString) {
-                if ($escaped) {
-                    $escaped = false;
-                } elseif ($char === '\\') {
-                    $escaped = true;
-                } elseif ($char === '"') {
-                    $inString = false;
+                $index += strcspn($text, '"\\', $index);
+                if ($index >= $length) {
+                    break;
                 }
-            } elseif ($char === '"') {
-                $inString = true;
-            } elseif ($char === '[' || $char === '{') {
-                $deepest = max($deepest, ++$depth);
-            } elseif ($char === ']' || $char === '}') {
-                $depth--;
+                if ($text[$index] === '\\') {
+                    $index += 2;
+                    continue;
+                }
+                $inString = false;
+                $index++;
+            } else {
+                $index += strcspn($text, '"[]{}', $index);
+                if ($index >= $length) {
+                    break;
+                }
+                $char = $text[$index++];
+                if ($char === '"') {
+                    $inString = true;
+                } elseif ($char === '[' || $char === '{') {
+                    if (++$depth > $deepest) {
+                        $deepest = $depth;
+                    }
+                } else {
+                    $depth--;
+                }
             }
         }
         return $deepest;
@@ -84,22 +108,25 @@ final class StrictJson
     private function value(): mixed
     {
         $char = $this->text[$this->offset] ?? '';
-        if ($char === '{') {
-            return $this->object();
+        return match ($char) {
+            '{' => $this->object(),
+            '[' => $this->array(),
+            '"' => $this->string(),
+            't' => $this->literal('true', true),
+            'f' => $this->literal('false', false),
+            'n' => $this->literal('null', null),
+            default => $this->number(),
+        };
+    }
+
+    private function literal(string $token, ?bool $value): ?bool
+    {
+        $len = strlen($token);
+        if (substr_compare($this->text, $token, $this->offset, $len) !== 0) {
+            throw new ContractViolation('invalid_json');
         }
-        if ($char === '[') {
-            return $this->array();
-        }
-        if ($char === '"') {
-            return $this->string();
-        }
-        foreach (['true' => true, 'false' => false, 'null' => null] as $literal => $value) {
-            if (substr_compare($this->text, $literal, $this->offset, strlen($literal)) === 0) {
-                $this->offset += strlen($literal);
-                return $value;
-            }
-        }
-        return $this->number();
+        $this->offset += $len;
+        return $value;
     }
 
     private function object(): JsonObject
@@ -174,25 +201,27 @@ final class StrictJson
         $this->offset++;
         $out = '';
         while (true) {
-            $span = strcspn($this->text, "\"\\", $this->offset);
-            $chunk = substr($this->text, $this->offset, $span);
-            if (preg_match('/[\x00-\x1f]/', $chunk) === 1) {
+            $span = strcspn($this->text, self::STRING_STOP, $this->offset);
+            $next = $this->offset + $span;
+            if ($next >= $this->length) {
                 throw new ContractViolation('invalid_json');
             }
-            $out .= $chunk;
-            $this->offset += $span;
-            if ($this->offset >= $this->length) {
+            $stop = $this->text[$next];
+            if ($stop === '"') {
+                $chunk = $span === 0 ? '' : substr($this->text, $this->offset, $span);
+                $this->offset = $next + 1;
+                return $out === '' ? $chunk : $out . $chunk;
+            }
+            if ($stop !== '\\') {
                 throw new ContractViolation('invalid_json');
             }
-            if ($this->text[$this->offset] === '"') {
-                $this->offset++;
-                return $out;
+            if ($span > 0) {
+                $out .= substr($this->text, $this->offset, $span);
             }
-            $escape = $this->text[$this->offset + 1] ?? '';
-            $this->offset += 2;
-            $simple = ['"' => '"', '\\' => '\\', '/' => '/', 'b' => "\x08", 'f' => "\x0c", 'n' => "\n", 'r' => "\r", 't' => "\t"];
-            if (isset($simple[$escape])) {
-                $out .= $simple[$escape];
+            $escape = $this->text[$next + 1] ?? '';
+            $this->offset = $next + 2;
+            if (isset(self::SIMPLE_ESCAPES[$escape])) {
+                $out .= self::SIMPLE_ESCAPES[$escape];
             } elseif ($escape === 'u') {
                 $out .= $this->unicode();
             } else {
