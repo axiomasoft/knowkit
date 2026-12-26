@@ -7,9 +7,10 @@ namespace KnowKit\Chatom;
 use InvalidArgumentException;
 use KnowKit\Chatom\Domain\ConversationRef;
 use KnowKit\Chatom\Domain\RouteRegistration;
+use KnowKit\Chatom\Port\RouteOwnershipStore;
 
 /** One complete host composition, frozen before any listeners or relays are installed. */
-final readonly class RouteRegistrationAssertion
+final readonly class RouteRegistrationAssertion implements RouteOwnershipStore
 {
     /** @var array<string, RouteRegistration> */
     private array $registrations;

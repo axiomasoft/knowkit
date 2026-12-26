@@ -57,15 +57,19 @@ final class FixtureHost
         $this->ledger = new PostgresInvocationLedger($host->db, $runtime->tx, $payloads, $host,
             $host->scope()->tenantId, 'fixture:worker', 120);
         $budget = new StaticCeilingBudget(inputTokens: null);
-        $this->answering = new App\GroundedAnswerService(
-            new App\InvocationAdmission($this->ledger, $this->bindings), $this->ledger,
-            new App\InvocationReplay($this->ledger, $payloads, $this->authority, $host->validator),
-            new App\GroundingEvidenceReader($this->core, $this->core, $host, $host->validator, self::profile()),
-            new App\GroundingPromptComposer(), $this->authority,
-            new App\CurrentModelEgress($this->authority, $host, $host->validator), $budget, $this->transport,
-            new App\AnswerOutcomeMapper(new App\CitationValidator($host->validator)),
-            new App\AnswerSettlement($payloads, $budget, $host), $host, ProfileMode::Test,
-        );
+        $this->answering = App\GroundedAnswerBuilder::create()
+            ->withLedger($this->ledger)
+            ->withPayloads($payloads)
+            ->withBindings($this->bindings)
+            ->withEvidenceReader(new App\GroundingEvidenceReader($this->core, $this->core, $host, $host->validator, self::profile()))
+            ->withAuthorization($this->authority)
+            ->withEgress(new App\CurrentModelEgress($this->authority, $host, $host->validator))
+            ->withBudget($budget)
+            ->withTransport($this->transport)
+            ->withValidator($host->validator)
+            ->withClock($host)
+            ->withMode(ProfileMode::Test)
+            ->build();
         $this->replies = new FixtureReplyOwner($this->authority, $this->bindings, $this->ledger);
     }
 

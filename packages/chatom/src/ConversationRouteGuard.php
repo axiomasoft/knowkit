@@ -9,6 +9,7 @@ use KnowKit\Chatom\Domain\ConversationRef;
 use KnowKit\Chatom\Domain\NotHandledReason;
 use KnowKit\Chatom\Domain\RouteGuardResult;
 use KnowKit\Chatom\Port\ConversationBindingResolver;
+use KnowKit\Chatom\Port\RouteOwnershipStore;
 use KnowKit\Domain\ConversationRoute;
 use Throwable;
 
@@ -16,7 +17,7 @@ use Throwable;
 final readonly class ConversationRouteGuard
 {
     public function __construct(
-        private RouteRegistrationAssertion $registrations,
+        private RouteOwnershipStore $registrations,
         private ?ConversationBindingResolver $resolver,
     ) {}
 
