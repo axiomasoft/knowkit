@@ -9,6 +9,8 @@ use KnowKit\Port\ReadableStream;
 /** Private buffers only. A disclosure workflow still owns Usage commit and exact-version checks. */
 final class VerifiedStream implements ReadableStream
 {
+    private const INCREMENTAL_VERIFY_THRESHOLD = 262144;
+
     private bool $closed = false;
     private ?BlobCompressionCodec $codec = null;
     /** @var resource|null */
@@ -18,6 +20,11 @@ final class VerifiedStream implements ReadableStream
     private int $uncompressedRead = 0;
     private int $expectedLength = 0;
     private bool $streamEof = false;
+    /** @var array{dev: int, ino: int, size: int, mtime: int, ctime: int}|null */
+    private ?array $initialStat = null;
+    private ?\HashContext $noneHash = null;
+    private int $noneBytesRead = 0;
+    private bool $noneFinalized = false;
 
     /** @param resource $handle */
     public function __construct(
@@ -28,9 +35,24 @@ final class VerifiedStream implements ReadableStream
         private readonly \Closure $authorize,
     ) {
         $this->codec = self::verifyHandle($this->handle, $this->fs, $this->ref, $this->maxBytes);
+        $this->expectedLength = self::expectedByteLength($this->ref, $this->maxBytes);
         if ($this->codec !== BlobCompressionCodec::None) {
-            $this->expectedLength = self::expectedByteLength($this->ref, $this->maxBytes);
             $this->attachDecodeStream($this->codec);
+        } else {
+            $stat = fstat($this->handle);
+            if ($stat === false) {
+                throw new DomainFailure(Outcome::Unavailable, 'blob_io_failed');
+            }
+            $this->initialStat = [
+                'dev' => (int) $stat['dev'],
+                'ino' => (int) $stat['ino'],
+                'size' => (int) $stat['size'],
+                'mtime' => (int) $stat['mtime'],
+                'ctime' => (int) $stat['ctime'],
+            ];
+            if ($this->expectedLength > self::INCREMENTAL_VERIFY_THRESHOLD) {
+                $this->noneHash = hash_init('sha256');
+            }
         }
     }
 
@@ -212,12 +234,61 @@ final class VerifiedStream implements ReadableStream
         }
         $limit = max(1, min(BlobCompressionCodec::CHUNK_BYTES, $maxBytes));
         if ($this->codec === BlobCompressionCodec::None) {
-            // Verify before exposing any buffer, including after the object changed since open.
+            if ($this->streamEof) {
+                ($this->authorize)($this->ref);
+                return '';
+            }
+            if ($this->noneHash !== null && !$this->statChanged()) {
+                ($this->authorize)($this->ref);
+                $chunk = fread($this->handle, $limit);
+                if ($chunk === false) {
+                    throw new DomainFailure(Outcome::Unavailable, 'blob_io_failed');
+                }
+                if ($chunk !== '') {
+                    $this->noneBytesRead += strlen($chunk);
+                    if ($this->noneBytesRead > $this->expectedLength) {
+                        $this->close();
+                        throw new DomainFailure(Outcome::Incompatible, 'blob_digest_mismatch');
+                    }
+                    hash_update($this->noneHash, $chunk);
+                }
+                if ($this->noneBytesRead === $this->expectedLength || ($chunk === '' && feof($this->handle))) {
+                    $this->finalizeNoneHash();
+                }
+                return $chunk;
+            }
+            // Small blobs (<= 256 KiB) and any stat change always full-verify before releasing bytes.
+            // Larger immutable 0400 blobs verify incrementally via fstat + SHA-256 finalization at EOF.
             $this->fs->verify($this->handle, $this->ref, $this->maxBytes);
+            if ($this->noneHash !== null) {
+                $stat = fstat($this->handle);
+                if ($stat !== false) {
+                    $this->initialStat = [
+                        'dev' => (int) $stat['dev'],
+                        'ino' => (int) $stat['ino'],
+                        'size' => (int) $stat['size'],
+                        'mtime' => (int) $stat['mtime'],
+                        'ctime' => (int) $stat['ctime'],
+                    ];
+                }
+            }
             ($this->authorize)($this->ref);
             $chunk = fread($this->handle, $limit);
             if ($chunk === false) {
                 throw new DomainFailure(Outcome::Unavailable, 'blob_io_failed');
+            }
+            $this->noneBytesRead += strlen($chunk);
+            if ($this->noneBytesRead > $this->expectedLength) {
+                $this->close();
+                throw new DomainFailure(Outcome::Incompatible, 'blob_digest_mismatch');
+            }
+            if ($this->noneHash !== null) {
+                if ($chunk !== '') {
+                    hash_update($this->noneHash, $chunk);
+                }
+                if ($this->noneBytesRead === $this->expectedLength || ($chunk === '' && feof($this->handle))) {
+                    $this->finalizeNoneHash();
+                }
             }
             return $chunk;
         }
@@ -278,6 +349,37 @@ final class VerifiedStream implements ReadableStream
         }
 
         return $chunk;
+    }
+
+    private function statChanged(): bool
+    {
+        if ($this->initialStat === null) {
+            return true;
+        }
+        $stat = fstat($this->handle);
+        if ($stat === false) {
+            return true;
+        }
+        return (int) $stat['dev'] !== $this->initialStat['dev']
+            || (int) $stat['ino'] !== $this->initialStat['ino']
+            || (int) $stat['size'] !== $this->initialStat['size']
+            || (int) $stat['mtime'] !== $this->initialStat['mtime']
+            || (int) $stat['ctime'] !== $this->initialStat['ctime'];
+    }
+
+    private function finalizeNoneHash(): void
+    {
+        if ($this->noneFinalized || $this->noneHash === null) {
+            return;
+        }
+        $this->noneFinalized = true;
+        $digest = hash_final($this->noneHash);
+        $this->noneHash = null;
+        if ($this->noneBytesRead !== $this->expectedLength || !hash_equals($this->ref->digest->value, $digest)) {
+            $this->close();
+            throw new DomainFailure(Outcome::Incompatible, 'blob_digest_mismatch');
+        }
+        $this->streamEof = true;
     }
 
     public function eof(): bool

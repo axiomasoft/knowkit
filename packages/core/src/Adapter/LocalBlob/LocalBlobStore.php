@@ -11,14 +11,15 @@ use KnowKit\Port\{BlobStore, Clock, IdGenerator, ReadableStream};
 final readonly class LocalBlobStore implements BlobStore
 {
     private PrivateFilesystem $fs;
+    private BlobLedgerPort $ledger;
 
-    /** @param array<string,\Closure> $ledger Bound methods of a tenant/storage-specific durable ledger. */
+    /** @param BlobLedgerPort|array<string,\Closure> $ledger Bound methods of a tenant/storage-specific durable ledger. */
     public function __construct(
         private TenantId $tenant,
         string $root,
         private string $storageId,
         private int $maxBytes,
-        private array $ledger,
+        BlobLedgerPort|array $ledger,
         private \Closure $authorizeRead,
         private \Closure $deletionBinding,
         private IdGenerator $ids,
@@ -31,22 +32,7 @@ final readonly class LocalBlobStore implements BlobStore
         if ($maxBytes < 1 || $maxBytes >= PHP_INT_MAX || $storageId === '' || strlen($storageId) > 128) {
             throw new \InvalidArgumentException('Explicit bounded storage configuration required');
         }
-        $requiredCallbacks = [
-            'inspectWriter',
-            'finalizeIdentity',
-            'closeWriter',
-            'markUncertain',
-            'requireAccepted',
-            'listUnreferenced',
-            'quarantine',
-            'recoveryRef',
-            'reconcileWriter',
-        ];
-        foreach ($requiredCallbacks as $name) {
-            if (!($ledger[$name] ?? null) instanceof \Closure) {
-                throw new \InvalidArgumentException('Durable ledger callbacks required');
-            }
-        }
+        $this->ledger = $ledger instanceof BlobLedgerPort ? $ledger : new ClosureBlobLedger($ledger);
         $this->fs = new PrivateFilesystem($root, $sync);
     }
 
@@ -84,10 +70,10 @@ final readonly class LocalBlobStore implements BlobStore
     private function authorize(BlobRef $ref): void
     {
         $this->scoped($ref->tenantId);
-        ($this->ledger['requireAccepted'])($ref);
+        $this->ledger->requireAccepted($ref);
         ($this->authorizeRead)($ref);
         // Repeat the local authoritative barrier after the current owner's possible remote I/O.
-        ($this->ledger['requireAccepted'])($ref);
+        $this->ledger->requireAccepted($ref);
     }
 
     public function putImmutable(BlobWriteReservation $r, ReadableStream $stream): BlobRef
@@ -97,10 +83,10 @@ final readonly class LocalBlobStore implements BlobStore
         $lock = null;
         $active = false;
         try {
-            $state = ($this->ledger['inspectWriter'])($r);
+            $state = $this->ledger->inspectWriter($r);
             $active = $state['writer']['state'] === 'active';
             $lock = $this->fs->lock($this->tenant->value . '/' . $r->sourceId->value . '/.locks/' . $r->resource->id->value);
-            $state = ($this->ledger['inspectWriter'])($r);
+            $state = $this->ledger->inspectWriter($r);
             $active = $state['writer']['state'] === 'active';
             if ($active) {
                 $handle = $this->fs->open($this->staging($r), true);
@@ -112,6 +98,13 @@ final readonly class LocalBlobStore implements BlobStore
             $deflate = ($active && $this->codec === BlobCompressionCodec::Gzip) ? deflate_init(ZLIB_ENCODING_GZIP) : false;
             if ($active && $this->codec === BlobCompressionCodec::Gzip && $deflate === false) {
                 throw new DomainFailure(Outcome::Unavailable, 'blob_io_failed');
+            }
+            $zstdCtx = null;
+            if ($active && $this->codec === BlobCompressionCodec::Zstd && function_exists('zstd_compress_init') && function_exists('zstd_compress_add')) {
+                $zstdCtx = @zstd_compress_init();
+                if ($zstdCtx === false || $zstdCtx === null) {
+                    throw new DomainFailure(Outcome::Unavailable, 'blob_io_failed');
+                }
             }
             $hash = hash_init('sha256');
             $length = 0;
@@ -135,20 +128,33 @@ final readonly class LocalBlobStore implements BlobStore
                             $this->writeAll($handle, $compressed);
                         }
                     } elseif ($this->codec === BlobCompressionCodec::Zstd) {
-                        if (!function_exists('zstd_compress')) {
-                            throw new DomainFailure(Outcome::Unavailable, 'missing_extension:zstd');
+                        if ($zstdCtx !== null && function_exists('zstd_compress_add')) {
+                            $compressed = zstd_compress_add($zstdCtx, $chunk);
+                        } elseif (function_exists('zstd_compress')) {
+                            $compressed = zstd_compress($chunk);
+                        } else {
+                            throw new DomainFailure(Outcome::Unavailable, 'missing_extension_zstd');
                         }
-                        $compressed = zstd_compress($chunk);
                         if (!is_string($compressed)) {
                             throw new DomainFailure(Outcome::Unavailable, 'blob_io_failed');
                         }
-                        $this->writeAll($handle, $compressed);
+                        if ($compressed !== '') {
+                            $this->writeAll($handle, $compressed);
+                        }
                     }
                 }
             }
             if ($handle !== null && $this->codec === BlobCompressionCodec::Gzip && $deflate !== false) {
                 $tail = deflate_add($deflate, '', ZLIB_FINISH);
                 if ($tail === false) {
+                    throw new DomainFailure(Outcome::Unavailable, 'blob_io_failed');
+                }
+                if ($tail !== '') {
+                    $this->writeAll($handle, $tail);
+                }
+            } elseif ($handle !== null && $this->codec === BlobCompressionCodec::Zstd && $zstdCtx !== null && function_exists('zstd_compress_add')) {
+                $tail = zstd_compress_add($zstdCtx, '', true);
+                if (!is_string($tail)) {
                     throw new DomainFailure(Outcome::Unavailable, 'blob_io_failed');
                 }
                 if ($tail !== '') {
@@ -164,8 +170,8 @@ final readonly class LocalBlobStore implements BlobStore
             $digest = new Sha256(hash_final($hash));
             $size = new Uint64((string) $length);
             if (
-                ($r->digest !== null && ($r->digest->value !== $digest->value || $r->byteLength?->value !== $size->value))
-                || ($state['resource']['digest'] !== null && ($state['resource']['digest'] !== $digest->value || (string) $state['resource']['byte_length'] !== $size->value))
+                ($r->digest !== null && (!hash_equals($r->digest->value, $digest->value) || $r->byteLength?->value !== $size->value))
+                || ($state['resource']['digest'] !== null && (!hash_equals((string) $state['resource']['digest'], $digest->value) || (string) $state['resource']['byte_length'] !== $size->value))
             ) {
                 throw new DomainFailure(Outcome::Incompatible, 'blob_digest_mismatch');
             }
@@ -175,7 +181,7 @@ final readonly class LocalBlobStore implements BlobStore
                 $this->fs->syncFile($handle);
                 fclose($handle);
                 $handle = null;
-                ($this->ledger['finalizeIdentity'])($r, $digest, $size);
+                $this->ledger->finalizeIdentity($r, $digest, $size);
                 if ($this->fs->present($key)) {
                     $existing = $this->fs->open($key);
                     try {
@@ -197,14 +203,16 @@ final readonly class LocalBlobStore implements BlobStore
             flock($lock, LOCK_UN);
             fclose($lock);
             $lock = null;
-            $accepted = ($this->ledger['closeWriter'])($r);
+            $accepted = $this->ledger->closeWriter($r);
             // Concurrent reservations finish outside the file lock; no writer is presumed dead.
             $deadline = hrtime(true) + 5_000_000_000;
+            $backoffUs = 1000;
             while ($accepted === null && hrtime(true) < $deadline) {
-                usleep(10000);
-                $accepted = ($this->ledger['closeWriter'])($r);
+                usleep($backoffUs);
+                $backoffUs = min(50000, $backoffUs * 2);
+                $accepted = $this->ledger->closeWriter($r);
             }
-            if (!$accepted instanceof BlobRef || !self::sameBlobRef($accepted, $ref)) {
+            if (!$accepted instanceof BlobRef || !$accepted->equals($ref)) {
                 throw new DomainFailure(Outcome::Unknown, 'acceptance_pending');
             }
             return $accepted;
@@ -219,7 +227,7 @@ final readonly class LocalBlobStore implements BlobStore
                 $lock = null;
             }
             if ($active) {
-                ($this->ledger['markUncertain'])($r);
+                $this->ledger->markUncertain($r);
             }
             throw $e;
         } finally {
@@ -274,16 +282,16 @@ final readonly class LocalBlobStore implements BlobStore
             if (($parts[2] ?? '') === 'staging' && count($parts) === 4 && preg_match('/\A[0-7][0-9A-HJKMNP-TV-Z]{25}\z/D', $parts[3]) === 1) {
                 $staging = new Ulid($parts[3]);
             }
-            ($this->ledger['quarantine'])($source, $key, new ResourceId($this->ids->next()->value), $staging);
+            $this->ledger->quarantine($source, $key, new ResourceId($this->ids->next()->value), $staging);
         }
-        return ($this->ledger['listUnreferenced'])($before, $cursor);
+        return $this->ledger->listUnreferenced($before, $cursor);
     }
 
     public function reconcileWriter(BlobWriteReservation $r, \Closure $proveRunnerStopped): ?BlobRef
     {
         $this->scoped($r->resource->tenantId);
-        return ($this->ledger['reconcileWriter'])($r, $proveRunnerStopped, function () use ($r): bool {
-            $ref = ($this->ledger['recoveryRef'])($r);
+        return $this->ledger->reconcileWriter($r, $proveRunnerStopped, function () use ($r): bool {
+            $ref = $this->ledger->recoveryRef($r);
             $lock = $this->fs->lock($this->tenant->value . '/' . $r->sourceId->value . '/.locks/' . $r->resource->id->value);
             try {
                 $this->fs->recoverPromotion($this->staging($r), $this->key($ref), $ref, $this->maxBytes);
@@ -342,16 +350,5 @@ final readonly class LocalBlobStore implements BlobStore
             }
             $offset += $written;
         }
-    }
-
-    private static function sameBlobRef(BlobRef $left, BlobRef $right): bool
-    {
-        return $left->tenantId->equals($right->tenantId)
-            && $left->sourceId->equals($right->sourceId)
-            && $left->digest->equals($right->digest)
-            && $left->byteLength->value === $right->byteLength->value
-            && $left->storageId === $right->storageId
-            && $left->objectVersion === $right->objectVersion
-            && $left->ownerKind === $right->ownerKind;
     }
 }

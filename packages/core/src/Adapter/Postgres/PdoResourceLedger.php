@@ -203,7 +203,9 @@ final readonly class PdoResourceLedger
     {
         $this->scoped($ref->tenantId);
         if ($ref->storageId!==$this->storageId) { throw new DomainFailure(Outcome::Incompatible,'blob_store_mismatch'); }
-        return $this->guarded($ref->sourceId,function() use($ref) {
+        return $this->tx->run(function() use($ref) {
+            $this->tx->lockTenant($this->tenant,LockMode::Share);
+            $this->tx->lockSources([$ref->sourceId],LockMode::Share);
             $rows=$this->db->execute('SELECT r.* FROM '.$this->db->table('resource_ledger').' r JOIN '.$this->db->table('sources').
                 ' s ON s.tenant_id=r.tenant_id AND s.id=r.source_id JOIN '.$this->db->table('tenants').
                 " t ON t.id=r.tenant_id WHERE r.tenant_id=? AND r.source_id=? AND r.storage_id=? AND r.object_version=? AND r.owner_kind=? AND r.digest=? AND r.byte_length=? AND r.state='accepted' AND t.serving_state='ready' AND s.lifecycle_state='active' AND NOT EXISTS (SELECT 1 FROM ".

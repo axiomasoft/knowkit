@@ -136,18 +136,20 @@ final readonly class TenantQuota
                 }
             }
         }
-        $verified = $filesystem->open($key);
-        $handle = @fopen($path, 'r+b');
-        $expected = fstat($verified);
-        $actual = $handle === false ? false : fstat($handle);
-        fclose($verified);
-        if ($expected === false || $actual === false || $actual['dev'] !== $expected['dev'] || $actual['ino'] !== $expected['ino']) {
-            if (is_resource($handle)) {
-                fclose($handle);
+        try {
+            return $filesystem->openReadWrite($key);
+        } catch (DomainFailure $failure) {
+            if ($failure->errorCode !== 'blob_missing') {
+                throw $failure;
             }
-            throw new DomainFailure(Outcome::Unavailable, 'quota_store_unavailable');
+            try {
+                return $filesystem->open(relative: $key, create: true);
+            } catch (DomainFailure $createFailure) {
+                if (!in_array($createFailure->errorCode, ['staging_exists', 'blob_io_failed'], true)) {
+                    throw $createFailure;
+                }
+                return $filesystem->openReadWrite($key);
+            }
         }
-
-        return $handle;
     }
 }
