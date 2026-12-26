@@ -110,9 +110,9 @@ final readonly class PostgresInvocationPayloads implements InvocationPayloads
         });
     }
 
-    private function guards(D\Scope $scope, DependencyManifest $dependencies): void
+    private function guards(D\Scope $scope, DependencyManifest $dependencies, D\LockMode $tenantMode = D\LockMode::Update): void
     {
-        $this->tx->lockTenant($this->tenant, D\LockMode::Update);
+        $this->tx->lockTenant($this->tenant, $tenantMode);
         $this->tx->lockKb($scope->kbId, D\LockMode::Share);
         $sources = [$this->owner->value => $this->owner];
         foreach ($dependencies->sourceIds() as $id) {
@@ -152,7 +152,7 @@ final readonly class PostgresInvocationPayloads implements InvocationPayloads
             throw new D\DomainFailure(D\Outcome::Unavailable, 'payload_unavailable');
         }
         $dependencies = DependencyManifest::fromWire(StrictJson::decode($row['dependencies_json']), $this->validator);
-        $this->tx->run(fn () => $this->guards($scope, $dependencies));
+        $this->tx->run(fn () => $this->guards($scope, $dependencies, D\LockMode::Share));
         $blob = new D\BlobRef($this->tenant, new D\SourceId($row['source_id']), $ref->digest,
             new D\Uint64((string) $row['byte_length']), $row['storage_id'], $row['object_version'], $row['owner_kind']);
         $stream = $this->blobs->open($blob);

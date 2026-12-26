@@ -46,6 +46,8 @@ final readonly class AnswerSettlement
             'inputTokens' => $result->usage->inputTokens,
             'outputTokens' => $result->usage->outputTokens,
             'providerRequestId' => $result->usage->providerRequestId,
+            'cacheReadTokens' => $result->usage->cacheReadTokens,
+            'cacheWriteTokens' => $result->usage->cacheWriteTokens,
         ]);
         $ref = $this->payloads->put($request->identity->binding->scope, 'observation', Jcs::canonicalize($wire),
             $request->identity->dependencies, new DateTimeImmutable($this->clock->now()->plusSeconds($this->retentionSeconds)->value));
@@ -93,7 +95,13 @@ final readonly class AnswerSettlement
 
                 return true;
             }
-            $this->budget->commit($reservation, new A\UsageObservation($wire->get('inputTokens'), $wire->get('outputTokens'), $wire->get('providerRequestId')));
+            $this->budget->commit($reservation, new A\UsageObservation(
+                $wire->get('inputTokens'),
+                $wire->get('outputTokens'),
+                $wire->get('providerRequestId'),
+                $wire->get('cacheReadTokens'),
+                $wire->get('cacheWriteTokens'),
+            ));
 
             return true;
         } catch (\Throwable) {

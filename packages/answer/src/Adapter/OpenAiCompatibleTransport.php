@@ -23,6 +23,7 @@ use Psr\Http\Message\StreamFactoryInterface;
 /** One host-configured, non-streaming chat-completions POST. Never retries or discovers endpoints. */
 final readonly class OpenAiCompatibleTransport implements ModelTransport
 {
+    /** @param null|\Closure(A\ResolvedModelBinding): Deployment $deploymentResolver Optional per-request deployment resolver for multi-tenant hosts. */
     public function __construct(
         private Clock $clock,
         private ?ClientInterface $client = null,
@@ -32,7 +33,11 @@ final readonly class OpenAiCompatibleTransport implements ModelTransport
         private ?HostHttpPolicy $policy = null,
         private ?Deployment $deployment = null,
         private ?Tokenizer $tokenizer = null,
+        private ?\Closure $deploymentResolver = null,
     ) {
+        if ($deployment !== null && $deploymentResolver !== null) {
+            throw new \InvalidArgumentException('Provide either deployment or deploymentResolver, not both');
+        }
     }
 
     public function descriptor(): A\TransportDescriptor
@@ -43,17 +48,33 @@ final readonly class OpenAiCompatibleTransport implements ModelTransport
     /** Metadata only. No credential resolution, policy invocation, DNS or provider IO. */
     public function readiness(): Readiness
     {
-        if ($this->deployment === null || $this->policy === null) {
+        if (($this->deployment === null && $this->deploymentResolver === null) || $this->policy === null) {
             return new Readiness(A\UnavailableComponent::Transport);
         }
         if ($this->client === null || $this->requests === null || $this->streams === null) {
             return new Readiness(A\UnavailableComponent::HttpClient);
         }
-        if ($this->credentials === null || !$this->deployment->binding->credentialRef->present) {
+        if ($this->credentials === null || ($this->deployment !== null && !$this->deployment->binding->credentialRef->present)) {
             return new Readiness(A\UnavailableComponent::Credentials);
         }
 
         return new Readiness(null);
+    }
+
+    private function deploymentFor(A\TransportRequest $request): Deployment
+    {
+        if ($this->deploymentResolver !== null) {
+            $resolved = ($this->deploymentResolver)($request->identity->binding);
+            if (!$resolved instanceof Deployment) {
+                throw new A\TransportUnavailable(A\UnavailableComponent::Transport);
+            }
+            return $resolved;
+        }
+        if ($this->deployment === null) {
+            throw new A\TransportUnavailable(A\UnavailableComponent::Transport);
+        }
+
+        return $this->deployment;
     }
 
     public function send(A\TransportRequest $request, A\CancellationToken $cancellation): A\TransportResult
@@ -64,12 +85,13 @@ final readonly class OpenAiCompatibleTransport implements ModelTransport
         }
         $started = hrtime(true);
         try {
-            $this->requireRequest($request);
+            $deployment = $this->deploymentFor($request);
+            $this->requireRequest($request, $deployment);
             if ($this->stopped($request, $cancellation)) {
                 return $this->notSent();
             }
-            $http = $this->prepare($request, $started);
-            if ($http === null || $this->stopped($request, $cancellation) || $this->elapsed($started)) {
+            $http = $this->prepare($request, $deployment, $started);
+            if ($http === null || $this->stopped($request, $cancellation) || $this->elapsed($deployment, $started)) {
                 return $this->notSent();
             }
             // Host credential/policy callbacks may outlive the pinned capability lease.
@@ -80,27 +102,28 @@ final readonly class OpenAiCompatibleTransport implements ModelTransport
             return $this->notSent();
         }
 
-        return $this->exchange($http, $request, $cancellation, $started);
+        return $this->exchange($http, $request, $deployment, $cancellation, $started);
     }
 
     private function exchange(
         \Psr\Http\Message\RequestInterface $http,
         A\TransportRequest $request,
+        Deployment $deployment,
         A\CancellationToken $cancellation,
         int $started,
     ): A\TransportResult {
         // From the first sendRequest instruction onward, failure cannot prove non-dispatch.
         try {
-            if ($this->client === null || $this->deployment === null) {
+            if ($this->client === null) {
                 return OpenAiResponse::unknown();
             }
             $response = $this->client->sendRequest($http);
-            $bytes = $this->read($response->getBody(), $request, $cancellation, $started);
-            if ($bytes === null || $this->stopped($request, $cancellation) || $this->elapsed($started)) {
+            $bytes = $this->read($response->getBody(), $request, $deployment, $cancellation, $started);
+            if ($bytes === null || $this->stopped($request, $cancellation) || $this->elapsed($deployment, $started)) {
                 return OpenAiResponse::unknown();
             }
 
-            return OpenAiResponse::parse($response, $bytes, $this->deployment);
+            return OpenAiResponse::parse($response, $bytes, $deployment);
         } catch (\Throwable) {
             return OpenAiResponse::unknown();
         }
@@ -109,17 +132,15 @@ final readonly class OpenAiCompatibleTransport implements ModelTransport
     private function read(
         \Psr\Http\Message\StreamInterface $body,
         A\TransportRequest $request,
+        Deployment $deployment,
         A\CancellationToken $cancellation,
         int $started,
     ): ?string {
-        if ($this->deployment === null) {
-            return null;
-        }
-        $limit = $this->deployment->http->responseBytes;
+        $limit = $deployment->http->responseBytes;
         try {
             $bytes = '';
             while (!self::isEof($body)) {
-                if ($this->stopped($request, $cancellation) || $this->elapsed($started)) {
+                if ($this->stopped($request, $cancellation) || $this->elapsed($deployment, $started)) {
                     return null;
                 }
                 $chunk = $body->read(max(1, min(8192, $limit + 1 - strlen($bytes))));
@@ -148,23 +169,23 @@ final readonly class OpenAiCompatibleTransport implements ModelTransport
         return $body->eof();
     }
 
-    private function requireRequest(A\TransportRequest $request): void
+    private function requireRequest(A\TransportRequest $request, Deployment $deployment): void
     {
-        if ($this->deployment === null) {
-            throw new A\TransportUnavailable(A\UnavailableComponent::Transport);
+        if (!$deployment->binding->credentialRef->present) {
+            throw new A\TransportUnavailable(A\UnavailableComponent::Credentials);
         }
         $binding = $request->identity->binding;
-        if (!$binding->equals($this->deployment->binding) || !$binding->transport->equals($this->descriptor())) {
+        if (!$binding->equals($deployment->binding) || !$binding->transport->equals($this->descriptor())) {
             throw new \InvalidArgumentException('Pinned deployment mismatch');
         }
         $binding->requireCurrent($this->now());
         OpenAiRequest::requireExact($request);
-        $binding->assertInput($request->bytes, '', $this->deployment->limits, $this->tokenizer);
+        $binding->assertInput($request->bytes, '', $deployment->limits, $this->tokenizer);
     }
 
-    private function prepare(A\TransportRequest $request, int $started): ?\Psr\Http\Message\RequestInterface
+    private function prepare(A\TransportRequest $request, Deployment $deployment, int $started): ?\Psr\Http\Message\RequestInterface
     {
-        if ($this->deployment === null || $this->policy === null || $this->client === null
+        if ($this->policy === null || $this->client === null
             || $this->requests === null || $this->streams === null || $this->credentials === null) {
             return null;
         }
@@ -177,16 +198,16 @@ final readonly class OpenAiCompatibleTransport implements ModelTransport
             throw new A\TransportUnavailable(A\UnavailableComponent::Credentials);
         }
         $remaining = (int) floor(((float) $request->identity->deadline->format('U.u') - (float) $this->now()->format('U.u')) * 1000);
-        $total = min($remaining, $this->deployment->http->totalMilliseconds - (int) ceil((hrtime(true) - $started) / 1000000), $this->deployment->limits->deadlineSeconds * 1000);
-        if ($total < 1 || !$this->policy->prepare($this->client, $this->deployment, new HttpLimits(
-            min($total, $this->deployment->http->connectMilliseconds),
+        $total = min($remaining, $deployment->http->totalMilliseconds - (int) ceil((hrtime(true) - $started) / 1000000), $deployment->limits->deadlineSeconds * 1000);
+        if ($total < 1 || !$this->policy->prepare($this->client, $deployment, new HttpLimits(
+            min($total, $deployment->http->connectMilliseconds),
             $total,
-            $this->deployment->http->responseBytes,
+            $deployment->http->responseBytes,
         ))) {
             return null;
         }
 
-        return $this->requests->createRequest('POST', $this->deployment->endpoint)
+        return $this->requests->createRequest('POST', $deployment->endpoint)
             ->withHeader('Content-Type', 'application/json')
             ->withHeader('Accept', 'application/json')
             ->withHeader('Authorization', 'Bearer ' . $credential->reveal())
@@ -214,12 +235,9 @@ final readonly class OpenAiCompatibleTransport implements ModelTransport
         return new A\TransportResult(A\DispatchCertainty::KnownNotSent, null, false, new A\UsageObservation());
     }
 
-    private function elapsed(int $started): bool
+    private function elapsed(Deployment $deployment, int $started): bool
     {
-        if ($this->deployment === null) {
-            return true;
-        }
-        $limit = min($this->deployment->http->totalMilliseconds, $this->deployment->limits->deadlineSeconds * 1000);
+        $limit = min($deployment->http->totalMilliseconds, $deployment->limits->deadlineSeconds * 1000);
 
         return (hrtime(true) - $started) / 1000000 >= $limit;
     }

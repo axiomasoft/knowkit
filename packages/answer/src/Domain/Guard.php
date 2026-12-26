@@ -18,7 +18,12 @@ final class Guard
 
     public static function reference(string $value): void
     {
-        if (preg_match('/^[a-zA-Z0-9][a-zA-Z0-9._:@-]{0,255}$/D', $value) !== 1) {
+        if (str_contains($value, '..')
+            || str_contains($value, '//')
+            || str_contains($value, '/./')
+            || str_ends_with($value, '/')
+            || str_ends_with($value, '/.')
+            || preg_match('/^[a-zA-Z0-9][a-zA-Z0-9._:@\/-]{0,255}$/D', $value) !== 1) {
             throw new InvalidArgumentException('Opaque reference required');
         }
     }

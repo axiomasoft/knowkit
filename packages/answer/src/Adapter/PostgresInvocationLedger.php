@@ -66,6 +66,19 @@ final readonly class PostgresInvocationLedger implements InvocationLedger
         }
     }
 
+    public static function forTenant(
+        Connection $db,
+        PdoCatalogTransaction $tx,
+        InvocationPayloads $payloads,
+        Clock $clock,
+        D\TenantId $tenant,
+        string $worker,
+        int $leaseSeconds = 120,
+        int $retentionSeconds = 86400,
+    ): self {
+        return new self($db, $tx, $payloads, $clock, $tenant, $worker, $leaseSeconds, $retentionSeconds);
+    }
+
     public function find(A\InvocationRef $key): ?A\InvocationRecord
     {
         $this->outsideTransaction();
@@ -116,28 +129,26 @@ final readonly class PostgresInvocationLedger implements InvocationLedger
 
     public function reserve(A\LedgerClaim $claim, A\TransportRequest $request, A\BudgetReservation $budget): A\InvocationRecord
     {
-        $record = $this->claimed($claim, [A\InvocationState::Preparing]);
+        [$record, $row] = $this->claimedRow($claim, [A\InvocationState::Preparing]);
         $identity = $request->identity;
         $this->requireIdentity($record, $identity);
         if (!$budget->invocationRef->equals($claim->invocationRef) || $budget->status !== A\ReservationStatus::Confirmed) {
             throw new D\DomainFailure(D\Outcome::Incompatible, 'reservation_mismatch');
         }
-        $row = $this->requireRow($claim->invocationRef);
         $payload = $this->payloads->put($record->pins->binding->scope, 'request', $request->bytes,
             $identity->dependencies, new DateTimeImmutable($row['retention_deadline']));
 
-        return $this->transition($claim, [A\InvocationState::Preparing], [
+        return $this->transitionClaimed($claim, $record, $row, [A\InvocationState::Preparing], [
             'state' => 'reserved', 'request_payload_ref' => $payload->resourceId->value,
             'request_payload_hash' => $payload->digest->value, 'budget_key' => $claim->invocationRef->key->value,
             'reservation_ref' => $budget->ref, 'reservation_status' => $budget->status->value,
-        ]);
+        ], $identity->dependencies);
     }
 
     public function markSending(A\LedgerClaim $claim, A\ModelCallIdentity $identity): A\InvocationRecord
     {
-        $record = $this->claimed($claim, [A\InvocationState::Reserved]);
+        [$record, $row] = $this->claimedRow($claim, [A\InvocationState::Reserved]);
         $this->requireIdentity($record, $identity);
-        $row = $this->requireRow($claim->invocationRef);
         if ($row['request_payload_hash'] !== $identity->requestBytesDigest->value
             || $record->dependencies === null || !$record->dependencies->equals($identity->dependencies)) {
             throw new D\DomainFailure(D\Outcome::Incompatible, 'outbound_identity_conflict');
@@ -145,7 +156,7 @@ final readonly class PostgresInvocationLedger implements InvocationLedger
         $call = $this->payloads->put($record->pins->binding->scope, 'call', Jcs::canonicalize($identity->toWire()),
             $identity->dependencies, new DateTimeImmutable($row['retention_deadline']));
 
-        return $this->transition($claim, [A\InvocationState::Reserved], [
+        return $this->transitionClaimed($claim, $record, $row, [A\InvocationState::Reserved], [
             'state' => 'sending', 'model_call_identity_ref' => $call->resourceId->value,
             'model_call_identity_hash' => $call->digest->value, 'egress_manifest_ref' => $call->resourceId->value,
             'egress_manifest_hash' => $call->digest->value, 'dispatch_certainty' => 'unknown',
@@ -162,14 +173,13 @@ final readonly class PostgresInvocationLedger implements InvocationLedger
 
     public function complete(A\LedgerClaim $claim, A\AnswerOutcome $outcome): A\InvocationRecord
     {
-        $record = $this->claimed($claim, [A\InvocationState::Preparing, A\InvocationState::Reserved, A\InvocationState::Sending]);
+        [$record, $row] = $this->claimedRow($claim, [A\InvocationState::Preparing, A\InvocationState::Reserved, A\InvocationState::Sending]);
         $this->requireOutcome($record, $outcome);
-        $row = $this->requireRow($claim->invocationRef);
         $dependencies = $record->dependencies ?? new A\DependencyManifest($record->pins->questionDigest ?? new D\Sha256(hash('sha256', '')));
         $response = $this->payloads->put($record->pins->binding->scope, 'response', Jcs::canonicalize($outcome->toWire()),
             $dependencies, new DateTimeImmutable($row['retention_deadline']));
 
-        return $this->transition($claim, [$record->state], [
+        return $this->transitionClaimed($claim, $record, $row, [$record->state], [
             'state' => 'completed', 'response_payload_ref' => $response->resourceId->value,
             'response_payload_hash' => $response->digest->value, 'outcome_code' => $outcome->code->value,
             'dispatch_certainty' => $outcome->certainty->value, 'observed_model_ref' => $outcome->observedModelRef,
@@ -243,7 +253,11 @@ final readonly class PostgresInvocationLedger implements InvocationLedger
         }
     }
 
-    private function claimed(A\LedgerClaim $claim, array $states): A\InvocationRecord
+    /**
+     * @param list<A\InvocationState> $states
+     * @return array{0: A\InvocationRecord, 1: array<string, mixed>}
+     */
+    private function claimedRow(A\LedgerClaim $claim, array $states): array
     {
         $this->outsideTransaction();
         $this->scoped($claim->invocationRef);
@@ -257,12 +271,31 @@ final readonly class PostgresInvocationLedger implements InvocationLedger
             throw new D\DomainFailure(D\Outcome::Incompatible, 'stale_claim');
         }
 
-        return $this->record($row);
+        return [$this->record($row), $row];
     }
 
+    /** @param list<A\InvocationState> $states
+     *  @param array<string, mixed> $changes
+     */
     private function transition(A\LedgerClaim $claim, array $states, array $changes): A\InvocationRecord
     {
-        $current = $this->claimed($claim, $states);
+        [$current, $sourceRow] = $this->claimedRow($claim, $states);
+
+        return $this->transitionClaimed($claim, $current, $sourceRow, $states, $changes);
+    }
+
+    /** @param list<A\InvocationState> $states
+     *  @param array<string, mixed> $sourceRow
+     *  @param array<string, mixed> $changes
+     */
+    private function transitionClaimed(
+        A\LedgerClaim $claim,
+        A\InvocationRecord $current,
+        array $sourceRow,
+        array $states,
+        array $changes,
+        ?A\DependencyManifest $updatedDependencies = null,
+    ): A\InvocationRecord {
         $row = $this->tx->run(function () use ($claim, $current, $states, $changes): array {
             $this->guards($current->pins->binding->scope, $current->dependencies);
             $saved = $this->requireRow($claim->invocationRef);
@@ -280,12 +313,23 @@ final readonly class PostgresInvocationLedger implements InvocationLedger
             return $updated;
         });
 
-        return $this->record($row);
+        $reusePins = ($row['binding_snapshot_ref'] === $sourceRow['binding_snapshot_ref']
+            && $row['binding_snapshot_hash'] === $sourceRow['binding_snapshot_hash'])
+            ? $current->pins
+            : null;
+        $reuseDeps = $updatedDependencies !== null
+            ? $updatedDependencies
+            : (($row['request_payload_ref'] === $sourceRow['request_payload_ref']
+                && $row['request_payload_hash'] === $sourceRow['request_payload_hash'])
+                ? $current->dependencies
+                : null);
+
+        return $this->record($row, $reusePins, $reuseDeps);
     }
 
     private function guards(D\Scope $scope, ?A\DependencyManifest $dependencies = null): void
     {
-        $this->tx->lockTenant($this->tenant, D\LockMode::Update);
+        $this->tx->lockTenant($this->tenant, D\LockMode::Share);
         $this->tx->lockKb($scope->kbId, D\LockMode::Share);
         $this->tx->lockSources($dependencies?->sourceIds() ?? [], D\LockMode::Share);
     }
@@ -302,17 +346,21 @@ final readonly class PostgresInvocationLedger implements InvocationLedger
         return $this->row($ref) ?? throw new D\DomainFailure(D\Outcome::Incompatible, 'stale_claim');
     }
 
-    private function record(array $row): A\InvocationRecord
+    private function record(array $row, ?A\InvocationPins $cachedPins = null, ?A\DependencyManifest $cachedDependencies = null): A\InvocationRecord
     {
         $ref = new A\InvocationRef($this->tenant, new A\InvocationKey($row['invocation_key']));
         $expectedScope = $this->scope($row);
-        $pins = A\InvocationPins::fromWire(StrictJson::decode($this->payloads->read($expectedScope,
+        $pins = $cachedPins ?? A\InvocationPins::fromWire(StrictJson::decode($this->payloads->read($expectedScope,
             $this->payloadRef($row['binding_snapshot_ref'], $row['binding_snapshot_hash']))));
         if (Jcs::canonicalize($pins->binding->scope->toWire()) !== Jcs::canonicalize($expectedScope->toWire())
             || $pins->binding->bindingDigest->value !== $row['binding_digest']
             || !$pins->retrievalProfile->equals(new A\ProfileRef($row['profile_ref'], $row['profile_revision'], new D\Sha256($row['profile_digest'])))) {
             throw new D\DomainFailure(D\Outcome::Incompatible, 'immutable_conflict');
         }
+
+        $dependencies = $row['request_payload_ref'] === null
+            ? null
+            : ($cachedDependencies ?? $this->payloads->dependencies($this->payloadRef($row['request_payload_ref'], $row['request_payload_hash'])));
 
         return new A\InvocationRecord(
             $ref, new D\Sha256($row['original_request_digest']), new D\Sha256($row['request_fingerprint']), $pins,
@@ -322,7 +370,7 @@ final readonly class PostgresInvocationLedger implements InvocationLedger
             $row['model_call_identity_hash'] === null ? null : new D\Sha256($row['model_call_identity_hash']),
             $row['response_payload_ref'],
             $row['response_payload_hash'] === null ? null : new D\Sha256($row['response_payload_hash']),
-            $row['request_payload_ref'] === null ? null : $this->payloads->dependencies($this->payloadRef($row['request_payload_ref'], $row['request_payload_hash'])),
+            $dependencies,
             $row['outcome_code'] === null ? null : A\OutcomeCode::from($row['outcome_code']),
             A\DispatchCertainty::from($row['dispatch_certainty']),
         );
