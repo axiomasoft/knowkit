@@ -99,8 +99,19 @@ def recognize(model, image, language: str, temp_bytes: int):
         return list(rows.itertuples(index=False)), 0, None if verified else "ocr_language_unverified"
 
 
+def _source_boxes(ir: dict, page_id: str) -> list[dict]:
+    return [
+        span["bbox"]
+        for block in ir["blocks"]
+        if block["origin"] == "source"
+        for span in block["spans"]
+        if span["pageId"] == page_id
+    ]
+
+
 def append_word(ir: dict, page: dict, row, coordinates: tuple, size: tuple,
-                image_size: tuple, language: str, fingerprint: str) -> bool:
+                image_size: tuple, language: str, fingerprint: str,
+                *, source_boxes: list[dict] | None = None) -> bool:
     confidence = Decimal(str(row.conf))
     if not confidence.is_finite() or not 0 <= confidence <= 100:
         raise Refusal("ocr_confidence_invalid")
@@ -114,12 +125,10 @@ def append_word(ir: dict, page: dict, row, coordinates: tuple, size: tuple,
                 top + float(row.top) * (bottom - top) / height,
                 left + (float(row.left) + float(row.width)) * (right - left) / width,
                 top + (float(row.top) + float(row.height)) * (bottom - top) / height), *size)
-    for block in ir["blocks"]:
-        if block["origin"] != "source":
-            continue
-        for span in block["spans"]:
-            if span["pageId"] == page["pageId"] and overlaps(box, span["bbox"]):
-                return False
+    existing_boxes = _source_boxes(ir, page["pageId"]) if source_boxes is None else source_boxes
+    for existing in existing_boxes:
+        if overlaps(box, existing):
+            return False
     metadata = OcrMetadata(page["physicalNo"], len(ir["blocks"]) + 1, language,
                            fingerprint, confidence)
     block_id = metadata.block_id()
@@ -186,10 +195,14 @@ def process_region(ir: dict, page: dict, image, coordinates: tuple, size: tuple,
     try:
         rows, _orientation, issue = recognize(model, crop, language, temp_bytes)
         low_confidence = False
+        source_boxes = _source_boxes(ir, page["pageId"])
         for row in rows:
             # The crop rounds to real rendered pixels. Restore that actual
             # offset, not the ideal PDF region, before one bbox normalization.
-            low_confidence |= append_word(ir, page, row, crop_box, image.size, crop.size, language, fingerprint)
+            low_confidence |= append_word(
+                ir, page, row, crop_box, image.size, crop.size, language, fingerprint,
+                source_boxes=source_boxes,
+            )
     except subprocess.CalledProcessError:
         rows, issue = [], "ocr_backend_failed"
         low_confidence = False

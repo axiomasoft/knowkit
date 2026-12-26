@@ -23,7 +23,7 @@ def build(destination: Path, models: Path, native: Path) -> None:
     sbom = json.loads(sbom_path.read_text())
     sbom["schemaVersion"] = "knowkit-ocr-sbom-1.0"
     sbom["ocr"] = record()
-    sbom_path.write_text(json.dumps(sbom, indent=2) + "\n")
+    sbom_path.write_text(json.dumps(sbom, sort_keys=True, indent=2) + "\n")
     base_spec = importlib.util.spec_from_file_location(
         "worker_runtime_build", worker.parents[1] / "deploy/worker/build_runtime.py")
     base = importlib.util.module_from_spec(base_spec)
@@ -33,7 +33,7 @@ def build(destination: Path, models: Path, native: Path) -> None:
     bom = json.loads(bom_path.read_text())
     bom.update(models=pdf.record()["modelAssets"] + record()["modelAssets"],
                qualifiedParserProfiles=["docling-pdf-text-v1", *record()["enabledProfiles"]])
-    bom_path.write_text(json.dumps(bom, indent=2) + "\n")
+    bom_path.write_text(json.dumps(bom, sort_keys=True, indent=2) + "\n")
 
 
 if __name__ == "__main__":

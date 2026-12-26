@@ -34,6 +34,26 @@ def _nofile_limit() -> int:
     return limit
 
 
+def _close_inherited_fds(min_fd: int = 4) -> None:
+    try:
+        entries = os.listdir("/proc/self/fd")
+    except OSError:
+        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+        ceiling = soft if soft >= 0 else hard if hard >= 0 else 1048576
+        os.closerange(min_fd, min(ceiling, 1048576))
+        return
+    for name in entries:
+        try:
+            fd = int(name)
+        except ValueError:
+            continue
+        if fd >= min_fd:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
 def _launcher_environment() -> dict[str, str]:
     # Bubblewrap clears the worker environment itself. Do not hand it host
     # loader or credential variables from the launcher process.
@@ -63,9 +83,7 @@ def main() -> int:
             os.close(descriptor)
         # proc_open may inherit host metadata/blob handles. Only stdio and the
         # explicitly supplied seccomp FD 3 may survive into bubblewrap.
-        soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
-        ceiling = soft if soft >= 0 else hard if hard >= 0 else 1048576
-        os.closerange(4, ceiling)
+        _close_inherited_fds(4)
         resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
         resource.setrlimit(resource.RLIMIT_CPU, (cpu_limit, cpu_limit))
         resource.setrlimit(resource.RLIMIT_FSIZE, (file_limit, file_limit))

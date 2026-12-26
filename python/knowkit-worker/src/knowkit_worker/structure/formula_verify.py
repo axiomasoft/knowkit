@@ -10,12 +10,12 @@ from __future__ import annotations
 from dataclasses import dataclass
 import re
 import time
-from typing import Callable
-
-import sympy
-from sympy.core.expr import Expr
+from typing import TYPE_CHECKING, Any, Callable
 
 from .formula_limits import MAX_BRACE_DEPTH, MAX_LATEX_BYTES, MAX_PARSE_MS
+
+if TYPE_CHECKING:
+    from sympy.core.expr import Expr
 
 _MAX_TOKENS = 1024
 
@@ -33,42 +33,53 @@ _GREEK_LETTERS = {
     "Phi", "Psi", "Omega",
 }
 
-_FUNCTIONS: dict[str, Callable[..., Expr]] = {
-    "sin": sympy.sin,
-    "cos": sympy.cos,
-    "tan": sympy.tan,
-    "cot": sympy.cot,
-    "sec": sympy.sec,
-    "csc": sympy.csc,
-    "arcsin": sympy.asin,
-    "arccos": sympy.acos,
-    "arctan": sympy.atan,
-    "sinh": sympy.sinh,
-    "cosh": sympy.cosh,
-    "tanh": sympy.tanh,
-    "log": sympy.log,
-    "ln": sympy.log,
-    "exp": sympy.exp,
-    "sqrt": sympy.sqrt,
-    "abs": sympy.Abs,
-}
+_SYMPY_MOD: Any = None
+_FUNCTIONS: dict[str, Callable[..., Any]] = {}
+_CONSTANTS: dict[str, Any] = {}
+_RELATIONS: dict[str, Callable[..., Any]] = {}
 
-_CONSTANTS: dict[str, Expr] = {
-    "pi": sympy.pi,
-    "infty": sympy.oo,
-}
 
-_RELATIONS = {
-    "=": sympy.Eq,
-    "neq": sympy.Ne,
-    "ne": sympy.Ne,
-    "<": sympy.Lt,
-    "le": sympy.Le,
-    "leq": sympy.Le,
-    ">": sympy.Gt,
-    "ge": sympy.Ge,
-    "geq": sympy.Ge,
-}
+def _load_sympy() -> Any:
+    global _SYMPY_MOD
+    if _SYMPY_MOD is None:
+        import sympy as sympy_mod
+
+        _FUNCTIONS.update({
+            "sin": sympy_mod.sin,
+            "cos": sympy_mod.cos,
+            "tan": sympy_mod.tan,
+            "cot": sympy_mod.cot,
+            "sec": sympy_mod.sec,
+            "csc": sympy_mod.csc,
+            "arcsin": sympy_mod.asin,
+            "arccos": sympy_mod.acos,
+            "arctan": sympy_mod.atan,
+            "sinh": sympy_mod.sinh,
+            "cosh": sympy_mod.cosh,
+            "tanh": sympy_mod.tanh,
+            "log": sympy_mod.log,
+            "ln": sympy_mod.log,
+            "exp": sympy_mod.exp,
+            "sqrt": sympy_mod.sqrt,
+            "abs": sympy_mod.Abs,
+        })
+        _CONSTANTS.update({
+            "pi": sympy_mod.pi,
+            "infty": sympy_mod.oo,
+        })
+        _RELATIONS.update({
+            "=": sympy_mod.Eq,
+            "neq": sympy_mod.Ne,
+            "ne": sympy_mod.Ne,
+            "<": sympy_mod.Lt,
+            "le": sympy_mod.Le,
+            "leq": sympy_mod.Le,
+            ">": sympy_mod.Gt,
+            "ge": sympy_mod.Ge,
+            "geq": sympy_mod.Ge,
+        })
+        _SYMPY_MOD = sympy_mod
+    return _SYMPY_MOD
 
 _SPACING_COMMANDS = {"quad", "qquad", "displaystyle", "textstyle", "scriptstyle", "limits", "nolimits"}
 _TEXT_WRAPPERS = {"text", "mathrm", "mathbf", "mathit", "mathsf", "mathcal", "operatorname"}
@@ -82,6 +93,10 @@ class FormulaVerifyResult:
 
 
 class _ParseTimeout(Exception):
+    pass
+
+
+class _ParseTooDeep(Exception):
     pass
 
 
@@ -252,10 +267,20 @@ def _tokenize(text: str, deadline: float) -> list[_Token]:
 
 
 class _LatexParser:
-    def __init__(self, tokens: list[_Token], deadline: float) -> None:
+    def __init__(self, tokens: list[_Token], deadline: float, sympy_mod: Any) -> None:
         self._tokens = tokens
         self._pos = 0
         self._deadline = deadline
+        self._sympy = sympy_mod
+        self._depth = 0
+
+    def _enter_depth(self) -> None:
+        self._depth += 1
+        if self._depth > MAX_BRACE_DEPTH:
+            raise _ParseTooDeep()
+
+    def _exit_depth(self) -> None:
+        self._depth -= 1
 
     def _check_deadline(self) -> None:
         if time.monotonic() >= self._deadline:
@@ -294,6 +319,7 @@ class _LatexParser:
         return lhs
 
     def _parse_add(self) -> Expr:
+        sympy = self._sympy
         left = self._parse_mul()
         while True:
             tok = self._peek()
@@ -326,6 +352,7 @@ class _LatexParser:
         return False
 
     def _parse_mul(self) -> Expr:
+        sympy = self._sympy
         factors = [self._parse_unary()]
         while True:
             tok = self._peek()
@@ -352,16 +379,22 @@ class _LatexParser:
         return sympy.Mul(*factors, evaluate=False)
 
     def _parse_unary(self) -> Expr:
+        sympy = self._sympy
         tok = self._peek()
-        if tok.kind == "OP" and tok.value == "+":
-            self._consume()
-            return self._parse_unary()
-        if tok.kind == "OP" and tok.value == "-":
-            self._consume()
-            return sympy.Mul(-1, self._parse_unary(), evaluate=False)
+        if tok.kind == "OP" and tok.value in ("+", "-"):
+            op = self._consume().value
+            self._enter_depth()
+            try:
+                operand = self._parse_unary()
+            finally:
+                self._exit_depth()
+            if op == "+":
+                return operand
+            return sympy.Mul(-1, operand, evaluate=False)
         return self._parse_postfix()
 
     def _parse_postfix(self) -> Expr:
+        sympy = self._sympy
         base = self._parse_atom()
         while True:
             tok = self._peek()
@@ -384,6 +417,7 @@ class _LatexParser:
         return base
 
     def _parse_script_arg(self) -> Expr:
+        sympy = self._sympy
         tok = self._peek()
         if tok.kind == "LBRACE":
             return self._parse_braced_expr()
@@ -400,11 +434,16 @@ class _LatexParser:
         self._consume("LBRACE")
         if self._peek().kind == "RBRACE":
             raise _ParseSyntaxError("empty_braces")
-        expr = self._parse_relation()
+        self._enter_depth()
+        try:
+            expr = self._parse_relation()
+        finally:
+            self._exit_depth()
         self._consume("RBRACE")
         return expr
 
     def _parse_atom(self) -> Expr:
+        sympy = self._sympy
         tok = self._peek()
         if tok.kind == "NUM":
             self._consume()
@@ -418,19 +457,31 @@ class _LatexParser:
             self._consume("LPAREN")
             if self._peek().kind == "RPAREN":
                 raise _ParseSyntaxError("empty_parens")
-            expr = self._parse_relation()
+            self._enter_depth()
+            try:
+                expr = self._parse_relation()
+            finally:
+                self._exit_depth()
             self._consume("RPAREN")
             return expr
         if tok.kind == "LBRACK":
             self._consume("LBRACK")
             if self._peek().kind == "RBRACK":
                 raise _ParseSyntaxError("empty_brackets")
-            expr = self._parse_relation()
+            self._enter_depth()
+            try:
+                expr = self._parse_relation()
+            finally:
+                self._exit_depth()
             self._consume("RBRACK")
             return expr
         if tok.kind == "BAR":
             self._consume("BAR")
-            expr = self._parse_add()
+            self._enter_depth()
+            try:
+                expr = self._parse_add()
+            finally:
+                self._exit_depth()
             self._consume("BAR")
             return sympy.Abs(expr, evaluate=False)
         if tok.kind == "CMD":
@@ -438,6 +489,7 @@ class _LatexParser:
         raise _ParseSyntaxError(f"unexpected_token:{tok.kind}")
 
     def _parse_command(self) -> Expr:
+        sympy = self._sympy
         cmd = self._consume("CMD").value
         if cmd in _CONSTANTS:
             return _CONSTANTS[cmd]
@@ -451,7 +503,11 @@ class _LatexParser:
             root_order: Expr | None = None
             if self._peek().kind == "LBRACK":
                 self._consume("LBRACK")
-                root_order = self._parse_add()
+                self._enter_depth()
+                try:
+                    root_order = self._parse_add()
+                finally:
+                    self._exit_depth()
                 self._consume("RBRACK")
             arg = self._parse_braced_expr()
             if root_order is not None:
@@ -461,12 +517,20 @@ class _LatexParser:
             fn = _FUNCTIONS[cmd]
             if self._peek().kind == "LPAREN":
                 self._consume("LPAREN")
-                arg = self._parse_add()
+                self._enter_depth()
+                try:
+                    arg = self._parse_add()
+                finally:
+                    self._exit_depth()
                 self._consume("RPAREN")
             elif self._peek().kind == "LBRACE":
                 arg = self._parse_braced_expr()
             else:
-                arg = self._parse_postfix()
+                self._enter_depth()
+                try:
+                    arg = self._parse_postfix()
+                finally:
+                    self._exit_depth()
             return fn(arg, evaluate=False)
         if cmd in _TEXT_WRAPPERS:
             return self._parse_text_symbol()
@@ -475,6 +539,7 @@ class _LatexParser:
         raise _ParseSyntaxError(f"disallowed_command:{cmd}")
 
     def _parse_text_symbol(self) -> Expr:
+        sympy = self._sympy
         self._consume("LBRACE")
         parts: list[str] = []
         while self._peek().kind != "RBRACE":
@@ -489,6 +554,7 @@ class _LatexParser:
         return sympy.Symbol("".join(parts))
 
     def _parse_big_operator(self, cmd: str) -> Expr:
+        sympy = self._sympy
         lower: Expr | None = None
         upper: Expr | None = None
         for _ in range(2):
@@ -498,7 +564,11 @@ class _LatexParser:
             elif self._peek().kind == "CARET":
                 self._consume()
                 upper = self._parse_script_arg()
-        body = self._parse_mul()
+        self._enter_depth()
+        try:
+            body = self._parse_mul()
+        finally:
+            self._exit_depth()
         if cmd == "int":
             return sympy.Integral(body, sympy.Symbol("x")) if lower is None or upper is None else sympy.Integral(body, (sympy.Symbol("x"), lower, upper))
         var = sympy.Symbol("i")
@@ -531,15 +601,18 @@ def verify_latex_formula(latex: str, *, timeout_ms: int = MAX_PARSE_MS) -> Formu
     if depth_error is not None:
         return FormulaVerifyResult(False, None, depth_error)
 
+    sympy_mod = _load_sympy()
     deadline = time.monotonic() + (timeout_ms / 1000.0)
     try:
         tokens = _tokenize(stripped, deadline)
-        expr = _LatexParser(tokens, deadline).parse()
+        expr = _LatexParser(tokens, deadline, sympy_mod).parse()
         if time.monotonic() >= deadline:
             return FormulaVerifyResult(False, None, "formula_timeout")
-        canonical_latex = sympy.latex(expr)
+        canonical_latex = sympy_mod.latex(expr)
     except _ParseTimeout:
         return FormulaVerifyResult(False, None, "formula_timeout")
+    except _ParseTooDeep:
+        return FormulaVerifyResult(False, None, "formula_too_deep")
     except (_ParseSyntaxError, ValueError, TypeError, RecursionError):
         return FormulaVerifyResult(False, None, "formula_ast_invalid")
 
