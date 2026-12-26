@@ -28,8 +28,16 @@ final class NfdNormalizerAdapter implements NfdNormalizer
     public function project(string $text): Projection
     {
         $this->requireReady();
-        if (strlen($text) > 8388608 || preg_match('//u', $text) !== 1) {
+        $len = strlen($text);
+        if ($len > 8388608 || preg_match('//u', $text) !== 1) {
             throw new D\DomainFailure(D\Outcome::Incompatible, 'projection_limit');
+        }
+        if (preg_match('/[^\x00-\x7f]/', $text) === 0) {
+            $map = '';
+            for ($i = 0; $i < $len; $i++) {
+                $map .= pack('N4', $i, $i + 1, $i, $i + 1);
+            }
+            return new Projection($text, $map);
         }
         $output = '';
         $map = '';

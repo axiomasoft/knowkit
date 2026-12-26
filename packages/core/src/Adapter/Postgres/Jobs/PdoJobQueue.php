@@ -63,7 +63,7 @@ final readonly class PdoJobQueue implements WorkerJobs
                 '(tenant_id,id,key,operation,request_fingerprint,response_blob,accepted_at) VALUES (?,?,?,\'job_enqueue\',?,?::jsonb,clock_timestamp())
                  ON CONFLICT (tenant_id,key) DO NOTHING', [$this->tenant(),$receipt,$key->value,$fingerprint,Jcs::canonicalize(new JsonObject(['jobId'=>$id->value]))]);
             $stored = $this->db->row('SELECT * FROM '.$this->db->table('idempotency_receipts').' WHERE tenant_id=? AND key=?',[$this->tenant(),$key->value]);
-            if ($stored===null || $stored['operation']!=='job_enqueue' || $stored['request_fingerprint']!==$fingerprint) {
+            if ($stored===null || $stored['operation']!=='job_enqueue' || !hash_equals((string) $stored['request_fingerprint'], $fingerprint)) {
                 throw new D\DomainFailure(D\Outcome::Incompatible,'idempotency_conflict');
             }
             $original = new D\JobId(StrictJson::decode($stored['response_blob'])->get('jobId'));

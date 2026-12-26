@@ -32,7 +32,7 @@ final readonly class PdoActivation implements SnapshotActivation
         $row = $this->db->row('SELECT operation,request_fingerprint,response_blob FROM '.$this->db->table('idempotency_receipts').
             ' WHERE tenant_id=? AND key=?', [$s->tenantId->value,$r->key->value]);
         if ($row === null) { return null; }
-        if ($row['operation'] !== D\Operation::Publish->value || $row['request_fingerprint'] !== $r->fingerprint()->value) {
+        if ($row['operation'] !== D\Operation::Publish->value || !hash_equals((string) $row['request_fingerprint'], $r->fingerprint()->value)) {
             throw new D\DomainFailure(D\Outcome::Incompatible, 'idempotency_conflict');
         }
         return new D\PublishReceipt(StrictJson::decode($row['response_blob']), $this->validator);
@@ -61,11 +61,32 @@ final readonly class PdoActivation implements SnapshotActivation
                 [$s->tenantId->value,$snapshot->value,$s->kbId->value,$digest->value,$this->clock->now()->value]);
             $this->db->execute('INSERT INTO '.$this->db->table('snapshot_generations').' (tenant_id,snapshot_id,kb_id,generation_id,profile_id) VALUES (?,?,?,?,?)',
                 [$s->tenantId->value,$snapshot->value,$s->kbId->value,$w->get('generationId'),$w->get('profile')->get('id')]);
-            foreach ($w->get('members') as $m) {
-                $this->db->execute('INSERT INTO '.$this->db->table('snapshot_memberships').
-                    ' (tenant_id,id,snapshot_id,kb_id,source_id,source_version_id,revision_id,chunk_set_id,generation_id,profile_id) VALUES (?,?,?,?,?,?,?,?,?,?)',
-                    [$s->tenantId->value,$this->ids->next()->value,$snapshot->value,$s->kbId->value,$m->get('sourceId'),$m->get('sourceVersionId'),
-                        $m->get('documentRevisionId'),$m->get('chunkSetId'),$w->get('generationId'),$w->get('profile')->get('id')]);
+            $members = $w->get('members');
+            if ($members !== []) {
+                $records = [];
+                foreach ($members as $m) {
+                    $records[] = [
+                        'id' => $this->ids->next()->value,
+                        'source_id' => $m->get('sourceId'),
+                        'source_version_id' => $m->get('sourceVersionId'),
+                        'revision_id' => $m->get('documentRevisionId'),
+                        'chunk_set_id' => $m->get('chunkSetId'),
+                    ];
+                }
+                $this->db->execute(
+                    'INSERT INTO ' . $this->db->table('snapshot_memberships')
+                    . ' (tenant_id,id,snapshot_id,kb_id,source_id,source_version_id,revision_id,chunk_set_id,generation_id,profile_id)'
+                    . ' SELECT ?, r.id, ?, ?, r.source_id, r.source_version_id, r.revision_id, r.chunk_set_id, ?, ?'
+                    . ' FROM jsonb_to_recordset(?::jsonb) AS r(id text, source_id text, source_version_id text, revision_id text, chunk_set_id text)',
+                    [
+                        $s->tenantId->value,
+                        $snapshot->value,
+                        $s->kbId->value,
+                        $w->get('generationId'),
+                        $w->get('profile')->get('id'),
+                        json_encode($records, JSON_THROW_ON_ERROR),
+                    ],
+                );
             }
             $this->db->execute('UPDATE '.$this->db->table('publication_snapshots').' SET sealed=true WHERE tenant_id=? AND id=?', [$s->tenantId->value,$snapshot->value]);
             if (!$this->tx->casPointer($s->kbId,$snapshot,$request->expectedPointerVersion)) {

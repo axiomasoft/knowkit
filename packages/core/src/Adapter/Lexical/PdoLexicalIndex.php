@@ -32,7 +32,7 @@ final readonly class PdoLexicalIndex implements LexicalIndex
         $source = $chunkSet->revisionRef->sourceRef; $tenant = $source->tenantId;
         $this->transaction->requireTenant($tenant, true);
         $canonical = $this->canonical->get($tenant, $chunkSet->chunkSetId);
-        if (!self::sameChunkSet($canonical->chunkSet, $chunkSet)) { self::invalid('immutable_conflict'); }
+        if (!$canonical->chunkSet->equals($chunkSet)) { self::invalid('immutable_conflict'); }
         $g = $this->db->row('SELECT state,profile_id,embedding_space_digest FROM ' . $this->db->table('index_generations') .
             ' WHERE tenant_id=? AND id=? FOR UPDATE', [$tenant->value, $generationId->value]);
         if ($g === null) { self::invalid('generation_missing'); }
@@ -76,16 +76,16 @@ final readonly class PdoLexicalIndex implements LexicalIndex
         $values = [$source->tenantId->value, $generation->value, $ref->chunkId->value];
         $identity = [$ref->chunkDigest->value, $source->sourceVersionId->value, $ref->revisionRef->documentRevisionId->value, $ref->chunkSetId->value];
         $i = $this->db->table('index_memberships'); $l = $this->db->table('lexical_documents');
-        $this->db->execute("INSERT INTO $i (id,tenant_id,generation_id,chunk_id,chunk_digest,source_version_id,revision_id,chunk_set_id)
+        $insertedMembership = $this->db->execute("INSERT INTO $i (id,tenant_id,generation_id,chunk_id,chunk_digest,source_version_id,revision_id,chunk_set_id)
             VALUES (?,?,?,?,?,?,?,?) ON CONFLICT (tenant_id,generation_id,chunk_id) DO NOTHING", [$this->ids->next()->value, ...$values, ...$identity]);
-        if ($this->db->row("SELECT id FROM $i WHERE tenant_id=? AND generation_id=? AND chunk_id=? AND chunk_digest=? AND source_version_id=? AND revision_id=? AND chunk_set_id=?",
+        if ($insertedMembership->rowCount() !== 1 && $this->db->row("SELECT id FROM $i WHERE tenant_id=? AND generation_id=? AND chunk_id=? AND chunk_digest=? AND source_version_id=? AND revision_id=? AND chunk_set_id=?",
             [...$values, ...$identity]) === null) { self::invalid('immutable_conflict'); }
         $tokens = json_encode(LiteralQuery::identifiers($chunk->text()), JSON_THROW_ON_ERROR);
-        $this->db->execute("INSERT INTO $l (id,tenant_id,generation_id,chunk_id,source_id,source_version_id,simple_tsvector,exact_tokens,text_digest)
+        $insertedLexical = $this->db->execute("INSERT INTO $l (id,tenant_id,generation_id,chunk_id,source_id,source_version_id,simple_tsvector,exact_tokens,text_digest)
             VALUES (?,?,?,?,?,?,to_tsvector('pg_catalog.simple',CAST(? AS text)),ARRAY(SELECT value FROM jsonb_array_elements_text(CAST(? AS jsonb))),?)
             ON CONFLICT (tenant_id,generation_id,chunk_id) DO NOTHING",
             [$this->ids->next()->value, ...$values, $source->sourceId->value, $source->sourceVersionId->value, $chunk->text(), $tokens, $ref->chunkDigest->value]);
-        if ($this->db->row("SELECT id FROM $l WHERE tenant_id=? AND generation_id=? AND chunk_id=? AND source_id=? AND source_version_id=?
+        if ($insertedLexical->rowCount() !== 1 && $this->db->row("SELECT id FROM $l WHERE tenant_id=? AND generation_id=? AND chunk_id=? AND source_id=? AND source_version_id=?
             AND text_digest=? AND simple_tsvector=to_tsvector('pg_catalog.simple',CAST(? AS text))
             AND exact_tokens=ARRAY(SELECT value FROM jsonb_array_elements_text(CAST(? AS jsonb)))",
             [...$values, $source->sourceId->value, $source->sourceVersionId->value, $ref->chunkDigest->value, $chunk->text(), $tokens]) === null) { self::invalid('immutable_conflict'); }
@@ -99,9 +99,10 @@ final readonly class PdoLexicalIndex implements LexicalIndex
         if ($query->sourceVersionIds !== null) {
             $allowed = array_values(array_intersect($allowed, array_map(static fn(D\SourceVersionId $id): string => $id->value, $query->sourceVersionIds)));
         }
+        $allowedSet = array_flip($allowed);
         $plan = new LiteralQuery($query->text()); $verified = []; $refs = [];
         foreach ($manifest->get('members') as $member) {
-            if (!in_array($member->get('sourceVersionId'), $allowed, true)) { continue; }
+            if (!isset($allowedSet[$member->get('sourceVersionId')])) { continue; }
             $result = $this->canonical->get($scope->tenantId, new D\ChunkSetId($member->get('chunkSetId')));
             $set = $result->chunkSet; $revision = $set->revisionRef; $source = $revision->sourceRef;
             if ($member->get('sourceId') !== $source->sourceId->value || $member->get('sourceVersionId') !== $source->sourceVersionId->value
@@ -154,37 +155,6 @@ final readonly class PdoLexicalIndex implements LexicalIndex
         if ($manifest->get('tenantId') !== $scope->tenantId->value || $manifest->get('kbId') !== $scope->kbId->value
             || $manifest->get('generationId') !== $scope->generationId->value) { self::invalid(); }
         return $manifest;
-    }
-    private static function sameChunkSet(D\ChunkSet $left, D\ChunkSet $right): bool
-    {
-        if (
-            Jcs::canonicalize($left->revisionRef->toWire()) !== Jcs::canonicalize($right->revisionRef->toWire())
-            || !$left->chunkSetId->equals($right->chunkSetId)
-            || Jcs::canonicalize($left->chunkerSignature->toWire()) !== Jcs::canonicalize($right->chunkerSignature->toWire())
-            || count($left->chunks) !== count($right->chunks)
-        ) {
-            return false;
-        }
-        foreach ($left->chunks as $index => $chunk) {
-            $other = $right->chunks[$index];
-            $leftSpans = array_map(
-                static fn(D\Span $s): JsonObject => $s->locator->toWire()->with('textDigest', $s->textDigest->value),
-                $chunk->spans,
-            );
-            $rightSpans = array_map(
-                static fn(D\Span $s): JsonObject => $s->locator->toWire()->with('textDigest', $s->textDigest->value),
-                $other->spans,
-            );
-            if (
-                Jcs::canonicalize($chunk->ref->toWire()) !== Jcs::canonicalize($other->ref->toWire())
-                || !$chunk->documentId->equals($other->documentId)
-                || $chunk->text() !== $other->text()
-                || Jcs::canonicalize($leftSpans) !== Jcs::canonicalize($rightSpans)
-            ) {
-                return false;
-            }
-        }
-        return true;
     }
     private static function invalid(string $code = 'manifest_mismatch'): never { throw new D\DomainFailure(D\Outcome::Incompatible, $code); }
     public function __debugInfo(): array { return ['profile' => self::PROFILE]; }

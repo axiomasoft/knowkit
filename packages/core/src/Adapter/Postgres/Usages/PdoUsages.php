@@ -72,13 +72,17 @@ final readonly class PdoUsages implements DisclosureStore
             $id = new D\SourceId($source->get('sourceId'));
             $sources[$id->value] = $id;
         }
+        $seenSources = [];
         foreach ($request->refs($record) as $ref) {
             $source = $ref->revisionRef->sourceRef;
             $scope->assertTenant($source->tenantId);
             $sources[$source->sourceId->value] = $source->sourceId;
             $this->resource($resources, $scope, 'source_version', $source->sourceVersionId);
             $this->ancestors($scope, new D\ResourceRef($scope->tenantId, 'chunk', $ref->chunkId), $sources, $resources);
-            $this->collections($scope, $source->sourceId, $resources);
+            if (!isset($seenSources[$source->sourceId->value])) {
+                $this->collections($scope, $source->sourceId, $resources);
+                $seenSources[$source->sourceId->value] = true;
+            }
         }
         ksort($sources, SORT_STRING);
         $binding = $this->binding($scope, array_values($sources));

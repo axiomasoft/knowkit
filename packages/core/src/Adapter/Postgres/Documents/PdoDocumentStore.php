@@ -44,17 +44,25 @@ final readonly class PdoDocumentStore
             if ($ids !== $actual) { self::fail('storage_inventory_mismatch'); }
         }
         $this->lineage->register($revision, $parents);
-        $this->resource($tenant, $revision, $storage->irResourceId, $revision->irDigest->value, (string) strlen($document->canonical()));
+        $requiredResources = [[$storage->irResourceId->value, $revision->irDigest->value, (string) strlen($document->canonical())]];
         foreach (['pages', 'segments'] as $collection) {
             $key = $collection === 'pages' ? 'pageId' : 'segmentId';
             foreach ($ir->get($collection) as $unit) {
-                $this->resource($tenant, $revision, $storage->$collection[$unit->get($key)]->textResourceId,
-                    $unit->get('textDigest'), (string) strlen($unit->get('text')));
+                $requiredResources[] = [
+                    $storage->$collection[$unit->get($key)]->textResourceId->value,
+                    $unit->get('textDigest'),
+                    (string) strlen($unit->get('text')),
+                ];
             }
         }
         foreach ($ir->get('assets') as $asset) {
-            $this->resource($tenant, $revision, $storage->assets[$asset->get('assetId')]->resourceId, $asset->get('digest'), $asset->get('byteLength'));
+            $requiredResources[] = [
+                $storage->assets[$asset->get('assetId')]->resourceId->value,
+                $asset->get('digest'),
+                $asset->get('byteLength'),
+            ];
         }
+        $this->assertResources($tenant, $revision, $requiredResources);
         $coverage = $ir->get('coverage');
         $inserted = $this->insert('document_revisions', [
             'tenant_id' => $tenant->value, 'id' => $revision->documentRevisionId->value, 'source_version_id' => $revision->sourceRef->sourceVersionId->value,
@@ -155,11 +163,37 @@ final readonly class PdoDocumentStore
             new UtcInstant($instant), $pages, $segments, $blocks, $assets), $this->lineage->parents($tenant, $revision->documentRevisionId->value));
     }
 
-    private function resource(TenantId $tenant, DocumentRevisionRef $revision, ResourceId $id, string $digest, string $length): void
+    /** @param list<array{0: string, 1: string, 2: string}> $expected */
+    private function assertResources(TenantId $tenant, DocumentRevisionRef $revision, array $expected): void
     {
-        if ($this->db->row('SELECT id FROM ' . $this->db->table('resource_ledger') .
-            ' WHERE tenant_id=? AND source_id=? AND id=? AND digest=? AND byte_length=? AND state=\'accepted\'',
-            [$tenant->value, $revision->sourceRef->sourceId->value, $id->value, $digest, $length]) === null) { self::fail('canonical_resource_required'); }
+        if ($expected === []) {
+            return;
+        }
+        $byId = [];
+        foreach ($expected as [$id, $digest, $length]) {
+            if (isset($byId[$id]) && $byId[$id] !== [$digest, $length]) {
+                self::fail('canonical_resource_required');
+            }
+            $byId[$id] = [$digest, $length];
+        }
+        $ids = array_keys($byId);
+        $stmt = $this->db->execute(
+            'SELECT id, digest, byte_length FROM ' . $this->db->table('resource_ledger')
+            . " WHERE tenant_id=? AND source_id=? AND state='accepted'"
+            . ' AND id IN (SELECT value::text FROM jsonb_array_elements_text(?::jsonb))',
+            [$tenant->value, $revision->sourceRef->sourceId->value, json_encode($ids, JSON_THROW_ON_ERROR)],
+        );
+        $rows = $stmt->fetchAll(\PDO::FETCH_ASSOC);
+        $stmt->closeCursor();
+        $found = [];
+        foreach ($rows as $row) {
+            $found[(string) $row['id']] = [(string) $row['digest'], (string) $row['byte_length']];
+        }
+        foreach ($byId as $id => $want) {
+            if (($found[$id] ?? null) !== $want) {
+                self::fail('canonical_resource_required');
+            }
+        }
     }
 
     private function insert(string $table, array $values): bool

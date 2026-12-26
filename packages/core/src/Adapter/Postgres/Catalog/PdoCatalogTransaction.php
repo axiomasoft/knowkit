@@ -15,7 +15,10 @@ final class PdoCatalogTransaction implements CatalogTransaction
     private array $last = [];
     private array $held = [];
 
-    public function __construct(public readonly Connection $db) {}
+    public function __construct(
+        public readonly Connection $db,
+        private readonly TransactionTimeouts $timeouts = new TransactionTimeouts(),
+    ) {}
 
     /**
      * @template T
@@ -37,10 +40,10 @@ final class PdoCatalogTransaction implements CatalogTransaction
         try {
             $this->db->pdo->beginTransaction();
             $this->db->execute('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
-            $this->db->execute("SET LOCAL lock_timeout='500ms'");
-            $this->db->execute("SET LOCAL statement_timeout='2s'");
+            $this->db->execute("SET LOCAL lock_timeout='" . $this->timeouts->lockTimeout . "'");
+            $this->db->execute("SET LOCAL statement_timeout='" . $this->timeouts->statementTimeout . "'");
             $result = $operation();
-            if (hrtime(true) - $started >= 2_000_000_000) {
+            if (hrtime(true) - $started >= $this->timeouts->deadlineNs) {
                 throw new DomainFailure(Outcome::Unavailable, 'transaction_deadline');
             }
             $committing = true;
@@ -151,11 +154,53 @@ final class PdoCatalogTransaction implements CatalogTransaction
 
     public function lockSources(array $sourceIds, LockMode $mode): void
     {
-        if ($this->tenant === null) {
+        $tenant = $this->tenant;
+        if ($tenant === null) {
             throw new \LogicException('Tenant guard required');
         }
+        $this->requireTenant($tenant);
+        if ($sourceIds === []) {
+            return;
+        }
+        $values = [];
+        $last = $this->last[2] ?? null;
+        if (2 < $this->stage) {
+            throw new \LogicException('Sorted unique lock order required');
+        }
         foreach ($sourceIds as $id) {
-            $this->lock('sources', $this->sourceId($id), $mode, 2);
+            $source = $this->sourceId($id);
+            if ($last !== null && strcmp($source->value, $last) <= 0) {
+                throw new \LogicException('Sorted unique lock order required');
+            }
+            $last = $source->value;
+            $values[] = $source->value;
+        }
+        $this->stage = 2;
+        $this->last[2] = $last;
+        if (count($values) === 1) {
+            $row = $this->db->row(
+                'SELECT id FROM ' . $this->db->table('sources') . ' WHERE tenant_id=? AND id=? FOR ' .
+                ($mode === LockMode::Update ? 'UPDATE' : 'SHARE'),
+                [$tenant->value, $values[0]],
+            );
+            if ($row === null) {
+                throw new DomainFailure(Outcome::Incompatible, 'resource_missing');
+            }
+        } else {
+            $stmt = $this->db->execute(
+                'SELECT id FROM ' . $this->db->table('sources')
+                . ' WHERE tenant_id=? AND id IN (SELECT value::text FROM jsonb_array_elements_text(?::jsonb))'
+                . ' ORDER BY id COLLATE "C" FOR ' . ($mode === LockMode::Update ? 'UPDATE' : 'SHARE'),
+                [$tenant->value, json_encode($values, JSON_THROW_ON_ERROR)],
+            );
+            $found = $stmt->fetchAll(\PDO::FETCH_COLUMN);
+            $stmt->closeCursor();
+            if (count($found) !== count($values)) {
+                throw new DomainFailure(Outcome::Incompatible, 'resource_missing');
+            }
+        }
+        foreach ($values as $value) {
+            $this->held[2][$value] = $mode;
         }
     }
 

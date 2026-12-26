@@ -21,11 +21,13 @@ final readonly class PdoStagingGenerations
      * @param \Closure(Candidate): void $verifyBackend Local persisted SQL reads only, under guards.
      * @param \Closure(Candidate): JsonObject $optionalProjections Persisted optional readiness, outside SQL only.
      * @param \Closure(D\TenantId,string,D\Ulid,D\Decimal,string,JsonObject): D\DomainEvent $createEvent Local assembly only.
+     * @param null|\Closure(string): bool $isSupportedLexicalProfile Optional lexical profile registry check.
      */
     public function __construct(private Connection $db, private PdoCatalogTransaction $tx,
         private \Closure $preparePolicy, private \Closure $requireAllow, private ResourceInventory $inventory,
         private \Closure $verifyResources, private \Closure $verifyBackend, private \Closure $optionalProjections,
-        private \Closure $createEvent, private Outbox $outbox)
+        private \Closure $createEvent, private Outbox $outbox,
+        private ?\Closure $isSupportedLexicalProfile = null)
     { if ($db !== $tx->db) { throw new \InvalidArgumentException('Shared catalog connection required'); } }
 
     /** Persist candidate identity and inventory before projection writes, for retry/reconciliation. */
@@ -225,7 +227,7 @@ final readonly class PdoStagingGenerations
             || $job['source_id'] !== $lease->sourceRef->sourceId->value || $job['source_version_id'] !== $lease->sourceRef->sourceVersionId->value
             || ($job['generation_id'] !== null && $job['generation_id'] !== $candidate->manifest->toWire()->get('generationId'))
             || (string)$job['fence'] !== $lease->fence->value || $job['attempt_id'] !== $lease->attemptId->value
-            || $job['lease_token_hash'] !== $lease->tokenHash()->value || (string)$job['source_epoch'] !== $lease->sourceEpoch->value
+            || !hash_equals((string) $job['lease_token_hash'], $lease->tokenHash()->value) || (string)$job['source_epoch'] !== $lease->sourceEpoch->value
             || Jcs::canonicalize(StrictJson::decode($job['scope_json'])) !== Jcs::canonicalize($s->toWire())
             || new \DateTimeImmutable($job['lease_until']) <= new \DateTimeImmutable($job['database_now'])
             || new \DateTimeImmutable($job['attempt_deadline']) <= new \DateTimeImmutable($job['database_now'])) { self::fail('writer_fenced'); }
@@ -269,7 +271,9 @@ final readonly class PdoStagingGenerations
         }
         $profile = $manifest->get('profile');
         $lexical = $profile->get('kind') === 'lexical'
-            && $profile->get('id') === 'postgres-fts-simple-v1'
+            && ($this->isSupportedLexicalProfile !== null
+                ? ($this->isSupportedLexicalProfile)((string) $profile->get('id')) === true
+                : $profile->get('id') === 'postgres-fts-simple-v1')
             && $manifest->get('embeddingSpaceDigest') === null;
         $vector = $profile->get('kind') === 'vector' && $manifest->get('embeddingSpaceDigest') !== null;
         // The injected mandatory backend verifier owns the optional vector profile implementation.

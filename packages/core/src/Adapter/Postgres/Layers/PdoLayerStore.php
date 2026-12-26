@@ -7,14 +7,9 @@ use KnowKit\Adapter\Postgres\Catalog\{Connection, PdoCatalogTransaction};
 use KnowKit\Domain\{
     ActorId,
     DomainFailure,
-    Fingerprint,
-    KbId,
-    LocalId,
     LockMode,
     Outcome,
     Sha256,
-    SnapshotId,
-    SnapshotRef,
     SourceDigest,
     SourceId,
     SourceVersionId,
@@ -25,17 +20,9 @@ use KnowKit\Domain\{
 };
 use KnowKit\Domain\Contract\{Jcs, JsonObject, StrictJson};
 use KnowKit\Domain\Layers\{
-    DeliveryMode,
     DirectiveArtifact,
-    DisclosureMode,
-    LayerBacking,
-    LayerBudgetPolicy,
-    LayerId,
     LayerNode,
-    MergeStrategy,
-    ResolutionTier,
     ResolvedLayerStack,
-    TrustTier,
 };
 use KnowKit\Port\{Clock, IdGenerator, LayerStore};
 
@@ -62,7 +49,7 @@ final readonly class PdoLayerStore implements LayerStore
             );
             $digest = $artifact->artifactDigest()->value;
 
-            $this->db->execute(
+            $result = $this->db->execute(
                 'INSERT INTO ' . $this->db->table('directive_artifacts') .
                 ' (tenant_id, id, version, title, content_format, body, body_digest, locked_rules, promoted_by, promoted_at, derived_from, approval_digest, artifact_digest, dependency_node_id)' .
                 ' VALUES (?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?, ?, ?::jsonb, ?, ?, ?)' .
@@ -84,6 +71,9 @@ final readonly class PdoLayerStore implements LayerStore
                     $artifact->directiveId->value,
                 ],
             );
+            if ($result->rowCount() === 1) {
+                return;
+            }
 
             $stored = $this->db->row(
                 'SELECT artifact_digest FROM ' . $this->db->table('directive_artifacts') . ' WHERE tenant_id = ? AND id = ?',
@@ -191,7 +181,7 @@ final readonly class PdoLayerStore implements LayerStore
     {
         $this->inTx($stack->tenantId, LockMode::Update, function () use ($stack): void {
             $stackDigest = $stack->stackDigest->value;
-            $this->db->execute(
+            $result = $this->db->execute(
                 'INSERT INTO ' . $this->db->table('layer_stacks') .
                 ' (tenant_id, id, stack_json, static_prefix_digest, session_prefix_digest, stack_digest, created_at)' .
                 ' VALUES (?, ?, ?::jsonb, ?, ?, ?, ?)' .
@@ -206,6 +196,9 @@ final readonly class PdoLayerStore implements LayerStore
                     $this->clock->now()->value,
                 ],
             );
+            if ($result->rowCount() === 1) {
+                return;
+            }
 
             $stored = $this->db->row(
                 'SELECT stack_digest FROM ' . $this->db->table('layer_stacks') . ' WHERE tenant_id = ? AND id = ?',
@@ -239,43 +232,7 @@ final readonly class PdoLayerStore implements LayerStore
                 throw new DomainFailure(Outcome::Denied, 'scope_mismatch');
             }
 
-            $nodes = [];
-            foreach ($wire->get('nodes') as $nodeWire) {
-                if (!$nodeWire instanceof JsonObject) {
-                    throw new DomainFailure(Outcome::Incompatible, 'immutable_conflict');
-                }
-                $nodes[] = self::hydrateLayerNode($nodeWire);
-            }
-
-            $lockedKeyOwners = [];
-            $ownersWire = $wire->get('lockedKeyOwners');
-            if ($ownersWire instanceof JsonObject) {
-                foreach ($ownersWire as $key => $ownerWire) {
-                    if (!$ownerWire instanceof JsonObject) {
-                        throw new DomainFailure(Outcome::Incompatible, 'immutable_conflict');
-                    }
-                    $lockedKeyOwners[$key] = [
-                        'layerId' => new LayerId((string) $ownerWire->get('layerId')),
-                        'valueDigest' => new Sha256((string) $ownerWire->get('valueDigest')),
-                    ];
-                }
-            }
-
-            $denySelectors = [];
-            foreach ($wire->get('effectiveDenySelectors') as $selector) {
-                $denySelectors[] = new LocalId((string) $selector);
-            }
-
-            return new ResolvedLayerStack(
-                tenantId: $tenant,
-                stackId: new Ulid((string) $wire->get('stackId')),
-                nodes: $nodes,
-                lockedKeyOwners: $lockedKeyOwners,
-                effectiveDenySelectors: $denySelectors,
-                staticPrefixDigest: new Fingerprint((string) $wire->get('staticPrefixDigest')),
-                sessionPrefixDigest: new Fingerprint((string) $wire->get('sessionPrefixDigest')),
-                stackDigest: new Fingerprint((string) $wire->get('stackDigest')),
-            );
+            return ResolvedLayerStack::fromWire($wire);
         });
     }
 
@@ -299,88 +256,5 @@ final readonly class PdoLayerStore implements LayerStore
     private static function toTenantId(Ulid $tenantId): TenantId
     {
         return $tenantId instanceof TenantId ? $tenantId : new TenantId($tenantId->value);
-    }
-
-    private static function hydrateLayerNode(JsonObject $wire): LayerNode
-    {
-        $dependsOn = array_values(array_map(
-            static fn(mixed $id): LayerId => new LayerId((string) $id),
-            $wire->get('dependsOnLayerIds'),
-        ));
-        $denySelectors = array_values(array_map(
-            static fn(mixed $id): LocalId => new LocalId((string) $id),
-            $wire->get('denySelectors'),
-        ));
-        /** @var list<string> $lockedKeys */
-        $lockedKeys = array_values(array_map(static fn(mixed $k): string => (string) $k, $wire->get('lockedKeys')));
-
-        $ruleValues = $wire->get('ruleValues');
-        if (!$ruleValues instanceof JsonObject) {
-            throw new DomainFailure(Outcome::Incompatible, 'immutable_conflict');
-        }
-        $budgetWire = $wire->get('budget');
-        if (!$budgetWire instanceof JsonObject) {
-            throw new DomainFailure(Outcome::Incompatible, 'immutable_conflict');
-        }
-        $backingWire = $wire->get('backing');
-        if (!$backingWire instanceof JsonObject) {
-            throw new DomainFailure(Outcome::Incompatible, 'immutable_conflict');
-        }
-
-        return new LayerNode(
-            layerId: new LayerId((string) $wire->get('layerId')),
-            dependsOnLayerIds: $dependsOn,
-            trustTier: TrustTier::from((string) $wire->get('trustTier')),
-            deliveryMode: DeliveryMode::from((string) $wire->get('deliveryMode')),
-            mergeStrategy: MergeStrategy::from((string) $wire->get('mergeStrategy')),
-            disclosureMode: DisclosureMode::from((string) $wire->get('disclosureMode')),
-            lockedKeys: $lockedKeys,
-            ruleValues: $ruleValues,
-            denySelectors: $denySelectors,
-            budget: new LayerBudgetPolicy(
-                minGuaranteedTokens: (int) $budgetWire->get('minGuaranteedTokens'),
-                maxCeilingTokens: (int) $budgetWire->get('maxCeilingTokens'),
-                maxBytes: (int) $budgetWire->get('maxBytes'),
-                weightBps: (int) $budgetWire->get('weightBps'),
-                preferredTier: ResolutionTier::from((string) $budgetWire->get('preferredTier')),
-                compactFallbackTier: ResolutionTier::from((string) $budgetWire->get('compactFallbackTier')),
-            ),
-            backing: self::hydrateBacking($backingWire),
-        );
-    }
-
-    private static function hydrateBacking(JsonObject $wire): LayerBacking
-    {
-        $kind = (string) $wire->get('kind');
-        return match ($kind) {
-            'directive' => LayerBacking::directive(
-                new Ulid((string) $wire->get('directiveId')),
-                new Sha256((string) $wire->get('directiveDigest')),
-            ),
-            'snapshot' => self::hydrateSnapshotBacking($wire->get('snapshotRef')),
-            'catalog_mount' => LayerBacking::catalogMount(
-                new Ulid((string) $wire->get('catalogMountId')),
-                new TenantId((string) $wire->get('catalogTenantId')),
-                new Sha256((string) $wire->get('mountGrantDigest')),
-            ),
-            'tool_catalog' => LayerBacking::toolCatalog(
-                array_values(array_map(static fn(mixed $id): LocalId => new LocalId((string) $id), $wire->get('serverIds'))),
-            ),
-            'overlay' => LayerBacking::overlay(new LocalId((string) $wire->get('overlayKey'))),
-            default => throw new DomainFailure(Outcome::Incompatible, 'immutable_conflict'),
-        };
-    }
-
-    private static function hydrateSnapshotBacking(mixed $ref): LayerBacking
-    {
-        if (!$ref instanceof JsonObject) {
-            throw new DomainFailure(Outcome::Incompatible, 'immutable_conflict');
-        }
-        return LayerBacking::snapshot(new SnapshotRef(
-            new TenantId((string) $ref->get('tenantId')),
-            new KbId((string) $ref->get('kbId')),
-            new SnapshotId((string) $ref->get('snapshotId')),
-            new Fingerprint((string) $ref->get('manifestDigest')),
-        ));
     }
 }

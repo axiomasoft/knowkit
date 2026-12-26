@@ -44,9 +44,19 @@ final readonly class LiteralQuery
     /** Literal matching uses canonical buffers, never a tsvector reconstruction or backend text. */
     public function matchesCanonical(string $text): bool
     {
+        if ($this->phrases === [] && $this->literals === []) {
+            return true;
+        }
         $normalized = self::normalize($text);
-        foreach ([...$this->phrases, ...$this->literals] as $literal) {
-            if (!str_contains($normalized, $literal)) { return false; }
+        foreach ($this->phrases as $literal) {
+            if (!str_contains($normalized, $literal)) {
+                return false;
+            }
+        }
+        foreach ($this->literals as $literal) {
+            if (!str_contains($normalized, $literal)) {
+                return false;
+            }
         }
         return true;
     }

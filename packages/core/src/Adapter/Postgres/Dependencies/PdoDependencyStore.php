@@ -53,36 +53,88 @@ final readonly class PdoDependencyStore implements DependencyStore
 
     public function checkAncestors(D\NodeRefs $refs): D\UsabilityReport
     {
-        $this->guard($refs->tenantId); $blocked=[]; $decision=D\Decision::Allow;
+        $this->guard($refs->tenantId);
+        if ($refs->refs === []) {
+            return new D\UsabilityReport(D\Decision::Allow, new D\NodeRefs($this->tenant, []));
+        }
+        $blocked = [];
+        $decision = D\Decision::Allow;
+        $refIds = [];
         foreach ($refs->refs as $ref) {
-            $root=$this->row($ref->id->value);
-            if ($root===null) {
-                $blocked[$ref->id->value]=$ref; $missingDecision=D\Decision::Unknown;
-                if ($ref->kind==='source') { $missingDecision=$this->state($ref,$ref->id->value,null,null)->decision===D\Decision::Deny?D\Decision::Deny:D\Decision::Unknown; }
-                if ($missingDecision===D\Decision::Deny || $decision!==D\Decision::Deny) { $decision=$missingDecision; } continue;
+            if (isset($refIds[$ref->id->value]) && $refIds[$ref->id->value]->kind !== $ref->kind) {
+                self::fail('immutable_conflict');
             }
-            if ($root['kind']!==$ref->kind) { self::fail('immutable_conflict'); }
-            $rows=$this->db->execute('WITH RECURSIVE ancestors(id) AS (SELECT ?::text COLLATE "C" UNION SELECT e.parent_id::text FROM '.
-                $this->db->table('dependency_edges').' e JOIN ancestors a ON e.child_id=a.id WHERE e.tenant_id=?) SELECT n.* FROM '.
-                $this->db->table('dependency_nodes').' n JOIN ancestors a ON a.id=n.id WHERE n.tenant_id=? ORDER BY n.id',
-                [$ref->id->value,$this->tenant->value,$this->tenant->value])->fetchAll(\PDO::FETCH_ASSOC);
-            foreach ($rows as $row) {
-                $ancestor=$this->ref($row['kind'],$row['id']);
-                if ($this->parents($row['id'])->digest()->value!==$row['parent_set_digest']) { self::fail('immutable_conflict'); }
-                $report=$this->state($ancestor,$row['source_id'],$row['source_version_id'],$row['invalidated_epoch']===null?null:(string)$row['invalidated_epoch']);
-                if ($report->decision===D\Decision::Allow) {
-                    $meta=$this->metadata->resolve($ancestor);
-                    if ($meta['source']!==$row['source_id'] || $meta['version']!==$row['source_version_id']
-                        || HashDomain::DependencyNodeIdentity->digest($meta['identity'])!==$row['identity_digest']) { self::fail('immutable_conflict'); }
+            $refIds[$ref->id->value] = $ref;
+        }
+        $stmt = $this->db->execute(
+            'SELECT * FROM ' . $this->db->table('dependency_nodes')
+            . ' WHERE tenant_id=? AND id IN (SELECT value::text FROM jsonb_array_elements_text(?::jsonb))',
+            [$this->tenant->value, json_encode(array_keys($refIds), JSON_THROW_ON_ERROR)],
+        );
+        $roots = [];
+        foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $rootRow) {
+            $roots[(string) $rootRow['id']] = $rootRow;
+        }
+        $stmt->closeCursor();
+        $foundRootIds = [];
+        foreach ($refIds as $id => $ref) {
+            $root = $roots[$id] ?? null;
+            if ($root === null) {
+                $blocked[$id] = $ref;
+                $missingDecision = D\Decision::Unknown;
+                if ($ref->kind === 'source') {
+                    $missingDecision = $this->state($ref, $id, null, null)->decision === D\Decision::Deny ? D\Decision::Deny : D\Decision::Unknown;
                 }
-                if ($report->decision!==D\Decision::Allow) {
-                    $blocked[$row['id']]=$ancestor;
-                    if ($report->decision===D\Decision::Deny || $decision!==D\Decision::Deny) { $decision=$report->decision; }
+                if ($missingDecision === D\Decision::Deny || $decision !== D\Decision::Deny) {
+                    $decision = $missingDecision;
+                }
+                continue;
+            }
+            if ($root['kind'] !== $ref->kind) {
+                self::fail('immutable_conflict');
+            }
+            $foundRootIds[] = $id;
+        }
+        if ($foundRootIds !== []) {
+            $ancestorStmt = $this->db->execute(
+                'WITH RECURSIVE ancestors(id) AS ('
+                . ' SELECT value::text COLLATE "C" FROM jsonb_array_elements_text(?::jsonb)'
+                . ' UNION SELECT e.parent_id::text FROM ' . $this->db->table('dependency_edges')
+                . ' e JOIN ancestors a ON e.child_id=a.id WHERE e.tenant_id=?)'
+                . ' SELECT n.* FROM ' . $this->db->table('dependency_nodes')
+                . ' n JOIN ancestors a ON a.id=n.id WHERE n.tenant_id=? ORDER BY n.id',
+                [json_encode($foundRootIds, JSON_THROW_ON_ERROR), $this->tenant->value, $this->tenant->value],
+            );
+            $rows = $ancestorStmt->fetchAll(\PDO::FETCH_ASSOC);
+            $ancestorStmt->closeCursor();
+            foreach ($rows as $row) {
+                $ancestor = $this->ref($row['kind'], $row['id']);
+                if ($this->parents($row['id'])->digest()->value !== $row['parent_set_digest']) {
+                    self::fail('immutable_conflict');
+                }
+                $report = $this->state(
+                    $ancestor,
+                    $row['source_id'],
+                    $row['source_version_id'],
+                    $row['invalidated_epoch'] === null ? null : (string) $row['invalidated_epoch'],
+                );
+                if ($report->decision === D\Decision::Allow) {
+                    $meta = $this->metadata->resolve($ancestor);
+                    if ($meta['source'] !== $row['source_id'] || $meta['version'] !== $row['source_version_id']
+                        || HashDomain::DependencyNodeIdentity->digest($meta['identity']) !== $row['identity_digest']) {
+                        self::fail('immutable_conflict');
+                    }
+                }
+                if ($report->decision !== D\Decision::Allow) {
+                    $blocked[$row['id']] = $ancestor;
+                    if ($report->decision === D\Decision::Deny || $decision !== D\Decision::Deny) {
+                        $decision = $report->decision;
+                    }
                 }
             }
         }
-        ksort($blocked,SORT_STRING);
-        return new D\UsabilityReport($decision,new D\NodeRefs($this->tenant,array_values($blocked)));
+        ksort($blocked, SORT_STRING);
+        return new D\UsabilityReport($decision, new D\NodeRefs($this->tenant, array_values($blocked)));
     }
 
     /** The disclosure writer inserts evidence_usages first; this primitive stores only its immutable lineage. */
@@ -170,15 +222,29 @@ final readonly class PdoDependencyStore implements DependencyStore
         $args=[$this->tenant->value,$source,$version,$version,$this->tenant->value];
         $affected='WITH RECURSIVE affected(id) AS (SELECT id FROM '.$this->db->table('dependency_nodes').
             ' WHERE tenant_id=? AND source_id=? AND (?::text IS NULL OR source_version_id=?) UNION SELECT e.child_id FROM '.
-            $this->db->table('dependency_edges').' e JOIN affected a ON e.parent_id=a.id WHERE e.tenant_id=?) ';
-        $usages=$this->db->execute($affected.'SELECT DISTINCT u.usage_id FROM '.$this->db->table('usage_refs').
-            ' u JOIN affected a ON a.id=u.node_id WHERE u.tenant_id=? ORDER BY u.usage_id',[...$args,$this->tenant->value])->fetchAll(\PDO::FETCH_COLUMN);
-        $this->db->execute($affected.'UPDATE '.$this->db->table('dependency_nodes').
-            ' n SET invalidated_epoch=GREATEST(n.invalidated_epoch,?::bigint) FROM affected a WHERE n.tenant_id=? AND n.id=a.id',[...$args,$epoch,$this->tenant->value]);
-        foreach ($usages as $usage) {
-            $this->db->execute('INSERT INTO '.$this->db->table('usage_invalidations').
-                '(tenant_id,id,usage_id,event_id,source_id,source_version_id) VALUES (?,?,?,?,?,?) ON CONFLICT (tenant_id,usage_id,event_id) DO NOTHING',
-                [$this->tenant->value,$this->ids->next()->value,$usage,$w->get('eventId'),$source,$version]);
+            $this->db->table('dependency_edges').' e JOIN affected a ON e.parent_id=a.id WHERE e.tenant_id=?)';
+        $usagesStmt = $this->db->execute(
+            $affected.', updated AS (UPDATE '.$this->db->table('dependency_nodes').
+            ' n SET invalidated_epoch=GREATEST(n.invalidated_epoch,?::bigint) FROM affected a WHERE n.tenant_id=? AND n.id=a.id RETURNING n.id)'.
+            ' SELECT DISTINCT u.usage_id FROM '.$this->db->table('usage_refs').
+            ' u JOIN updated a ON a.id=u.node_id WHERE u.tenant_id=? ORDER BY u.usage_id',
+            [...$args,$epoch,$this->tenant->value,$this->tenant->value],
+        );
+        $usages = $usagesStmt->fetchAll(\PDO::FETCH_COLUMN);
+        $usagesStmt->closeCursor();
+        if ($usages !== []) {
+            $items = [];
+            $eventId = $w->get('eventId');
+            foreach ($usages as $usage) {
+                $items[] = ['id' => $this->ids->next()->value, 'usage_id' => (string) $usage];
+            }
+            $this->db->execute(
+                'INSERT INTO '.$this->db->table('usage_invalidations').
+                '(tenant_id,id,usage_id,event_id,source_id,source_version_id)'.
+                ' SELECT ?, r.id, r.usage_id, ?, ?, ? FROM jsonb_to_recordset(?::jsonb) AS r(id text, usage_id text)'.
+                ' ON CONFLICT (tenant_id,usage_id,event_id) DO NOTHING',
+                [$this->tenant->value, $eventId, $source, $version, json_encode($items, JSON_THROW_ON_ERROR)],
+            );
         }
     }
 
@@ -216,9 +282,6 @@ final readonly class PdoDependencyStore implements DependencyStore
     }
     private function state(D\ResourceRef $ref,string $source,?string $version,?string $invalidated): D\UsabilityReport
     {
-        if ($this->db->row('SELECT id FROM '.$this->db->table('tombstones').' WHERE tenant_id=? AND source_id=?',[$this->tenant->value,$source])!==null) {
-            return new D\UsabilityReport(D\Decision::Deny,new D\NodeRefs($this->tenant,[$ref]));
-        }
         $row=$this->db->row('SELECT s.lifecycle_state,t.serving_state,v.usability,
             EXISTS (SELECT 1 FROM '.$this->db->table('tombstones').' z WHERE z.tenant_id=s.tenant_id AND z.source_id=s.id) AS tombstoned,
             EXISTS (SELECT 1 FROM '.$this->db->table('lifecycle_events')." e WHERE e.tenant_id=s.tenant_id AND e.source_id=s.id
@@ -226,6 +289,9 @@ final readonly class PdoDependencyStore implements DependencyStore
             FROM ".$this->db->table('sources').' s JOIN '.$this->db->table('tenants').' t ON t.id=s.tenant_id LEFT JOIN '.
             $this->db->table('source_version_state').' v ON v.tenant_id=s.tenant_id AND v.id=? WHERE s.tenant_id=? AND s.id=?',
             [$version,$version,$this->tenant->value,$source]);
+        if ($row === null && $this->db->row('SELECT id FROM '.$this->db->table('tombstones').' WHERE tenant_id=? AND source_id=?',[$this->tenant->value,$source])!==null) {
+            return new D\UsabilityReport(D\Decision::Deny,new D\NodeRefs($this->tenant,[$ref]));
+        }
         $decision=$row===null || ($version!==null && $row['usability']===null)?D\Decision::Unknown:D\Decision::Allow;
         if ($invalidated!==null || ($row!==null && ($row['tombstoned'] || $row['marked'] || $row['lifecycle_state']!=='active'
             || $row['serving_state']!=='ready' || ($row['usability']!==null && $row['usability']!=='usable')))) { $decision=D\Decision::Deny; }

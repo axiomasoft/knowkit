@@ -22,7 +22,7 @@ final readonly class PdoOutbox implements Outbox
     {
         $w = $event->toWire();
         $this->transaction->requireTenant(new TenantId((string) $w->get('tenantId')), true);
-        $this->db->execute(
+        $result = $this->db->execute(
             'INSERT INTO ' . $this->db->table('outbox') .
             '(tenant_id,id,event_json,payload_digest,aggregate_version) VALUES (?,?,?::jsonb,?,?) ON CONFLICT (tenant_id,id) DO NOTHING',
             [
@@ -33,6 +33,9 @@ final readonly class PdoOutbox implements Outbox
                 $w->get('aggregateVersion'),
             ],
         );
+        if ($result->rowCount() === 1) {
+            return;
+        }
         $stored = $this->db->row(
             'SELECT event_json FROM ' . $this->db->table('outbox') . ' WHERE tenant_id=? AND id=?',
             [$w->get('tenantId'), $w->get('eventId')],

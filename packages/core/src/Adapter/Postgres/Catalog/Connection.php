@@ -7,9 +7,14 @@ use KnowKit\Domain\{DomainFailure, Outcome};
 use PDO;
 
 /** Bound schema, bound values. No SQL predicate/identifier from an API request. */
-final readonly class Connection
+final class Connection
 {
-    public function __construct(public PDO $pdo, public string $schema)
+    private const STATEMENT_CACHE_LIMIT = 128;
+
+    /** @var array<string, \PDOStatement> */
+    private array $statements = [];
+
+    public function __construct(public readonly PDO $pdo, public readonly string $schema)
     {
         self::schema($schema);
         if ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) !== 'pgsql') {
@@ -35,22 +40,30 @@ final readonly class Connection
         return '"' . $this->schema . '".' . $name;
     }
 
+    public function clearStatementCache(): void
+    {
+        foreach ($this->statements as $statement) {
+            $statement->closeCursor();
+        }
+        $this->statements = [];
+    }
+
+    /** @param array<int|string, mixed> $values */
     public function execute(string $sql, array $values = []): \PDOStatement
     {
+        $reused = isset($this->statements[$sql]);
         try {
-            $statement = $this->pdo->prepare($sql);
-            foreach (array_values($values) as $i => $value) {
-                $type = match (true) {
-                    $value === null => PDO::PARAM_NULL,
-                    is_bool($value) => PDO::PARAM_BOOL,
-                    is_int($value) => PDO::PARAM_INT,
-                    default => PDO::PARAM_STR,
-                };
-                $statement->bindValue($i + 1, $value, $type);
-            }
-            $statement->execute();
-            return $statement;
+            return $this->runStatement($sql, $values, $reused);
         } catch (\PDOException $error) {
+            $this->evictStatement($sql);
+            if ($reused && $error->getCode() === '0A000' && str_contains($error->getMessage(), 'cached plan')) {
+                try {
+                    return $this->runStatement($sql, $values, false);
+                } catch (\PDOException $retryError) {
+                    $this->evictStatement($sql);
+                    $error = $retryError;
+                }
+            }
             // Never propagate SQL detail (bound metadata, host refs or credentials).
             if ($error->getCode() === '55P03') {
                 throw new DomainFailure(Outcome::Unavailable, 'RETRYABLE_LOCK_TIMEOUT');
@@ -63,9 +76,61 @@ final readonly class Connection
         }
     }
 
+    /** @param array<int|string, mixed> $values */
+    private function runStatement(string $sql, array $values, bool $reused): \PDOStatement
+    {
+        $statement = $this->statement($sql, $reused);
+        foreach (array_values($values) as $i => $value) {
+            $type = match (true) {
+                $value === null => PDO::PARAM_NULL,
+                is_bool($value) => PDO::PARAM_BOOL,
+                is_int($value) => PDO::PARAM_INT,
+                default => PDO::PARAM_STR,
+            };
+            $statement->bindValue($i + 1, $value, $type);
+        }
+        $statement->execute();
+        return $statement;
+    }
+
+    /** @param array<int|string, mixed> $values
+     *  @return array<string, mixed>|null
+     */
     public function row(string $sql, array $values = []): ?array
     {
-        $row = $this->execute($sql, $values)->fetch(PDO::FETCH_ASSOC);
+        $statement = $this->execute($sql, $values);
+        $row = $statement->fetch(PDO::FETCH_ASSOC);
+        $statement->closeCursor();
         return $row === false ? null : $row;
+    }
+
+    private function evictStatement(string $sql): void
+    {
+        if (isset($this->statements[$sql])) {
+            $this->statements[$sql]->closeCursor();
+            unset($this->statements[$sql]);
+        }
+    }
+
+    private function statement(string $sql, bool $useCache = true): \PDOStatement
+    {
+        if (str_contains($sql, 'pg_temp.') || str_starts_with($sql, 'CREATE TEMP TABLE')) {
+            return $this->pdo->prepare($sql);
+        }
+        if ($useCache && isset($this->statements[$sql])) {
+            $statement = $this->statements[$sql];
+            unset($this->statements[$sql]);
+            $statement->closeCursor();
+            $this->statements[$sql] = $statement;
+            return $statement;
+        }
+        if (count($this->statements) >= self::STATEMENT_CACHE_LIMIT) {
+            $oldestKey = array_key_first($this->statements);
+            $this->statements[$oldestKey]->closeCursor();
+            unset($this->statements[$oldestKey]);
+        }
+        $statement = $this->pdo->prepare($sql);
+        $this->statements[$sql] = $statement;
+        return $statement;
     }
 }

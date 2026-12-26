@@ -178,14 +178,12 @@ final readonly class DeterministicSentencePruner implements ContextPruner
         $cursor = 0;
 
         if ($contextEndByte !== null && $contextEndByte > 0 && $contextEndByte <= $len) {
-            $changed = true;
-            while ($changed) {
-                $changed = false;
-                foreach ($sortedAtoms as $atom) {
-                    if ($atom->startByte < $contextEndByte && $atom->endByte > $contextEndByte) {
-                        $contextEndByte = min($len, $atom->endByte);
-                        $changed = true;
-                    }
+            foreach ($sortedAtoms as $atom) {
+                if ($atom->startByte >= $contextEndByte) {
+                    break;
+                }
+                if ($atom->endByte > $contextEndByte) {
+                    $contextEndByte = min($len, $atom->endByte);
                 }
             }
             $trimmed = $this->trimSpan($text, 0, $contextEndByte);
@@ -289,7 +287,14 @@ final readonly class DeterministicSentencePruner implements ContextPruner
      */
     private function tokenize(string $text): array
     {
-        $lower = mb_strtolower($text, 'UTF-8');
+        return $this->tokenizeLower(mb_strtolower($text, 'UTF-8'));
+    }
+
+    /**
+     * @return list<string>
+     */
+    private function tokenizeLower(string $lower): array
+    {
         preg_match_all('~[\p{L}\p{N}]+(?:[-_./:][\p{L}\p{N}]+)*~u', $lower, $matches);
         $tokens = [];
         foreach ($matches[0] as $token) {
@@ -309,8 +314,8 @@ final readonly class DeterministicSentencePruner implements ContextPruner
         if ($queryTokens === []) {
             return 1000;
         }
-        $segmentTokens = array_flip($this->tokenize($segmentText));
         $lower = mb_strtolower($segmentText, 'UTF-8');
+        $segmentTokens = array_flip($this->tokenizeLower($lower));
         $matched = 0;
         foreach ($queryTokens as $token) {
             if (isset($segmentTokens[$token]) || str_contains($lower, $token)) {
