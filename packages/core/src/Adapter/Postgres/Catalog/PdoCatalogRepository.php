@@ -4,14 +4,18 @@ declare(strict_types=1);
 namespace KnowKit\Adapter\Postgres\Catalog;
 
 use KnowKit\Adapter\Postgres\Deletion\Inventory;
-use KnowKit\Domain\{AddMembership, BlobRef, CatalogMetadata, ChunkSet, Collection, CollectionFilter, CollectionId, CoveragePolicy, CreateCollection, CreateKB, Decimal, DocumentRevisionRef, DomainFailure, Fingerprint, Generation, GenerationId, KbId, KnowledgeBase, Membership, MutationContext, Operation, Outcome, PageCursor, ProfileId, PublicationSnapshot, RegisterSource, ResourceRef, Scope, SnapshotId, SnapshotRef, SnapshotSelector, Source, SourceDigest, SourceId, SourceLifecycleState, SourceMembership, SourcePage, SourceVersion, SourceVersionId, SourceVersionRef, Tenant, TenantId, Uint64, UtcInstant};
-use KnowKit\Domain\Contract\{HashDomain, Jcs, JsonObject, StrictJson};
+use KnowKit\Adapter\Postgres\Support\PdoRowInserter;
+use KnowKit\Domain\{AddMembership, BlobRef, ChunkSet, Collection, CollectionFilter, CollectionId, CreateCollection, CreateKB, Decimal, DocumentRevisionRef, DomainFailure, Fingerprint, Generation, GenerationId, KbId, KnowledgeBase, Membership, MutationContext, Operation, Outcome, PageCursor, ProfileId, PublicationSnapshot, RegisterSource, ResourceRef, Scope, SnapshotId, SnapshotRef, SnapshotSelector, Source, SourceDigest, SourceId, SourceLifecycleState, SourceMembership, SourcePage, SourceVersion, SourceVersionId, SourceVersionRef, Tenant, TenantId, Uint64, UtcInstant};
+use KnowKit\Domain\Contract\{HashDomain, Jcs, JsonObject};
 use KnowKit\Domain\{DomainEvent, Ulid};
 use KnowKit\Port\{CatalogRepository, Clock, IdGenerator, Outbox};
 
 /** Tenant-qualified SQL; callers use CatalogCommands or explicit guarded internal primitives. */
 final readonly class PdoCatalogRepository implements CatalogRepository
 {
+    private PdoRowInserter $inserter;
+    private SignedPageCursor $cursors;
+
     /**
      * @param \Closure(Scope,ResourceRef,Operation,JsonObject):void $checkReceipt local, preloaded receipt validation only
      * @param \Closure(TenantId,string,Ulid,Decimal,string,JsonObject):DomainEvent $createEvent local, offline event assembly only
@@ -24,21 +28,18 @@ final readonly class PdoCatalogRepository implements CatalogRepository
         private IdGenerator $ids,
         private \Closure $createEvent,
         private Outbox $outbox,
-        private string $cursorSecret,
+        string $cursorSecret,
     ) {
         if ($db !== $transaction->db || strlen($cursorSecret) < 32) {
             throw new \InvalidArgumentException('Shared transaction and cursor authentication required');
         }
+        $this->inserter = new PdoRowInserter($db);
+        $this->cursors = new SignedPageCursor($cursorSecret);
     }
 
     private function table(string $name): string
     {
         return $this->db->table($name);
-    }
-
-    private function object(string $json): JsonObject
-    {
-        return StrictJson::decode($json, 4194304);
     }
 
     private function fail(string $code = 'immutable_conflict', Outcome $outcome = Outcome::Incompatible): never
@@ -53,103 +54,41 @@ final readonly class PdoCatalogRepository implements CatalogRepository
         }
     }
 
-    /** An identity insert is either a byte-equivalent repeat or a typed conflict, never an overwrite. */
-    private function insert(string $table, array $values, array $identity): bool
+    /**
+     * An identity insert is either a byte-equivalent repeat or a typed conflict, never an overwrite.
+     *
+     * @param array<string, mixed> $values
+     * @param array<string, mixed> $identity
+     * @param list<string> $jsonColumns
+     * @param list<string> $timestampColumns
+     */
+    private function insert(string $table, array $values, array $identity, array $jsonColumns = [], array $timestampColumns = []): bool
     {
-        $columns = array_keys($values);
-        $result = $this->db->execute(
-            'INSERT INTO ' . $this->table($table) . '(' . implode(',', $columns) . ') VALUES (' .
-            implode(',', array_fill(0, count($columns), '?')) . ') ON CONFLICT DO NOTHING',
-            array_values($values),
-        );
-        if ($result->rowCount() === 1) {
-            return true;
-        }
-        $where = implode(' AND ', array_map(static fn(string $k): string => $k . ' IS NOT DISTINCT FROM ?', array_keys($identity)));
-        $row = $this->db->row('SELECT * FROM ' . $this->table($table) . ' WHERE ' . $where, array_values($identity));
-        if ($row === null) {
-            $this->fail();
-        }
-        foreach ($values as $k => $v) {
-            if (is_string($v) && ($v[0] ?? '') === '{') {
-                if (Jcs::canonicalize($this->object((string) $row[$k])) !== Jcs::canonicalize($this->object($v))) {
-                    $this->fail();
-                }
-            } elseif (str_ends_with($k, '_at') && is_string($v)) {
-                $utc = new \DateTimeZone('UTC');
-                $left = (new \DateTimeImmutable((string) $row[$k]))->setTimezone($utc)->format('Y-m-d\TH:i:s.u\Z');
-                $right = (new \DateTimeImmutable($v))->setTimezone($utc)->format('Y-m-d\TH:i:s.u\Z');
-                if ($left !== $right) {
-                    $this->fail();
-                }
-            } elseif (is_string($v) && ($v[0] ?? '') === '[') {
-                if (Jcs::canonicalize(StrictJson::decode((string) $row[$k])) !== Jcs::canonicalize(StrictJson::decode($v))) {
-                    $this->fail();
-                }
-            } elseif (is_bool($v)) {
-                if ($row[$k] !== $v) {
-                    $this->fail();
-                }
-            } elseif ($v === null ? $row[$k] !== null : (string) $row[$k] !== (string) $v) {
-                $this->fail();
-            }
-        }
-        return false;
+        return $this->inserter->insertOnce($table, $values, $identity, $jsonColumns, $timestampColumns);
     }
 
+    /** @param array<string, mixed> $r */
     private function kb(array $r): KnowledgeBase
     {
-        $c = $this->object((string) $r['coverage_policy']);
-        return new KnowledgeBase(
-            new TenantId((string) $r['tenant_id']),
-            new KbId((string) $r['id']),
-            new Decimal((string) $r['kb_policy_epoch']),
-            $r['active_snapshot_id'] === null ? null : new SnapshotId((string) $r['active_snapshot_id']),
-            new Decimal((string) $r['pointer_version']),
-            (string) $r['name'],
-            new Decimal((string) $r['revision']),
-            (string) $r['policy_ref'],
-            new ProfileId((string) $r['default_profile']),
-            new CoveragePolicy((bool) $c->get('allowPartial'), $c->get('requiredFeatures')),
-        );
+        return CatalogRowHydrator::kb($r);
     }
 
+    /** @param array<string, mixed> $r */
     private function source(array $r): Source
     {
-        return new Source(
-            new TenantId((string) $r['tenant_id']),
-            new SourceId((string) $r['id']),
-            SourceLifecycleState::from((string) $r['lifecycle_state']),
-            new Decimal((string) $r['lifecycle_epoch']),
-            new Decimal((string) $r['source_policy_epoch']),
-            (bool) $r['retention_hold'],
-            (string) $r['owner_ref'],
-            (string) $r['origin'],
-        );
+        return CatalogRowHydrator::source($r);
     }
 
+    /** @param array<string, mixed> $r */
     private function collection(array $r): Collection
     {
-        return new Collection(
-            new TenantId((string) $r['tenant_id']),
-            new KbId((string) $r['kb_id']),
-            new CollectionId((string) $r['id']),
-            $r['parent_id'] === null ? null : new CollectionId((string) $r['parent_id']),
-            new Decimal((string) $r['revision']),
-            new CatalogMetadata($this->object((string) $r['metadata'])),
-        );
+        return CatalogRowHydrator::collection($r);
     }
 
+    /** @param array<string, mixed> $r */
     private function membership(array $r): SourceMembership
     {
-        return new SourceMembership(
-            new TenantId((string) $r['tenant_id']),
-            new KbId((string) $r['kb_id']),
-            $r['collection_id'] === null ? null : new CollectionId((string) $r['collection_id']),
-            new SourceId((string) $r['source_id']),
-            new Decimal((string) $r['revision']),
-            new CatalogMetadata($this->object((string) $r['metadata'])),
-        );
+        return CatalogRowHydrator::membership($r);
     }
 
     public function getTenant(TenantId $tenantId): ?Tenant
@@ -201,19 +140,7 @@ final readonly class PdoCatalogRepository implements CatalogRepository
         if ($r === null) {
             return null;
         }
-        $t = new TenantId((string) $r['tenant_id']);
-        $s = new SourceId((string) $r['source_id']);
-        $digest = new SourceDigest((string) $r['source_digest']);
-        $created = (new \DateTimeImmutable((string) $r['created_at']))
-            ->setTimezone(new \DateTimeZone('UTC'))
-            ->format('Y-m-d\TH:i:s.u\Z');
-        return new SourceVersion(
-            new SourceVersionRef($t, $s, new SourceVersionId((string) $r['id']), $digest),
-            new BlobRef($t, $s, $digest, new Uint64((string) $r['byte_length']), (string) $r['storage_id'], (string) $r['object_version'], (string) $r['owner_kind']),
-            (string) $r['media_type'],
-            (string) $r['rights_ref'],
-            new UtcInstant($created),
-        );
+        return CatalogRowHydrator::sourceVersion($r);
     }
 
     public function getVersion(TenantId $tenantId, SourceVersionRef $ref): ?SourceVersion
@@ -235,28 +162,10 @@ final readonly class PdoCatalogRepository implements CatalogRepository
         return array_values(array_map(fn(array $r): SourceMembership => $this->membership($r), $rows));
     }
 
-    private function pageBinding(PageCursor $c): string
-    {
-        return Jcs::canonicalize(new JsonObject([
-            'tenant' => $c->tenantId->value,
-            'kb' => $c->kbId->value,
-            'collection' => $c->filter->collectionId?->value,
-            'security' => $c->securityScopeDigest->value,
-            'limit' => $c->limit,
-        ]));
-    }
-
     public function listSources(TenantId $tenantId, KbId $kbId, CollectionFilter $filter, PageCursor $cursor): SourcePage
     {
         $cursor->assertBinding($tenantId, $kbId, $filter, $cursor->securityScopeDigest);
-        $after = '';
-        if ($cursor->token !== null) {
-            $parts = explode('.', $cursor->token);
-            if (count($parts) !== 2 || !hash_equals(hash_hmac('sha256', $this->pageBinding($cursor) . "\0" . $parts[0], $this->cursorSecret), $parts[1])) {
-                $this->fail('scope_mismatch', Outcome::Denied);
-            }
-            $after = (new SourceId($parts[0]))->value;
-        }
+        $after = $this->cursors->decode($cursor);
         $params = [$tenantId->value, $kbId->value];
         $where = '';
         if ($filter->collectionId !== null) {
@@ -282,8 +191,7 @@ final readonly class PdoCatalogRepository implements CatalogRepository
         $next = null;
         if ($more) {
             $last = (string) $rows[array_key_last($rows)]['id'];
-            $token = $last . '.' . hash_hmac('sha256', $this->pageBinding($cursor) . "\0" . $last, $this->cursorSecret);
-            $next = new PageCursor($tenantId, $kbId, $filter, $cursor->securityScopeDigest, $token, $cursor->limit);
+            $next = new PageCursor($tenantId, $kbId, $filter, $cursor->securityScopeDigest, $this->cursors->encode($cursor, $last), $cursor->limit);
         }
         return new SourcePage($cursor, array_values(array_map(fn(array $r): Source => $this->source($r), $rows)), $next);
     }
@@ -350,6 +258,7 @@ final readonly class PdoCatalogRepository implements CatalogRepository
                 'default_profile' => $kb->defaultRetrievalProfile->value,
             ],
             ['tenant_id' => $tenantId->value, 'id' => $kb->kbId->value],
+            ['coverage_policy'],
         );
     }
 
@@ -358,19 +267,41 @@ final readonly class PdoCatalogRepository implements CatalogRepository
         $this->scope($tenantId, $collection->tenantId);
         $this->transaction->requireTenant($tenantId, true);
         $ancestors = [];
-        $parent = $collection->parentId;
-        $seen = [];
-        while ($parent !== null) {
-            if (isset($seen[$parent->value])) {
-                $this->fail('collection_cycle');
-            }
-            $seen[$parent->value] = true;
-            $next = $this->getCollection($tenantId, $collection->kbId, $parent);
-            if ($next === null) {
+        if ($collection->parentId !== null) {
+            $stmt = $this->db->execute(
+                'WITH RECURSIVE anc AS ('
+                . ' SELECT c.*, 1 AS depth, ARRAY[c.id::text] AS path'
+                . ' FROM ' . $this->table('collections') . ' c'
+                . ' WHERE c.tenant_id=? AND c.kb_id=? AND c.id=?'
+                . ' UNION ALL'
+                . ' SELECT p.*, a.depth + 1, a.path || p.id::text'
+                . ' FROM ' . $this->table('collections') . ' p'
+                . ' JOIN anc a ON p.tenant_id=? AND p.kb_id=? AND p.id=a.parent_id'
+                . ' WHERE NOT (p.id::text = ANY(a.path)) AND a.depth < 1024'
+                . ') SELECT * FROM anc ORDER BY depth',
+                [$tenantId->value, $collection->kbId->value, $collection->parentId->value, $tenantId->value, $collection->kbId->value],
+            );
+            $rows = $stmt->fetchAll(\PDO::FETCH_ASSOC);
+            $stmt->closeCursor();
+            if ($rows === []) {
                 $this->fail('collection_parent_missing');
             }
-            $ancestors[] = $next;
-            $parent = $next->parentId;
+            $seen = [];
+            foreach ($rows as $row) {
+                $model = $this->collection($row);
+                $seen[$model->collectionId->value] = true;
+                $ancestors[] = $model;
+            }
+            $last = end($ancestors);
+            if ($last->parentId !== null) {
+                if (isset($seen[$last->parentId->value])) {
+                    $this->fail('collection_cycle');
+                }
+                if ($this->getCollection($tenantId, $collection->kbId, $last->parentId) === null) {
+                    $this->fail('collection_parent_missing');
+                }
+                $this->fail('limit_exceeded');
+            }
         }
         $collection->assertAncestry($ancestors);
         $this->insert(
@@ -385,6 +316,7 @@ final readonly class PdoCatalogRepository implements CatalogRepository
                 'metadata' => Jcs::canonicalize($collection->metadata->toWire()),
             ],
             ['tenant_id' => $tenantId->value, 'id' => $collection->collectionId->value],
+            ['metadata'],
         );
     }
 
@@ -450,6 +382,7 @@ final readonly class PdoCatalogRepository implements CatalogRepository
                 'metadata' => Jcs::canonicalize($membership->metadata->toWire()),
             ],
             $identity,
+            ['metadata'],
         );
     }
 
@@ -502,7 +435,7 @@ final readonly class PdoCatalogRepository implements CatalogRepository
         if ($old !== null) {
             if (
                 Jcs::canonicalize($old->ref->toWire()) !== Jcs::canonicalize($w)
-                || !self::sameBlobRef($old->blob, $version->blob)
+                || !$old->blob->equals($version->blob)
                 || $old->mime !== $version->mime
                 || $old->rightsRef !== $version->rightsRef
                 || $old->createdAt->compare($version->createdAt) !== 0
@@ -511,7 +444,7 @@ final readonly class PdoCatalogRepository implements CatalogRepository
             }
             return;
         }
-        $this->insert('source_versions', $values, ['tenant_id' => $tenantId->value, 'id' => $version->ref->sourceVersionId->value]);
+        $this->insert('source_versions', $values, ['tenant_id' => $tenantId->value, 'id' => $version->ref->sourceVersionId->value], [], ['created_at']);
         $this->db->execute(
             'INSERT INTO ' . $this->table('source_version_state') . '(tenant_id,id,usability) VALUES (?,?,\'usable\')',
             [$tenantId->value, $version->ref->sourceVersionId->value],
@@ -562,6 +495,8 @@ final readonly class PdoCatalogRepository implements CatalogRepository
                 'created_at' => $metadata->createdAt->value,
             ],
             ['tenant_id' => $tenantId->value, 'id' => $revision->documentRevisionId->value],
+            ['coverage_json'],
+            ['created_at'],
         );
         if ($inserted) {
             $this->outbox->append(($this->createEvent)(
@@ -612,23 +547,34 @@ final readonly class PdoCatalogRepository implements CatalogRepository
                 'manifest_digest' => $metadata->manifestDigest->value,
             ],
             ['tenant_id' => $tenantId->value, 'id' => $chunkSet->chunkSetId->value],
+            ['chunker_signature'],
         );
+        $resourceIds = [];
         foreach ($chunkSet->chunks as $chunk) {
             $details = $metadata->chunks[$chunk->ref->chunkId->value] ?? null;
             if (!$details instanceof ChunkMetadata) {
                 $this->fail('chunk_metadata_required');
             }
-            $r = $this->db->row(
-                'SELECT id FROM ' . $this->table('resource_ledger') . ' WHERE tenant_id=? AND source_id=? AND id=? AND digest=? AND byte_length=? AND state=\'accepted\'',
-                [
-                    $tenantId->value,
-                    $chunkSet->revisionRef->sourceRef->sourceId->value,
-                    $details->canonicalResourceId->value,
-                    $chunk->ref->chunkDigest->value,
-                    strlen($chunk->text()),
-                ],
+            $resourceIds[$details->canonicalResourceId->value] = $details->canonicalResourceId->value;
+        }
+        $resourceMap = [];
+        if ($resourceIds !== []) {
+            $stmt = $this->db->execute(
+                'SELECT id, digest, byte_length FROM ' . $this->table('resource_ledger')
+                . " WHERE tenant_id=? AND source_id=? AND state='accepted'"
+                . ' AND id IN (SELECT value::text FROM jsonb_array_elements_text(?::jsonb))',
+                [$tenantId->value, $chunkSet->revisionRef->sourceRef->sourceId->value, json_encode(array_values($resourceIds), JSON_THROW_ON_ERROR)],
             );
-            if ($r === null) {
+            foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+                $resourceMap[(string) $row['id']] = [(string) $row['digest'], (string) $row['byte_length']];
+            }
+            $stmt->closeCursor();
+        }
+        foreach ($chunkSet->chunks as $chunk) {
+            /** @var ChunkMetadata $details */
+            $details = $metadata->chunks[$chunk->ref->chunkId->value];
+            $want = [$chunk->ref->chunkDigest->value, (string) strlen($chunk->text())];
+            if (($resourceMap[$details->canonicalResourceId->value] ?? null) !== $want) {
                 $this->fail('chunk_resource_required');
             }
             $this->insert(
@@ -646,9 +592,10 @@ final readonly class PdoCatalogRepository implements CatalogRepository
                     'provenance_json' => Jcs::canonicalize($details->provenance),
                     'byte_length' => (string) strlen($chunk->text()),
                     'structure_path' => Jcs::canonicalize($details->structurePath),
-                    'canonical_payload_ref' => $r['id'],
+                    'canonical_payload_ref' => $details->canonicalResourceId->value,
                 ],
                 ['tenant_id' => $tenantId->value, 'id' => $chunk->ref->chunkId->value],
+                ['spans_json', 'provenance_json', 'structure_path'],
             );
         }
     }
@@ -679,6 +626,7 @@ final readonly class PdoCatalogRepository implements CatalogRepository
                 'chunk_count' => (string) ($m?->get('counts')?->get('chunks') ?? 0),
             ],
             ['tenant_id' => $tenantId->value, 'id' => $generation->generationId->value],
+            ['manifest_json'],
         );
     }
 
@@ -717,6 +665,8 @@ final readonly class PdoCatalogRepository implements CatalogRepository
                 'created_at' => $this->clock->now()->value,
             ],
             ['tenant_id' => $tenantId->value, 'id' => $snapshot->ref->snapshotId->value],
+            [],
+            ['created_at'],
         );
         foreach ($snapshot->generationIds as $id) {
             $g = $this->db->row(
@@ -744,6 +694,10 @@ final readonly class PdoCatalogRepository implements CatalogRepository
         }
     }
 
+    /**
+     * @param list<JsonObject> $sources
+     * @return array{0: array<string, mixed>, 1: ?KnowledgeBase}
+     */
     private function authorize(Scope $access, ResourceRef $resource, Operation $operation, array $sources = []): array
     {
         $this->transaction->requireTenant($access->tenantId, true);
@@ -768,6 +722,7 @@ final readonly class PdoCatalogRepository implements CatalogRepository
         return [$tenant, $kb];
     }
 
+    /** @return array<string, mixed>|null */
     private function replay(Scope $s, MutationContext $c, Operation $operation, Fingerprint $digest): ?array
     {
         $r = $this->db->row(
@@ -783,6 +738,7 @@ final readonly class PdoCatalogRepository implements CatalogRepository
         return json_decode((string) $r['response_blob'], true, 512, JSON_THROW_ON_ERROR);
     }
 
+    /** @param array<string, mixed> $response */
     private function accept(Scope $s, MutationContext $c, Operation $operation, Fingerprint $digest, array $response): void
     {
         $this->db->execute(
@@ -932,6 +888,7 @@ final readonly class PdoCatalogRepository implements CatalogRepository
         return $membership;
     }
 
+    /** @return list<string> */
     public function removeKnowledgeBase(Scope $scope, MutationContext $context): array
     {
         $operation = Operation::LifecycleDelete;
@@ -1142,17 +1099,6 @@ final readonly class PdoCatalogRepository implements CatalogRepository
         ];
         $this->accept($scope, $context, $op, $digest, $response);
         return $version;
-    }
-
-    private static function sameBlobRef(BlobRef $left, BlobRef $right): bool
-    {
-        return $left->tenantId->equals($right->tenantId)
-            && $left->sourceId->equals($right->sourceId)
-            && $left->digest->equals($right->digest)
-            && $left->byteLength->value === $right->byteLength->value
-            && $left->storageId === $right->storageId
-            && $left->objectVersion === $right->objectVersion
-            && $left->ownerKind === $right->ownerKind;
     }
 
     public function __debugInfo(): array

@@ -39,6 +39,11 @@ final readonly class PdoDeletionStore implements DeletionStore
         });
     }
 
+    /**
+     * @param array<string, mixed> $t
+     * @param array<string, mixed> $r
+     * @param list<JsonObject> $frozen
+     */
     private function target(array $t, array $r, array $frozen): D\DeletionTarget
     {
         $member = null;
@@ -48,6 +53,7 @@ final readonly class PdoDeletionStore implements DeletionStore
             new D\ResourceId($r['id']), $r['storage_id'], $r['storage_key'], $r['object_version'], $r['staging_id'], $member->get('resourceClass'));
     }
 
+    /** @return array<string, mixed> */
     private function resource(D\ResourceId $id): array
     {
         $r = $this->db->row('SELECT * FROM '.$this->db->table('resource_ledger').' WHERE tenant_id=? AND id=? FOR UPDATE', [$this->tenant->value, $id->value]);
@@ -55,6 +61,7 @@ final readonly class PdoDeletionStore implements DeletionStore
         return $r;
     }
 
+    /** @param array<string, mixed> $a */
     private function exact(array $a, D\DeletionTarget $target): void
     {
         if ($a['task_id'] !== $target->taskId->value || $a['resource_id'] !== $target->resourceId->value
@@ -62,6 +69,7 @@ final readonly class PdoDeletionStore implements DeletionStore
             || $a['staging_id'] !== $target->stagingId) { self::fail('deletion_attempt_mismatch'); }
     }
 
+    /** @param array<string, mixed> $a */
     private function receipt(array $a): D\DeletionReceipt
     {
         $provider = $a['provider_receipt_json'] === null ? null : json_decode($a['provider_receipt_json'], true, 8, JSON_THROW_ON_ERROR);

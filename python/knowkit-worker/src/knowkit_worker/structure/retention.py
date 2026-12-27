@@ -4,6 +4,24 @@ import re
 
 from ..protocol import Refusal, sha256
 
+_VERIFIED_TEXT_CACHE_LIMIT = 8
+_verified_text_cache: dict[tuple[str, str], tuple[str, bytes]] = {}
+
+
+def _verified_bytes(unit: dict, key: str) -> bytes:
+    cache_key = (unit[key], unit["textDigest"])
+    text = unit["text"]
+    cached = _verified_text_cache.get(cache_key)
+    if cached is not None and (cached[0] is text or cached[0] == text):
+        return cached[1]
+    raw = text.encode("utf-8")
+    if sha256(raw) != unit["textDigest"]:
+        raise Refusal("structure_text_mismatch")
+    if len(_verified_text_cache) >= _VERIFIED_TEXT_CACHE_LIMIT:
+        _verified_text_cache.pop(next(iter(_verified_text_cache)))
+    _verified_text_cache[cache_key] = (text, raw)
+    return raw
+
 
 def local_id(value: str) -> None:
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", value):
@@ -46,9 +64,9 @@ def text_for(ir: dict, span: dict, block_id: str) -> str:
         raise Refusal("structure_locator_mismatch")
     if "bbox" in span:
         check_region(span["bbox"])
-    raw = unit["text"].encode("utf-8")
+    raw = _verified_bytes(unit, key)
     lo, hi = span["byteStart"], span["byteEnd"]
-    if sha256(raw) != unit["textDigest"] or not 0 <= lo < hi <= len(raw):
+    if not 0 <= lo < hi <= len(raw):
         raise Refusal("structure_text_mismatch")
     try:
         raw[:lo].decode("utf-8")

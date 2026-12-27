@@ -134,6 +134,7 @@ final readonly class PdoNavigationStore implements NavigationStore
         return $current;
     }
 
+    /** @return array<string, mixed> */
     private function requireRevision(D\Scope $scope, D\DocumentRevisionRef $revision): array
     {
         $sql = sprintf(self::REVISION_SQL, $this->db->table('document_revisions'),

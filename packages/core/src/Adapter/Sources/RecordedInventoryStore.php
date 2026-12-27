@@ -145,7 +145,11 @@ final class RecordedInventoryStore implements InventoryStore
         return $snapshot;
     }
 
-    /** Metadata only; check current authorization and deny markers even on an old snapshot. @return list<D\CrawlItem> */
+    /**
+     * Metadata only; check current authorization and deny markers even on an old snapshot.
+     *
+     * @return list<D\CrawlItem>
+     */
     public function readable(D\Scope $scope): array
     {
         ($this->authorize)($scope, D\Operation::Disclose);

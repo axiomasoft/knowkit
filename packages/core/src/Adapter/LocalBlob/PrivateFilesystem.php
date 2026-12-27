@@ -11,6 +11,7 @@ use KnowKit\Domain\{BlobRef, DomainFailure, Outcome};
 final readonly class PrivateFilesystem
 {
     public string $root;
+    private int $rootUid;
     private \Closure $sync;
 
     public function __construct(string $root, ?\Closure $sync = null)
@@ -20,6 +21,7 @@ final readonly class PrivateFilesystem
             throw new \InvalidArgumentException('Absolute private root required');
         }
         $path = '';
+        $rootStat = null;
         foreach (explode('/', substr($root, 1)) as $part) {
             if ($part === '' || $part === '.' || $part === '..') {
                 throw new \InvalidArgumentException('Canonical root required');
@@ -30,8 +32,10 @@ final readonly class PrivateFilesystem
             if ($stat === false || ($stat['mode'] & 0170000) !== 0040000) {
                 throw new DomainFailure(Outcome::Denied, 'unsafe_blob_path');
             }
+            $rootStat = $stat;
         }
         $this->root = $root;
+        $this->rootUid = (int) $rootStat['uid'];
         $this->sync = $sync ?? static fn(mixed $handle, string $kind): bool => @fsync($handle);
         $this->directory('');
     }
@@ -60,7 +64,7 @@ final readonly class PrivateFilesystem
     public function directory(string $relative, bool $create = false): string
     {
         $path = $this->root;
-        $owner = @fileowner($this->root);
+        $owner = $this->rootUid;
         foreach (array_merge([''], $this->parts($relative)) as $part) {
             if ($part !== '') {
                 $parent = $path;
@@ -158,13 +162,49 @@ final readonly class PrivateFilesystem
         }
     }
 
+    /** @return resource */
+    public function openReadWrite(string $relative): mixed
+    {
+        $this->parent($relative, false);
+        $path = $this->path($relative);
+        clearstatcache(true, $path);
+        $s = @lstat($path);
+        if ($s === false) {
+            throw new DomainFailure(Outcome::Incompatible, 'blob_missing');
+        }
+        $this->safeFile($s);
+        $mask = umask(0077);
+        try {
+            $h = @fopen($path, 'r+b');
+        } finally {
+            umask($mask);
+        }
+        if ($h === false) {
+            throw new DomainFailure(Outcome::Unavailable, 'blob_io_failed');
+        }
+        try {
+            clearstatcache(true, $path);
+            $after = @lstat($path);
+            $opened = fstat($h);
+            if ($after === false || $opened === false || $after['ino'] !== $opened['ino'] || $after['dev'] !== $opened['dev']) {
+                throw new DomainFailure(Outcome::Denied, 'unsafe_blob_path');
+            }
+            $this->safeFile($after);
+            return $h;
+        } catch (\Throwable $e) {
+            fclose($h);
+            throw $e;
+        }
+    }
+
+    /** @param array<int|string, mixed> $s */
     private function safeFile(array $s): void
     {
         if (
             ($s['mode'] & 0170000) !== 0100000
             || $s['nlink'] !== 1
             || ($s['mode'] & 0077) !== 0
-            || $s['uid'] !== fileowner($this->root)
+            || $s['uid'] !== $this->rootUid
         ) {
             throw new DomainFailure(Outcome::Denied, 'unsafe_blob_path');
         }
@@ -274,7 +314,7 @@ final readonly class PrivateFilesystem
         } elseif ($b === false) {
             $h = $this->open($staging);
             try {
-                $this->verify($h, $ref, $maxBytes);
+                VerifiedStream::verifyHandle($h, $this, $ref, $maxBytes);
                 $this->syncFile($h);
             } finally {
                 fclose($h);
@@ -283,13 +323,13 @@ final readonly class PrivateFilesystem
         } elseif ($a !== false) {
             $h = $this->open($canonical);
             try {
-                $this->verify($h, $ref, $maxBytes);
+                VerifiedStream::verifyHandle($h, $this, $ref, $maxBytes);
             } finally {
                 fclose($h);
             }
             $h = $this->open($staging);
             try {
-                $this->verify($h, $ref, $maxBytes);
+                VerifiedStream::verifyHandle($h, $this, $ref, $maxBytes);
             } finally {
                 fclose($h);
             }
@@ -300,7 +340,7 @@ final readonly class PrivateFilesystem
         }
         $h = $this->open($canonical);
         try {
-            $this->verify($h, $ref, $maxBytes);
+            VerifiedStream::verifyHandle($h, $this, $ref, $maxBytes);
             $this->syncFile($h);
         } finally {
             fclose($h);

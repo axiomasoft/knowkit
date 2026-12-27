@@ -12,6 +12,8 @@ final readonly class VectorPayload
     public string $literal;
     public string $digest;
     public int $dimensions;
+    /** @var list<float> */
+    public array $values;
 
     public function __construct(D\Vector $vector)
     {
@@ -34,6 +36,7 @@ final readonly class VectorPayload
         $bytes = pack('G*', ...$values);
         // Conversion must also preserve the space's normalization invariant.
         new D\Vector($values, $vector->space);
+        $this->values = $values;
         $this->literal = json_encode($values, JSON_THROW_ON_ERROR);
         $this->digest = hash('sha256', "knowkit:pgvector-float32:v1\0" . $bytes);
         $this->dimensions = count($values);

@@ -33,6 +33,55 @@ final readonly class ResolvedLayerStack
         ValueGuard::objects($effectiveDenySelectors, LocalId::class, 1024);
     }
 
+    public static function fromWire(JsonObject $wire): self
+    {
+        $nodes = array_map(
+            static fn(JsonObject $node): LayerNode => LayerNode::fromWire($node),
+            $wire->objectList('nodes'),
+        );
+        $owners = [];
+        foreach ($wire->object('lockedKeyOwners')->members() as $key => $owner) {
+            if (!$owner instanceof JsonObject) {
+                throw new \InvalidArgumentException('Invalid lockedKeyOwners entry');
+            }
+            $owners[(string) $key] = [
+                'layerId' => new LayerId($owner->string('layerId')),
+                'valueDigest' => new Sha256($owner->string('valueDigest')),
+            ];
+        }
+        $denies = array_map(
+            static fn(string $id): LocalId => new LocalId($id),
+            $wire->stringList('effectiveDenySelectors'),
+        );
+
+        $stack = new self(
+            new TenantId($wire->string('tenantId')),
+            new Ulid($wire->string('stackId')),
+            $nodes,
+            $owners,
+            $denies,
+            new Fingerprint($wire->string('staticPrefixDigest')),
+            new Fingerprint($wire->string('sessionPrefixDigest')),
+            new Fingerprint($wire->string('stackDigest')),
+        );
+        $expectedDigest = \KnowKit\Domain\Contract\HashDomain::LayerStack->digest(
+            self::wireWithoutStackDigest(
+                $stack->tenantId,
+                $stack->stackId,
+                $stack->nodes,
+                $stack->lockedKeyOwners,
+                $stack->effectiveDenySelectors,
+                $stack->staticPrefixDigest,
+                $stack->sessionPrefixDigest,
+            ),
+        );
+        if (!hash_equals($expectedDigest, $stack->stackDigest->value)) {
+            throw new \KnowKit\Domain\DomainFailure(\KnowKit\Domain\Outcome::Incompatible, 'digest_mismatch');
+        }
+
+        return $stack;
+    }
+
     public function toWire(): JsonObject
     {
         return self::wireWithoutStackDigest(

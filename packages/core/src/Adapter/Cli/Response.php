@@ -15,6 +15,7 @@ final readonly class Response
         public int $exit,
     ) {}
 
+    /** @param D\Result<object> $result */
     public static function result(D\Result $result, ?JsonObject $data = null): self
     {
         $exit = match ($result->outcome) {

@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 namespace KnowKit\Application\Runtime;
 
-use KnowKit\Domain\{ActorId, Decimal, DomainFailure, InstanceId, KbId, Outcome, Scope, Sha256, TenantId};
+use KnowKit\Domain\{ActorId, Decimal, DomainFailure, InstanceId, KbId, Outcome, Scope, Sha256, TenantId, Ulid};
 use KnowKit\Domain\Contract\{HashDomain, JsonObject};
 
 /** Deterministic single-tenant local scope factory for IsolationPreset::SingleLocal. */
@@ -69,22 +69,11 @@ final readonly class SingleLocalScopeFactory
 
     private function deterministicUlid(string $kind): string
     {
-        $hex = substr(HashDomain::ScopeBinding->digest(new JsonObject([
+        return Ulid::fromHashDomain(HashDomain::ScopeBinding, new JsonObject([
             'preset' => 'single_local',
             'kind' => $kind,
             'instanceId' => $this->instanceId->value,
             'kbName' => $this->kbName,
-        ])), 0, 32);
-        $bits = '00';
-        foreach (str_split($hex) as $digit) {
-            $bits .= str_pad(decbin((int) hexdec($digit)), 4, '0', STR_PAD_LEFT);
-        }
-        $alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
-        $id = '';
-        foreach (str_split($bits, 5) as $part) {
-            $id .= $alphabet[(int) bindec($part)];
-        }
-
-        return $id;
+        ]))->value;
     }
 }

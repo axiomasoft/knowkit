@@ -34,10 +34,18 @@ final readonly class GroundingEvidence
             || $set->checkedAt() === null) {
             throw new D\DomainFailure(D\Outcome::Denied, 'scope_mismatch');
         }
+        $selectedByKey = [];
+        foreach ($this->selection->candidateRefs() as $ref) {
+            $src = $ref->revisionRef->sourceRef;
+            $key = $src->tenantId->value . '|' . $src->sourceId->value . '|' . $src->sourceVersionId->value
+                . '|' . $src->sourceDigest->value . '|' . $ref->revisionRef->documentRevisionId->value
+                . '|' . $ref->revisionRef->irDigest->value . '|' . $ref->chunkDigest->value;
+            $selectedByKey[$key] = $ref;
+        }
         $fragments = [];
         foreach ($wire->get('fragments') as $fragment) {
             $citation = new D\CitationRef($fragment->get('citation'), $validator);
-            $this->requireSelected($citation);
+            $this->requireSelected($citation, $selectedByKey);
             $fragments[] = new GroundingFragment($citation, $fragment->get('text'), $fragment->get('joiner'), $fragment->get('provenanceKind'));
         }
         $this->fragments = $fragments;
@@ -64,17 +72,17 @@ final readonly class GroundingEvidence
         return implode('', array_map(static fn (GroundingFragment $fragment): string => $fragment->text, $this->fragments));
     }
 
-    private function requireSelected(D\CitationRef $citation): void
+    /** @param array<string, D\ChunkRef> $selectedByKey */
+    private function requireSelected(D\CitationRef $citation, array $selectedByKey): void
     {
-        foreach ($this->selection->candidateRefs() as $ref) {
-            try {
-                $citation->requireChunk($ref);
-
-                return;
-            } catch (D\DomainFailure) {
-                // No citation may introduce an unselected source/version/revision/digest.
-            }
+        $w = $citation->toWire();
+        $key = $w->get('tenantId') . '|' . $w->get('sourceId') . '|' . $w->get('sourceVersionId')
+            . '|' . $w->get('sourceDigest') . '|' . $w->get('documentRevisionId')
+            . '|' . $w->get('irDigest') . '|' . $w->get('contentDigest');
+        $ref = $selectedByKey[$key] ?? null;
+        if ($ref === null) {
+            throw new D\DomainFailure(D\Outcome::Incompatible, 'evidence_selection_mismatch');
         }
-        throw new D\DomainFailure(D\Outcome::Incompatible, 'evidence_selection_mismatch');
+        $citation->requireChunk($ref);
     }
 }

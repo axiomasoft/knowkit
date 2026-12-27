@@ -9,8 +9,8 @@ use KnowKit\Domain\Contract\{HashDomain, Jcs, JsonObject};
 final readonly class ManifestCandidate
 {
     public D\Fingerprint $digest;
-    /** @var array<string, string> Canonical chunk-ref wire, keyed by chunk id. */
-    private array $chunkWires;
+    /** @var array<string, D\ChunkRef> Exact chunk refs keyed by chunk id. */
+    private array $chunkRefs;
 
     /**
      * @param list<D\ChunkingResult> $sets
@@ -18,19 +18,26 @@ final readonly class ManifestCandidate
      */
     public function __construct(public D\IndexManifest $manifest, public array $sets, public array $resources)
     {
-        $wire = $manifest->toWire(); $members = []; $chunks = [];
+        $wire = $manifest->toWire();
+        $members = [];
+        $chunks = [];
+        $profile = $wire->get('profile');
+        $profileParserWire = Jcs::canonicalize($profile->get('parserSignature'));
+        $profileChunkerWire = Jcs::canonicalize($profile->get('chunkerSignature'));
         foreach ($sets as $result) {
-            $set = $result->chunkSet; $r = $set->revisionRef; $s = $r->sourceRef;
+            $set = $result->chunkSet;
+            $r = $set->revisionRef;
+            $s = $r->sourceRef;
             if ($s->tenantId->value !== $wire->get('tenantId')) { self::fail('scope_mismatch', D\Outcome::Denied); }
-            $profile = $wire->get('profile');
             $sidecar = $result->manifest();
             $chunkerWire = Jcs::canonicalize($set->chunkerSignature->toWire());
+            $expectedSidecarDigest = hash('sha256', HashDomain::ChunkSetManifest->value . "\x00" . $result->canonicalManifest());
             if ($sidecar->get('chunkSetId') !== $set->chunkSetId->value
                 || Jcs::canonicalize($sidecar->get('revisionRef')) !== Jcs::canonicalize($r->toWire())
                 || Jcs::canonicalize($sidecar->get('chunkerSignature')) !== $chunkerWire
-                || Jcs::canonicalize($r->parserSignature->toWire()) !== Jcs::canonicalize($profile->get('parserSignature'))
-                || $chunkerWire !== Jcs::canonicalize($profile->get('chunkerSignature'))
-                || HashDomain::ChunkSetManifest->digest($sidecar) !== $result->manifestDigest->value) { self::fail(); }
+                || Jcs::canonicalize($r->parserSignature->toWire()) !== $profileParserWire
+                || $chunkerWire !== $profileChunkerWire
+                || $expectedSidecarDigest !== $result->manifestDigest->value) { self::fail(); }
             $entries = $sidecar->get('chunks');
             if (!is_array($entries) || count($entries) !== count($set->chunks)) { self::fail(); }
             // First matching entry wins, same as ChunkingResult::metadata(), without cloning per chunk.
@@ -50,7 +57,7 @@ final readonly class ManifestCandidate
                 if ($entry->get('chunkDigest') !== $chunk->ref->chunkDigest->value || $entry->get('byteLength') !== strlen($chunk->text())
                     || $sidecar->get('documentId') !== $chunk->documentId->value
                     || Jcs::canonicalize($entry->get('spans')) !== Jcs::canonicalize($spans)) { self::fail(); }
-                $chunks[$id] = Jcs::canonicalize($chunk->ref->toWire());
+                $chunks[$id] = $chunk->ref;
             }
             $members[] = new JsonObject(['sourceId'=>$s->sourceId->value, 'sourceVersionId'=>$s->sourceVersionId->value,
                 'sourceDigest'=>$s->sourceDigest->value, 'documentRevisionId'=>$r->documentRevisionId->value, 'irDigest'=>$r->irDigest->value,
@@ -59,8 +66,8 @@ final readonly class ManifestCandidate
         usort($members, self::compareMembers(...));
         if (Jcs::canonicalize($members) !== Jcs::canonicalize($wire->get('members'))
             || Jcs::canonicalize($resources) !== Jcs::canonicalize($wire->get('resources'))) { self::fail(); }
-        $this->digest = new D\Fingerprint(HashDomain::IndexManifest->digest($wire));
-        $this->chunkWires = $chunks;
+        $this->digest = new D\Fingerprint(hash('sha256', HashDomain::IndexManifest->value . "\x00" . $manifest->canonical()));
+        $this->chunkRefs = $chunks;
     }
     public static function compareMembers(JsonObject $a, JsonObject $b): int
     {
@@ -72,8 +79,8 @@ final readonly class ManifestCandidate
     /** Backend identities must match every immutable coordinate; text is never accepted here. */
     public function assertCandidate(D\ChunkRef $ref): void
     {
-        $expected = $this->chunkWires[$ref->chunkId->value] ?? null;
-        if ($expected !== null && $expected === Jcs::canonicalize($ref->toWire())) { return; }
+        $expected = $this->chunkRefs[$ref->chunkId->value] ?? null;
+        if ($expected !== null && $expected->equals($ref)) { return; }
         self::fail('candidate_not_in_manifest');
     }
     private static function fail(string $code = 'manifest_mismatch', D\Outcome $outcome = D\Outcome::Incompatible): never

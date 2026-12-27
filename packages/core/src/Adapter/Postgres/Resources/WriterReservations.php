@@ -11,6 +11,7 @@ final readonly class WriterReservations
 {
     public function __construct(private Connection $db) {}
 
+    /** @return array<string, mixed> */
     public function requireExact(BlobWriteReservation $r): array
     {
         $w = $this->db->row(

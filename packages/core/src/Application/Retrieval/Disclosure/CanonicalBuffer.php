@@ -5,13 +5,13 @@ declare(strict_types=1);
 namespace KnowKit\Application\Retrieval\Disclosure;
 
 use KnowKit\Application\Chunking\CanonicalMap;
+use KnowKit\Application\Resources\BoundedStreamReader;
 use KnowKit\Application\Retrieval\Pruning\SubspanProjector;
 use KnowKit\Domain as D;
 use KnowKit\Domain\Artifacts\DerivedArtifactRef;
 use KnowKit\Domain\Contract\JsonObject;
 use KnowKit\Domain\Layers\DisclosureMode;
 use KnowKit\Domain\Layers\ResolutionTier;
-use KnowKit\Domain\Pruning\AtomicByteRange;
 use KnowKit\Domain\Pruning\PrunableUnit;
 use KnowKit\Domain\Pruning\PrunedSelection;
 use KnowKit\Domain\Pruning\PruningPolicy;
@@ -27,6 +27,9 @@ use KnowKit\Port\Tokenizer;
 final readonly class CanonicalBuffer
 {
     private const MAX_PRELOAD_BYTES = 8388608;
+    private const MAX_DERIVED_ARTIFACT_BYTES = 262144;
+
+    private DisclosureBudgetGuard $budget;
 
     public function __construct(
         private SelectionCatalog $catalog,
@@ -36,7 +39,10 @@ final readonly class CanonicalBuffer
         private ?ResolutionStore $resolutions = null,
         private ?BlobStore $blobs = null,
         private ?ContextPruner $pruner = null,
-    ) {}
+        private ?SubspanProjector $projector = null,
+    ) {
+        $this->budget = new DisclosureBudgetGuard($tokenizer);
+    }
 
     public function preload(
         D\SelectionRecord $record,
@@ -58,11 +64,14 @@ final readonly class CanonicalBuffer
             return $this->preloadDerived($record, $inventory, $refs, $tier);
         }
 
-        $documents = $fragments = $maps = [];
+        $documents = $maps = [];
         $remaining = self::MAX_PRELOAD_BYTES;
         $bytes = 0;
         $units = [];
         $sets = $this->sets($inventory);
+        $willPrune = $request->pruningPolicy() !== null && $this->pruner !== null;
+        $fragments = [];
+
         foreach ($refs as $ref) {
             $key = $ref->revisionRef->irDigest->value;
             if (!isset($documents[$key])) {
@@ -82,10 +91,19 @@ final readonly class CanonicalBuffer
                 throw new D\DomainFailure(D\Outcome::Incompatible, 'canonical_preload_limit');
             }
             $units[] = $unit;
-            $fragments[] = $this->fragment($unit->chunk, $sets, $documents[$key], $maps);
+            if ($willPrune) {
+                // Keep manifest and canonical span integrity checks active before external pruner egress.
+                $result = $sets[$ref->chunkSetId->value]
+                    ?? throw new D\DomainFailure(D\Outcome::Incompatible, 'candidate_not_in_manifest');
+                $meta = $result->metadata($ref->chunkId->value);
+                $map = $this->canonicalMap($unit->chunk, $documents[$key], $maps);
+                $map->assembler->assertChunk($unit->chunk, $meta->get('joiner'));
+            } else {
+                $fragments[] = $this->fragment($unit->chunk, $sets, $documents[$key], $maps);
+            }
             $bytes += strlen($unit->chunk->text());
         }
-        $this->requireLimits($units, $record->query->limits);
+        $this->budget->enforce($units, $record->query->limits);
 
         $policyWire = $request->pruningPolicy();
         if ($policyWire !== null && $this->pruner !== null) {
@@ -111,15 +129,18 @@ final readonly class CanonicalBuffer
         array &$maps,
         PruningPolicy $policy,
     ): D\DisclosureBuffer {
+        /** @var array<string, AtomicBlockIndex> $atomicIndexes */
+        $atomicIndexes = [];
         $prunableUnits = [];
         $atomMap = [];
         foreach ($units as $index => $unit) {
             $chunk = $unit->chunk;
-            $doc = $documents[$chunk->ref->revisionRef->irDigest->value];
+            $docKey = $chunk->ref->revisionRef->irDigest->value;
+            $doc = $documents[$docKey];
             $result = $sets[$chunk->ref->chunkSetId->value];
             $meta = $result->metadata($chunk->ref->chunkId->value);
-            $map = $this->canonicalMap($chunk, $doc, $maps);
-            $atoms = $this->atomicRangesForChunk($chunk, $doc, $map, $meta->get('joiner'));
+            $atomicIndex = $atomicIndexes[$docKey] ??= AtomicBlockIndex::fromDocument($doc);
+            $atoms = $atomicIndex->rangesForChunk($chunk, $meta->get('joiner'));
             $atomMap[$index] = $atoms;
             $prunableUnits[] = new PrunableUnit($chunk, $atoms);
         }
@@ -129,7 +150,7 @@ final readonly class CanonicalBuffer
             throw new D\DomainFailure(D\Outcome::Incompatible, 'invalid_pruned_subspan');
         }
 
-        $projector = new SubspanProjector();
+        $projector = $this->projector ?? new SubspanProjector();
         $fragments = [];
         $bytes = 0;
         foreach ($units as $index => $unit) {
@@ -182,74 +203,6 @@ final readonly class CanonicalBuffer
     }
 
     /**
-     * @return list<AtomicByteRange>
-     */
-    private function atomicRangesForChunk(
-        D\Chunk $chunk,
-        D\IrDocument $document,
-        CanonicalMap $map,
-        ?string $chunkJoiner,
-    ): array {
-        $atomicBlocks = [];
-        foreach ($document->toWire()->get('blocks') as $block) {
-            if (!$block instanceof JsonObject) {
-                continue;
-            }
-            $kind = (string) $block->get('kind');
-            $isAtomic = in_array($kind, ['formula', 'code', 'table'], true);
-            if (!$isAtomic && $block->has('metadata')) {
-                $meta = $block->get('metadata');
-                if ($meta instanceof JsonObject && $meta->has('atomic') && $meta->get('atomic') === true) {
-                    $isAtomic = true;
-                    $kind = 'atomic';
-                }
-            }
-            if ($isAtomic) {
-                $atomicBlocks[] = ['kind' => $kind, 'spans' => $block->get('spans')];
-            }
-        }
-        if ($atomicBlocks === []) {
-            return [];
-        }
-
-        $ranges = [];
-        $offset = 0;
-        $joinerLen = $chunkJoiner === null ? 0 : strlen($chunkJoiner);
-        foreach ($chunk->spans as $spanIndex => $span) {
-            $wire = $span->locator->toWire();
-            $unitKeyName = $wire->get('kind') === 'page' ? 'pageId' : 'segmentId';
-            $unitId = $wire->get($unitKeyName);
-            $spanStart = (int) $wire->get('byteStart');
-            $spanEnd = (int) $wire->get('byteEnd');
-            $partLen = strlen($map->assembler->assemble([$span], null));
-
-            foreach ($atomicBlocks as $block) {
-                foreach ($block['spans'] as $bSpan) {
-                    if (!$bSpan instanceof JsonObject) {
-                        continue;
-                    }
-                    if ($bSpan->get('kind') !== $wire->get('kind') || $bSpan->get($unitKeyName) !== $unitId) {
-                        continue;
-                    }
-                    $ovStart = max($spanStart, (int) $bSpan->get('byteStart'));
-                    $ovEnd = min($spanEnd, (int) $bSpan->get('byteEnd'));
-                    if ($ovStart < $ovEnd) {
-                        $ranges[] = new AtomicByteRange(
-                            $offset + ($ovStart - $spanStart),
-                            $offset + ($ovEnd - $spanStart),
-                            $block['kind'],
-                        );
-                    }
-                }
-            }
-
-            $offset += $partLen + ($spanIndex < count($chunk->spans) - 1 ? $joinerLen : 0);
-        }
-
-        return $ranges;
-    }
-
-    /**
      * @param list<D\ChunkRef> $refs
      */
     private function preloadDerived(
@@ -286,7 +239,7 @@ final readonly class CanonicalBuffer
                 if ($artifact->tier !== $tier) {
                     throw new D\DomainFailure(D\Outcome::Incompatible, 'immutable_conflict');
                 }
-                if ($artifact->byteLength < 1 || $artifact->byteLength > $remaining || $artifact->byteLength > 262144) {
+                if ($artifact->byteLength < 1 || $artifact->byteLength > $remaining || $artifact->byteLength > self::MAX_DERIVED_ARTIFACT_BYTES) {
                     throw new D\DomainFailure(D\Outcome::Incompatible, 'canonical_preload_limit');
                 }
                 $blobBytes = $this->readVerifiedArtifact($artifact, $tenantId, $revisionRef->sourceRef->sourceId);
@@ -304,7 +257,7 @@ final readonly class CanonicalBuffer
             $bytes += strlen($artifactText);
         }
 
-        $this->requireDerivedLimits($units, $texts, $record->query->limits);
+        $this->budget->enforce($units, $record->query->limits, $texts);
 
         return new D\DisclosureBuffer($fragments, $refs, $bytes);
     }
@@ -333,29 +286,8 @@ final readonly class CanonicalBuffer
 
         $stream = $this->blobs?->open($blobRef)
             ?? throw new D\DomainFailure(D\Outcome::Incompatible, 'resolution_unavailable');
-        $bytes = '';
-        $expectedLength = $artifact->byteLength;
-        try {
-            while (true) {
-                $part = $stream->read(min(65536, $expectedLength - strlen($bytes) + 1));
-                $ended = $stream->eof();
-                $bytes .= $part;
-                if (strlen($bytes) > $expectedLength || ($part === '' && !$ended)) {
-                    throw new D\DomainFailure(D\Outcome::Incompatible, 'digest_mismatch');
-                }
-                if ($ended) {
-                    break;
-                }
-            }
-        } finally {
-            $stream->close();
-        }
 
-        if (strlen($bytes) !== $expectedLength || !hash_equals($artifact->blobDigest->value, hash('sha256', $bytes))) {
-            throw new D\DomainFailure(D\Outcome::Incompatible, 'digest_mismatch');
-        }
-
-        return $bytes;
+        return BoundedStreamReader::readExact($stream, $artifact->byteLength, $artifact->blobDigest->value);
     }
 
     /**
@@ -383,8 +315,8 @@ final readonly class CanonicalBuffer
             : array_map(static fn (D\Span $span): D\TextLocator => $span->locator, $chunk->spans);
         $supportingRefs = [];
         foreach ($locators as $locator) {
-            $blockId = $locator->toWire()->get('blockId');
-            if (is_string($blockId) && $blockId !== '') {
+            $blockId = $locator->blockId->value;
+            if ($blockId !== '') {
                 $supportingRefs[$blockId] = true;
             }
         }
@@ -425,48 +357,6 @@ final readonly class CanonicalBuffer
     }
 
     /**
-     * @param list<D\SelectionUnit> $units
-     * @param list<string> $texts
-     */
-    private function requireDerivedLimits(array $units, array $texts, D\SelectionLimits $limits): void
-    {
-        $bytes = $tokens = 0;
-        $assets = [];
-        if (count($units) > $limits->maxFragments) {
-            throw new D\DomainFailure(D\Outcome::Incompatible, 'limit_exceeded');
-        }
-        $checkedTokenizer = false;
-        foreach ($units as $index => $unit) {
-            $text = $texts[$index];
-            $size = strlen($text);
-            $bytes += $size;
-            foreach ($unit->assetKeys as $key) {
-                $assets[$key] = true;
-            }
-            if ($size > $limits->maxBytesPerFragment || $bytes > $limits->maxBytes || count($assets) > $limits->maxAssets) {
-                throw new D\DomainFailure(D\Outcome::Incompatible, 'limit_exceeded');
-            }
-            if ($limits->maxTokens !== null) {
-                if ($this->tokenizer === null || $limits->tokenizer === null) {
-                    throw new D\DomainFailure(D\Outcome::Incompatible, 'tokenizer_required');
-                }
-                if (!$checkedTokenizer) {
-                    $this->tokenizer->capabilities()->requireExact($limits->tokenizer);
-                    $checkedTokenizer = true;
-                }
-                $count = $this->tokenizer->count($text, $limits->tokenizer);
-                if ($count < 0) {
-                    throw new D\DomainFailure(D\Outcome::Incompatible, 'adapter_contract_violation');
-                }
-                if ($count > $limits->maxTokens - $tokens) {
-                    throw new D\DomainFailure(D\Outcome::Incompatible, 'limit_exceeded');
-                }
-                $tokens += $count;
-            }
-        }
-    }
-
-    /**
      * @param array<string, D\ChunkingResult> $sets
      * @param array<string, CanonicalMap> $maps
      */
@@ -476,13 +366,7 @@ final readonly class CanonicalBuffer
         $result = $sets[$ref->chunkSetId->value] ?? throw new D\DomainFailure(D\Outcome::Incompatible, 'candidate_not_in_manifest');
         $meta = $result->metadata($ref->chunkId->value);
         $source = $ref->revisionRef->sourceRef;
-        $parser = $ref->revisionRef->parserSignature;
-        $mapKey = implode("\0", [
-            $source->tenantId->value, $source->sourceId->value, $source->sourceVersionId->value, $source->sourceDigest->value,
-            $ref->revisionRef->documentRevisionId->value, $ref->revisionRef->irDigest->value,
-            $parser->name, $parser->version, $parser->profileDigest->value, $chunk->documentId->value,
-        ]);
-        $map = $maps[$mapKey] ??= new CanonicalMap($document, $ref->revisionRef, $chunk->documentId);
+        $map = $this->canonicalMap($chunk, $document, $maps);
         $map->assembler->assertChunk($chunk, $meta->get('joiner'));
         $citation = new JsonObject([
             'citationId' => $this->ids->next()->value,
@@ -515,44 +399,5 @@ final readonly class CanonicalBuffer
         }
 
         return $sets;
-    }
-
-    /** @param list<D\SelectionUnit> $units */
-    private function requireLimits(array $units, D\SelectionLimits $limits): void
-    {
-        $bytes = $tokens = 0;
-        $assets = [];
-        if (count($units) > $limits->maxFragments) {
-            throw new D\DomainFailure(D\Outcome::Incompatible, 'limit_exceeded');
-        }
-        $checkedTokenizer = false;
-        foreach ($units as $unit) {
-            $text = $unit->budgetText();
-            $size = strlen($text);
-            $bytes += $size;
-            foreach ($unit->assetKeys as $key) {
-                $assets[$key] = true;
-            }
-            if ($size > $limits->maxBytesPerFragment || $bytes > $limits->maxBytes || count($assets) > $limits->maxAssets) {
-                throw new D\DomainFailure(D\Outcome::Incompatible, 'limit_exceeded');
-            }
-            if ($limits->maxTokens !== null) {
-                if ($this->tokenizer === null || $limits->tokenizer === null) {
-                    throw new D\DomainFailure(D\Outcome::Incompatible, 'tokenizer_required');
-                }
-                if (!$checkedTokenizer) {
-                    $this->tokenizer->capabilities()->requireExact($limits->tokenizer);
-                    $checkedTokenizer = true;
-                }
-                $count = $this->tokenizer->count($text, $limits->tokenizer);
-                if ($count < 0) {
-                    throw new D\DomainFailure(D\Outcome::Incompatible, 'adapter_contract_violation');
-                }
-                if ($count > $limits->maxTokens - $tokens) {
-                    throw new D\DomainFailure(D\Outcome::Incompatible, 'limit_exceeded');
-                }
-                $tokens += $count;
-            }
-        }
     }
 }

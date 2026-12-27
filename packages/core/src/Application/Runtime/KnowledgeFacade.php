@@ -9,10 +9,10 @@ use KnowKit\Application\Retrieval\Disclosure\Disclosures;
 use KnowKit\Application\Retrieval\Queries\Normalizer;
 use KnowKit\Application\Retrieval\Selection\Selections;
 use KnowKit\Application\SourceNavigation;
-use KnowKit\Domain\{DisclosureOutcome, DisclosureRequest, DocumentRevisionRef, DomainFailure, EffectiveProfile, IdempotencyKey, LockMode, Outcome, ProfileId, PublishReceipt, Query, QueryBinding, Result, Revocation, Scope, Selection, SelectionLimits, SelectionToken, SnapshotRef, SnapshotSelector, SourceId, SourceVersionId, Ulid};
+use KnowKit\Domain\{DisclosureOutcome, DisclosureRequest, DocumentRevisionRef, DomainFailure, EffectiveProfile, GenerationId, IdempotencyKey, LockMode, Outcome, ProfileId, PublicationSnapshot, PublishReceipt, Query, QueryBinding, Result, Revocation, Scope, Selection, SelectionLimits, SelectionToken, SnapshotRef, SnapshotSelector, SourceId, SourceVersionId, Ulid};
 use KnowKit\Domain\Contract\{ContractValidator, JsonObject};
 use KnowKit\Domain\Navigation\StructureOutline;
-use KnowKit\Port\{CatalogRepository, CatalogTransaction, IdGenerator};
+use KnowKit\Port\{CatalogRepository, CatalogTransaction, IdGenerator, QueryNormalizer};
 
 /**
  * Facade over real transactional use-cases (Ingestion/Publishing, Selection -> FreshDisclosure, SourceNavigation, Lifecycle).
@@ -20,12 +20,15 @@ use KnowKit\Port\{CatalogRepository, CatalogTransaction, IdGenerator};
  */
 final readonly class KnowledgeFacade
 {
+    private QueryNormalizer $normalizer;
+
     /**
      * @param Selections|\Closure(): Selections $selections
      * @param Disclosures|\Closure(): Disclosures $disclosures
      * @param \Closure(Scope, string, string, string, string): PublishReceipt $ingestAndPublish
      * @param \Closure(Scope): list<SourceVersionId> $eligibleVersions
      * @param \Closure(Scope): JsonObject $policyBinding
+     * @param (\Closure(PublicationSnapshot): GenerationId)|null $generationSelector
      */
     public function __construct(
         private HostIdentity $host,
@@ -42,7 +45,10 @@ final readonly class KnowledgeFacade
         private \Closure $ingestAndPublish,
         private \Closure $eligibleVersions,
         private \Closure $policyBinding,
+        ?QueryNormalizer $normalizer = null,
+        private ?\Closure $generationSelector = null,
     ) {
+        $this->normalizer = $normalizer ?? new Normalizer();
     }
 
     public function ingestText(
@@ -62,10 +68,24 @@ final readonly class KnowledgeFacade
     ): DisclosureOutcome {
         try {
             $context = AccessContext::fromHost($this->host);
+            return $this->searchAndDiscloseForContext($context, $scope, $query, $limits);
+        } catch (DomainFailure $failure) {
+            return new DisclosureOutcome(Result::failure($failure));
+        }
+    }
+
+    /** Multi-user/multi-tenant safe entrypoint accepting an explicit per-request AccessContext. */
+    public function searchAndDiscloseForContext(
+        AccessContext $context,
+        Scope $scope,
+        Query $query,
+        ?SelectionLimits $limits = null,
+    ): DisclosureOutcome {
+        try {
             if (!$scope->equals($context->scope())) {
                 throw new DomainFailure(Outcome::Denied, 'scope_mismatch');
             }
-            $snapshot = $this->transaction->run(function () use ($scope): ?\KnowKit\Domain\PublicationSnapshot {
+            $snapshot = $this->transaction->run(function () use ($scope): ?PublicationSnapshot {
                 $this->transaction->lockTenant($scope->tenantId, LockMode::Share);
                 $this->transaction->lockKb($scope->kbId, LockMode::Share);
 
@@ -79,16 +99,17 @@ final readonly class KnowledgeFacade
             if ($snapshot === null) {
                 throw new DomainFailure(Outcome::Unavailable, 'publication_unavailable');
             }
-            $bound = (new Normalizer())->bind(
+            $bound = $this->normalizer->bind(
                 $query,
                 $this->effectiveProfile,
                 $limits ?? SelectionLimits::profile('compact'),
             );
+            $generationId = $this->selectGeneration($snapshot);
             $retrieval = $this->selections()->retrieve(
                 $context,
                 $bound,
                 $snapshot->ref,
-                $snapshot->generationIds[0],
+                $generationId,
                 ($this->eligibleVersions)($scope),
                 ($this->policyBinding)($scope),
             );
@@ -130,6 +151,22 @@ final readonly class KnowledgeFacade
     ): DisclosureOutcome {
         try {
             $context = AccessContext::fromHost($this->host);
+            return $this->discloseTokenForContext($context, $scope, $token, $query, $snapshot, $request);
+        } catch (DomainFailure $failure) {
+            return new DisclosureOutcome(Result::failure($failure));
+        }
+    }
+
+    /** Multi-user/multi-tenant safe token disclosure accepting an explicit per-request AccessContext. */
+    public function discloseTokenForContext(
+        AccessContext $context,
+        Scope $scope,
+        SelectionToken $token,
+        QueryBinding $query,
+        SnapshotRef $snapshot,
+        DisclosureRequest $request,
+    ): DisclosureOutcome {
+        try {
             if (!$scope->equals($context->scope())
                 || !$scope->tenantId->equals($snapshot->tenantId)
                 || !$scope->kbId->equals($snapshot->kbId)) {
@@ -140,6 +177,15 @@ final readonly class KnowledgeFacade
         } catch (DomainFailure $failure) {
             return new DisclosureOutcome(Result::failure($failure));
         }
+    }
+
+    private function selectGeneration(PublicationSnapshot $snapshot): GenerationId
+    {
+        if ($this->generationSelector !== null) {
+            return ($this->generationSelector)($snapshot);
+        }
+        return $snapshot->generationIds[0]
+            ?? throw new DomainFailure(Outcome::Unavailable, 'publication_unavailable');
     }
 
     public function outline(

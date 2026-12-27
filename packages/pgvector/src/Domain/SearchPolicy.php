@@ -31,7 +31,10 @@ final readonly class SearchPolicy
         }
     }
 
-    /** @param list<string> $exact @param list<string> $ann */
+    /**
+     * @param list<string> $exact
+     * @param list<string> $ann
+     */
     public function recall(array $exact, array $ann): float
     {
         if ($exact === []) {

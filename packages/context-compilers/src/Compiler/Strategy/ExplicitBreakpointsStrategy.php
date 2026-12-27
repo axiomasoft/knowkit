@@ -7,6 +7,7 @@ use KnowKit\ContextCompilers\Compiler\PromptCacheCompiler;
 use KnowKit\ContextCompilers\Domain\CacheProfile;
 use KnowKit\ContextCompilers\Domain\CompiledBlock;
 use KnowKit\ContextCompilers\Domain\CompiledContextEnvelope;
+use KnowKit\Domain\Contract\Jcs;
 use KnowKit\Domain\Layers\ResolvedLayerStack;
 
 /** At most maxBreakpoints markers, in order: tools, system, static data, stable history. */
@@ -41,9 +42,28 @@ final readonly class ExplicitBreakpointsStrategy
         $stable = self::mark(array_slice($history, 0, $stableCount), $budget);
         $history = [...$stable, ...array_slice($history, $stableCount)];
 
-        $cached = $prefix;
-        foreach ($stable as $block) {
-            $cached += $block->tokenEstimate;
+        $cached = 0;
+        $toolsTokens = $base->canonicalTools !== []
+            ? intdiv(strlen(Jcs::canonicalize($base->canonicalTools)) + 3, 4)
+            : 0;
+        $lastStatic = $static !== [] ? $static[array_key_last($static)] : null;
+        $lastSystem = $system !== [] ? $system[array_key_last($system)] : null;
+        if ($lastStatic !== null && $lastStatic->cacheControlHint === 'ephemeral') {
+            $cached = $prefix;
+        } elseif ($lastSystem !== null && $lastSystem->cacheControlHint === 'ephemeral') {
+            $cached = $toolsTokens;
+            foreach ($system as $block) {
+                $cached += $block->tokenEstimate;
+            }
+        } elseif ($toolsTokens > 0) {
+            $cached = $toolsTokens;
+        }
+        $lastStable = $stable !== [] ? $stable[array_key_last($stable)] : null;
+        if ($lastStable !== null && $lastStable->cacheControlHint === 'ephemeral') {
+            $cached = $prefix;
+            foreach ($stable as $block) {
+                $cached += $block->tokenEstimate;
+            }
         }
 
         return PromptCacheCompiler::replace($base, [

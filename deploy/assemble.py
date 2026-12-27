@@ -67,7 +67,7 @@ def assemble(destination: Path) -> None:
     audit = subprocess.run(
         [os.environ.get("KNOWKIT_PHP") or "php", str(root / "tools/license-audit.php"),
          "--catalog", "deploy/licensing.v1.json"],
-        cwd=root, capture_output=True, check=True,
+        cwd=root, capture_output=True, check=True, timeout=60,
     )
     report = json.loads(audit.stdout)
     destination.mkdir(parents=True, mode=0o700)

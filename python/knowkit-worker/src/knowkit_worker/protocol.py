@@ -84,7 +84,8 @@ def _max_depth(text: str) -> int:
             depth += 1
             deepest = max(deepest, depth)
         elif char in "]}":
-            depth -= 1
+            if depth > 0:
+                depth -= 1
     return deepest
 
 
@@ -186,12 +187,14 @@ class Contracts:
         schemas = [decode(p.read_bytes()) for p in sorted(directory.glob("*.schema.json"))]
         self.schemas = {s["$id"]: s for s in schemas}
         self.registry = Registry().with_resources((s["$id"], Resource.from_contents(s)) for s in schemas)
+        self._validators = {s["$id"]: Draft202012Validator(s, registry=self.registry) for s in schemas}
 
     def validate(self, value: dict[str, Any], name: str) -> None:
-        schema = self.schemas[f"urn:knowkit:schema:{name}:1.0"]
+        schema_id = f"urn:knowkit:schema:{name}:1.0"
+        schema = self.schemas[schema_id]
         if value.get("schemaVersion") != schema["x-knowkit-schemaVersion"]:
             raise Refusal("unsupported_schema_version")
-        if not Draft202012Validator(schema, registry=self.registry).is_valid(value):
+        if not self._validators[schema_id].is_valid(value):
             raise Refusal("schema_mismatch")
 
 

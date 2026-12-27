@@ -43,8 +43,13 @@ final readonly class ChatomInvocationAuthorization implements InvocationAuthoriz
 
     public function assertCurrent(?A\DependencyManifest $dependencies = null): void
     {
+        $this->assertCurrentInternal($dependencies, verifyHistory: true);
+    }
+
+    private function assertCurrentInternal(?A\DependencyManifest $dependencies, bool $verifyHistory): void
+    {
         try {
-            if ($dependencies !== null) {
+            if ($dependencies !== null && $verifyHistory) {
                 $this->requireHistory($dependencies);
             }
             $this->audience->assertCurrent(
@@ -103,7 +108,7 @@ final readonly class ChatomInvocationAuthorization implements InvocationAuthoriz
                 throw new ConversationDenied();
             }
             $this->requireHistory($dependencies);
-            $this->assertCurrent($dependencies);
+            $this->assertCurrentInternal($dependencies, verifyHistory: false);
 
             return null;
         } catch (Throwable) {

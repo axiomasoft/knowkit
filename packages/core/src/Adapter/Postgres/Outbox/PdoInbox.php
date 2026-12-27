@@ -124,6 +124,10 @@ final readonly class PdoInbox implements EventInbox
         return strlen($a->value) <=> strlen($b->value) ?: strcmp($a->value, $b->value);
     }
 
+    /**
+     * @param list<string> $keys
+     * @return array<string, mixed>|null
+     */
     private function projectionRow(array $keys): ?array
     {
         return $this->db->row(

@@ -32,7 +32,7 @@ final readonly class PdoResolutionStore implements ResolutionStore
             $now = $this->clock->now()->value;
             $manifestJson = Jcs::canonicalize($manifest->toWire());
 
-            $this->db->execute(
+            $manifestResult = $this->db->execute(
                 'INSERT INTO ' . $this->db->table('resolution_manifests') .
                 ' (tenant_id, id, document_revision_id, processing_digest, manifest_json, manifest_digest, created_at)' .
                 ' VALUES (?, ?, ?, ?, ?::jsonb, ?, ?)' .
@@ -48,20 +48,22 @@ final readonly class PdoResolutionStore implements ResolutionStore
                 ],
             );
 
-            $stored = $this->db->row(
-                'SELECT id, manifest_digest FROM ' . $this->db->table('resolution_manifests') .
-                ' WHERE tenant_id = ? AND document_revision_id = ? AND processing_digest = ?',
-                [$tenantId->value, $revisionId->value, $manifest->processingDigest->value],
-            );
-            if ($stored === null
-                || $stored['id'] !== $manifest->manifestId->value
-                || $stored['manifest_digest'] !== $manifest->manifestDigest->value
-            ) {
-                throw new DomainFailure(Outcome::Incompatible, 'immutable_conflict');
+            if ($manifestResult->rowCount() !== 1) {
+                $stored = $this->db->row(
+                    'SELECT id, manifest_digest FROM ' . $this->db->table('resolution_manifests') .
+                    ' WHERE tenant_id = ? AND document_revision_id = ? AND processing_digest = ?',
+                    [$tenantId->value, $revisionId->value, $manifest->processingDigest->value],
+                );
+                if ($stored === null
+                    || $stored['id'] !== $manifest->manifestId->value
+                    || $stored['manifest_digest'] !== $manifest->manifestDigest->value
+                ) {
+                    throw new DomainFailure(Outcome::Incompatible, 'immutable_conflict');
+                }
             }
 
             foreach ($manifest->artifacts as $artifact) {
-                $this->db->execute(
+                $artResult = $this->db->execute(
                     'INSERT INTO ' . $this->db->table('resolution_artifacts') .
                     ' (tenant_id, id, manifest_id, document_revision_id, tier, blob_digest, byte_length, token_count, tokenizer_id, origin, provenance_kind, dependency_node_id, protected_atom_count, created_at)' .
                     ' VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)' .
@@ -84,20 +86,22 @@ final readonly class PdoResolutionStore implements ResolutionStore
                     ],
                 );
 
-                $storedArt = $this->db->row(
-                    'SELECT id, blob_digest, byte_length, token_count, dependency_node_id' .
-                    ' FROM ' . $this->db->table('resolution_artifacts') .
-                    ' WHERE tenant_id = ? AND manifest_id = ? AND tier = ?',
-                    [$tenantId->value, $manifest->manifestId->value, $artifact->tier->value],
-                );
-                if ($storedArt === null
-                    || $storedArt['id'] !== $artifact->artifactId->value
-                    || $storedArt['blob_digest'] !== $artifact->blobDigest->value
-                    || (int) $storedArt['byte_length'] !== $artifact->byteLength
-                    || (int) $storedArt['token_count'] !== $artifact->tokenCount
-                    || $storedArt['dependency_node_id'] !== $artifact->dependencyNodeId->value
-                ) {
-                    throw new DomainFailure(Outcome::Incompatible, 'immutable_conflict');
+                if ($artResult->rowCount() !== 1) {
+                    $storedArt = $this->db->row(
+                        'SELECT id, blob_digest, byte_length, token_count, dependency_node_id' .
+                        ' FROM ' . $this->db->table('resolution_artifacts') .
+                        ' WHERE tenant_id = ? AND manifest_id = ? AND tier = ?',
+                        [$tenantId->value, $manifest->manifestId->value, $artifact->tier->value],
+                    );
+                    if ($storedArt === null
+                        || $storedArt['id'] !== $artifact->artifactId->value
+                        || $storedArt['blob_digest'] !== $artifact->blobDigest->value
+                        || (int) $storedArt['byte_length'] !== $artifact->byteLength
+                        || (int) $storedArt['token_count'] !== $artifact->tokenCount
+                        || $storedArt['dependency_node_id'] !== $artifact->dependencyNodeId->value
+                    ) {
+                        throw new DomainFailure(Outcome::Incompatible, 'immutable_conflict');
+                    }
                 }
             }
         });

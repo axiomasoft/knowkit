@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace KnowKitExample\Edufy;
 
+use KnowKit\Adapter\Postgres\Support\PdoAuthorityReader;
 use KnowKit\Answer\Domain as A;
 use KnowKit\Answer\Port\InvocationAuthorization;
 use KnowKit\Application\Access\AccessContext;
@@ -63,11 +64,11 @@ final class HostAuthority implements HostIdentity, AccessPolicy, EgressPolicy, I
         if (!$this->known) {
             throw new D\DomainFailure(D\Outcome::Unavailable, 'host_authority_unknown');
         }
-        if ($scope != $this->current()->scope || !$this->classAllowed || !$this->consentAllowed) {
+        if (!$scope->equals($this->current()->scope) || !$this->classAllowed || !$this->consentAllowed) {
             throw new D\DomainFailure(D\Outcome::Denied, 'scope_mismatch');
         }
         $binding = $this->bindings->conversationFor($this->inputs->lesson ?? 'workspace:1');
-        if ($binding->revision !== $this->inputs->revisions->lesson || $binding->kb != $scope->kbId) {
+        if ($binding->revision !== $this->inputs->revisions->lesson || !$binding->kb->equals($scope->kbId)) {
             throw new D\DomainFailure(D\Outcome::Denied, 'lesson_binding_changed');
         }
     }
@@ -199,17 +200,7 @@ final class HostAuthority implements HostIdentity, AccessPolicy, EgressPolicy, I
 
     private function requireLiveVersion(D\Scope $scope, string $version): void
     {
-        $sql = <<<'SQL'
-            SELECT s.lifecycle_state,v.usability,
-              EXISTS (SELECT 1 FROM tombstones t WHERE t.tenant_id=s.tenant_id AND t.source_id=s.id) AS tombstoned
-            FROM source_versions r JOIN sources s ON s.tenant_id=r.tenant_id AND s.id=r.source_id
-            JOIN source_version_state v ON v.tenant_id=r.tenant_id AND v.id=r.id
-            WHERE r.tenant_id=? AND r.id=?
-            SQL;
-        $row = $this->runtime->host->db->row($sql, [$scope->tenantId->value, $version]);
-        if ($row === null || $row['lifecycle_state'] !== 'active' || $row['usability'] !== 'usable' || $row['tombstoned']) {
-            throw new D\DomainFailure(D\Outcome::Denied, 'source_revoked');
-        }
+        (new PdoAuthorityReader($this->runtime->host->db))->assertUsable($scope, [new D\SourceVersionId($version)]);
     }
 
     /** @param non-empty-list<D\ResourceRef> $resources */

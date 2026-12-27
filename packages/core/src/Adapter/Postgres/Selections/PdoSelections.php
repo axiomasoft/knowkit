@@ -88,6 +88,7 @@ final readonly class PdoSelections implements SelectionStore
         return $record;
     }
 
+    /** @param array<string, mixed> $row */
     private function assertColumns(D\SelectionRecord $record, array $row): void
     {
         $s = $record->selection->toWire();

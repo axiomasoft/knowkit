@@ -77,26 +77,34 @@ OLMOCR2_MATH = Profile(
 )
 
 
-def pdf_profile(model_root=PDF_ROOT / "models", structured: bool = False) -> Profile:
+def pdf_profile(model_root=PDF_ROOT / "models", structured: bool = False, verify_formulas: bool = False) -> Profile:
     from functools import partial
     from .parsers.pdf.engine import parse
     from .parsers.pdf.qualification import verify_dependencies, verify_models
 
     verify_dependencies()
     verify_models(model_root)
-    if structured:
+    if structured or verify_formulas:
         from .structure.qualification import verify
         verify()
-    profile = STRUCTURE if structured else DOCLING
-    return replace(profile, parse=partial(parse, model_root=model_root, structured=structured),
-                   capabilities=("parser.text", "parser.images"))
+    profile = FORMULA_SYMPY_VERIFY if verify_formulas else STRUCTURE if structured else DOCLING
+    return replace(
+        profile,
+        parse=partial(
+            parse,
+            model_root=model_root,
+            structured=structured or verify_formulas,
+            verify_formulas=verify_formulas,
+        ),
+        capabilities=("parser.text", "parser.images"),
+    )
 
 
 PROFILES = {DOCLING.id: pdf_profile() if pdf_ready() else DOCLING}
 PROFILES[STRUCTURE.id] = pdf_profile(structured=True) if pdf_ready() and structure_ready() else STRUCTURE
 PROFILES[FORMULA_SYMPY_VERIFY.id] = (
-    replace(FORMULA_SYMPY_VERIFY, parse=PROFILES[STRUCTURE.id].parse, capabilities=PROFILES[STRUCTURE.id].capabilities)
-    if PROFILES[STRUCTURE.id].parse is not None
+    pdf_profile(structured=True, verify_formulas=True)
+    if pdf_ready() and structure_ready()
     else FORMULA_SYMPY_VERIFY
 )
 PROFILES[PADDLEOCR_VL.id] = PADDLEOCR_VL

@@ -5,9 +5,10 @@ declare(strict_types=1);
 namespace KnowKit\Application\Retrieval\Fusion;
 
 use KnowKit\Domain as D;
+use KnowKit\Port\RankFuser;
 
 /** Adapted from AgenTools RRF. Explicit ranks replace donor raw-score sorting. */
-final class ReciprocalRankFusion
+final class ReciprocalRankFusion implements RankFuser
 {
     /** @param list<list<D\Candidate>> $rankings */
     public function fuse(D\SearchCorpus $corpus, array $rankings): D\CandidateList

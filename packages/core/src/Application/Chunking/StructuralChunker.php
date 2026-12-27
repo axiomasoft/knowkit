@@ -3,9 +3,9 @@ declare(strict_types=1);
 
 namespace KnowKit\Application\Chunking;
 
-use KnowKit\Domain\{Chunk, ChunkId, ChunkRef, ChunkSet, ChunkSetId, ChunkerProfile, DocumentId, DocumentRevisionRef, IrDocument, Sha256, Span};
+use KnowKit\Domain\{Chunk, ChunkId, ChunkRef, ChunkSet, ChunkSetId, ChunkerProfile, DocumentId, DocumentRevisionRef, IrDocument, Sha256, Span, Ulid};
 use KnowKit\Domain\Contract\{HashDomain, Jcs, JsonObject};
-use KnowKit\Port\{ChunkSetBuilder, Tokenizer};
+use KnowKit\Port\{ChunkSetBuilder, SpanSplitter, Tokenizer};
 
 /**
  * Revision-bound implementation of the existing port. build() additionally returns
@@ -23,11 +23,15 @@ use KnowKit\Port\{ChunkSetBuilder, Tokenizer};
  */
 final readonly class StructuralChunker implements ChunkSetBuilder
 {
+    private SpanSplitter $splitter;
+
     public function __construct(
         public DocumentRevisionRef $revision,
         public DocumentId $documentId,
         private ?Tokenizer $tokenizer = null,
+        ?SpanSplitter $splitter = null,
     ) {
+        $this->splitter = $splitter ?? new SentenceSpanSplitter();
     }
 
     public function revision(): DocumentRevisionRef
@@ -201,12 +205,15 @@ final readonly class StructuralChunker implements ChunkSetBuilder
      */
     private function compatible(array $a, array $b): bool
     {
-        foreach (['parentId', 'origin', 'provenance'] as $key) {
-            if (Jcs::canonicalize($a['block']->get($key)) !== Jcs::canonicalize($b['block']->get($key))) {
-                return false;
-            }
+        if ($a['block']->get('parentId') !== $b['block']->get('parentId')
+            || $a['block']->get('origin') !== $b['block']->get('origin')) {
+            return false;
         }
-        return Jcs::canonicalize($a['context']) === Jcs::canonicalize($b['context']);
+        if (Jcs::canonicalize($a['block']->get('provenance')) !== Jcs::canonicalize($b['block']->get('provenance'))) {
+            return false;
+        }
+        return count($a['context']) === count($b['context'])
+            && Jcs::canonicalize($a['context']) === Jcs::canonicalize($b['context']);
     }
 
     /** @param non-empty-list<UnitShape> $units */
@@ -237,11 +244,7 @@ final readonly class StructuralChunker implements ChunkSetBuilder
         foreach ($unit['spans'] as $span) {
             $text = $map->text([$span]);
             $locator = $span->locator->toWire();
-            preg_match_all('/[^.!?。！？]*[.!?。！？]+\s*|[^.!?。！？]+$/u', $text, $matches);
-            $sentences = $matches[0];
-            if (implode('', $sentences) !== $text) {
-                $sentences = [$text];
-            }
+            $sentences = $this->splitter->split($text);
             $start = $locator->get('byteStart');
             $buffer = '';
             foreach ($sentences as $sentence) {
@@ -251,11 +254,8 @@ final readonly class StructuralChunker implements ChunkSetBuilder
                     $buffer = '';
                 }
                 while ($sentence !== '' && !$this->within($budget, $prefix, $sentence)) {
-                    $room = $budget->maxBytes - strlen($prefix);
-                    $cut = $room > 0 ? mb_strcut($sentence, 0, $room, 'UTF-8') : '';
-                    while ($cut !== '' && !$this->within($budget, $prefix, $cut)) {
-                        $cut = mb_substr($cut, 0, mb_strlen($cut, 'UTF-8') - 1, 'UTF-8');
-                    }
+                    $room = min(strlen($sentence), $budget->maxBytes - strlen($prefix));
+                    $cut = $room > 0 ? $this->maxFittingPrefix($budget, $prefix, $sentence, $room) : '';
                     if ($cut === '') {
                         return [];
                     }
@@ -270,6 +270,30 @@ final readonly class StructuralChunker implements ChunkSetBuilder
             }
         }
         return $pieces;
+    }
+
+    /** Binary search over UTF-8 codepoint counts to avoid O(L^2) shrinking and mb_strcut rounding loops. */
+    private function maxFittingPrefix(ChunkBudget $budget, string $prefix, string $sentence, int $maxRoom): string
+    {
+        $candidate = mb_strcut($sentence, 0, $maxRoom, 'UTF-8');
+        if ($candidate === '' || $this->within($budget, $prefix, $candidate)) {
+            return $candidate;
+        }
+        $lo = 0;
+        $hi = mb_strlen($candidate, 'UTF-8') - 1;
+        $best = '';
+        while ($lo < $hi) {
+            $mid = intdiv($lo + $hi + 1, 2);
+            $probe = mb_substr($candidate, 0, $mid, 'UTF-8');
+            if ($this->within($budget, $prefix, $probe)) {
+                $best = $probe;
+                $lo = $mid;
+            } else {
+                $hi = $mid - 1;
+            }
+        }
+
+        return $best;
     }
 
     /** @param UnitShape $unit */
@@ -384,12 +408,14 @@ final readonly class StructuralChunker implements ChunkSetBuilder
                     ]);
                 }
             }
-            $unit = $this->unit($map, $block);
-            $unit['spans'] = $map->spans($locators);
-            $unit['context'] = $context;
-            $unit['requiresRead'] = $requiresRead;
-            $unit['table'] = ['rowRange' => [$row, $end], 'cells' => $unitsByCell];
-            $units[] = $unit;
+            $units[] = [
+                'block' => $block,
+                'spans' => $map->spans($locators),
+                'context' => $context,
+                'whole' => true,
+                'requiresRead' => $requiresRead,
+                'table' => ['rowRange' => [$row, $end], 'cells' => $unitsByCell],
+            ];
             $row = $end;
         }
         return $units === [] ? [$this->unit($map, $block)] : $units;
@@ -398,16 +424,6 @@ final readonly class StructuralChunker implements ChunkSetBuilder
     /** Content-addressed 128 bits, encoded in canonical ULID alphabet; no clock/randomness. */
     private static function id(JsonObject $payload): string
     {
-        $hex = substr(HashDomain::ChunkSetManifest->digest($payload), 0, 32);
-        $bits = '00';
-        foreach (str_split($hex) as $digit) {
-            $bits .= str_pad(decbin((int) hexdec($digit)), 4, '0', STR_PAD_LEFT);
-        }
-        $alphabet = '0123456789ABCDEFGHJKMNPQRSTVWXYZ';
-        $id = '';
-        foreach (str_split($bits, 5) as $part) {
-            $id .= $alphabet[(int) bindec($part)];
-        }
-        return $id;
+        return Ulid::fromHashDomain(HashDomain::ChunkSetManifest, $payload)->value;
     }
 }

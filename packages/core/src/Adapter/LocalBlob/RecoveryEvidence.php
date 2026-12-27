@@ -126,7 +126,7 @@ final readonly class RecoveryEvidence implements Evidence
                 if ($exact !== $key) {
                     return 'incompatible';
                 }
-                $this->fs->verify($h, $ref, $this->maxBytes);
+                VerifiedStream::verifyHandle($h, $this->fs, $ref, $this->maxBytes);
                 return 'verified';
             } finally {
                 fclose($h);

@@ -6,10 +6,10 @@ namespace KnowKit\Application\Access;
 use KnowKit\Domain\{DecisionReceipt, DomainFailure, EgressRequest, Operation, Outcome, QueryGrant, ResourceRef, Scope, Sha256};
 use KnowKit\Domain\Access\OwnerFreshness;
 use KnowKit\Domain\Contract\{ContractValidator, HashDomain};
-use KnowKit\Port\{AccessPolicy, Clock, EgressPolicy};
+use KnowKit\Port\{AccessPolicy, Clock, EgressPolicy, FreshnessAwarePolicy};
 
 /** Always consult the current host owner. A local projection never supplies an Allow. */
-final class ExternalOwnerPolicy implements AccessPolicy, EgressPolicy
+final class ExternalOwnerPolicy implements AccessPolicy, EgressPolicy, FreshnessAwarePolicy
 {
     private ?DecisionReceipt $projection = null;
 
@@ -18,6 +18,19 @@ final class ExternalOwnerPolicy implements AccessPolicy, EgressPolicy
         private readonly ContractValidator $validator) {}
 
     public function freshness(): ?OwnerFreshness { return $this->freshness; }
+
+    public function maxAgeSeconds(): int
+    {
+        return $this->freshness !== null ? $this->freshness->maxWindowSeconds : 0;
+    }
+
+    public function assertFresh(DecisionReceipt $receipt): void
+    {
+        if ($this->freshness === null) {
+            throw new DomainFailure(Outcome::Unknown, 'owner_freshness_unknown');
+        }
+        $this->freshness->requireFresh($receipt, $this->clock->now());
+    }
 
     public function decide(Scope $scope, ResourceRef $resource, Operation $operation): DecisionReceipt
     {

@@ -87,14 +87,7 @@ final readonly class PdoReconciliationStore implements ReconciliationStore
         if ($r === null) {
             self::fail('recovery_identity_conflict', D\Outcome::Incompatible);
         }
-        return [
-            'stage' => $r['stage'],
-            'cursor' => $r['cursor'],
-            'count' => (int) $r['scanned'],
-            'digest' => $r['digest'],
-            'sequence' => (string) $r['recovery_sequence'],
-            'revision' => (string) $r['revision'],
-        ];
+        return RecoveryCheckpoint::fromRow($r)->toArray();
     }
 
     public function scan(D\RecoveryPlan $plan, string $stage, ?string $after, int $limit): array
@@ -234,11 +227,14 @@ final readonly class PdoReconciliationStore implements ReconciliationStore
                     self::fail('recovery_lifecycle_conflict');
                 }
             }
-            $this->db->execute(
+            $updatedRun = $this->db->execute(
                 'UPDATE ' . $this->db->table('reconciliation_runs') .
                 ' SET stage=?,cursor=?,scanned=?,digest=?,recovery_sequence=?,revision=revision+1 WHERE tenant_id=? AND id=? AND revision=?',
                 [$after['stage'], $after['cursor'], $after['count'], $after['digest'], $after['sequence'], $this->tenant->value, $plan->id->value, $before['revision']],
             );
+            if ($updatedRun->rowCount() !== 1) {
+                self::fail('recovery_checkpoint_conflict', D\Outcome::Incompatible);
+            }
             if ($after['stage'] === 'ready') {
                 $this->db->execute(
                     'INSERT INTO ' . $this->db->table('restore_receipts') . " VALUES (?,?,?,true,?,?,true,'ready')",

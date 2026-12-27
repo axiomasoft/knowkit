@@ -72,56 +72,48 @@ final readonly class PdoVectorWriter
         $identity = [$ref->chunkDigest->value, $ref->revisionRef->sourceRef->sourceVersionId->value,
             $ref->revisionRef->documentRevisionId->value, $ref->chunkSetId->value];
         $members = $this->db->table('index_memberships');
-        $this->db->execute("INSERT INTO $members (id,tenant_id,generation_id,chunk_id,chunk_digest,source_version_id,revision_id,chunk_set_id)
+        $insertedMember = $this->db->execute("INSERT INTO $members (id,tenant_id,generation_id,chunk_id,chunk_digest,source_version_id,revision_id,chunk_set_id)
             VALUES (?,?,?,?,?,?,?,?) ON CONFLICT (tenant_id,generation_id,chunk_id) DO NOTHING",
             [$this->ids->next()->value, ...$keys, ...$identity]);
-        $match = $this->db->row("SELECT id FROM $members WHERE tenant_id=? AND generation_id=? AND chunk_id=?
-            AND chunk_digest=? AND source_version_id=? AND revision_id=? AND chunk_set_id=?", [...$keys, ...$identity]);
-        if ($match === null) {
-            self::conflict();
+        if ($insertedMember->rowCount() !== 1) {
+            $match = $this->db->row("SELECT id FROM $members WHERE tenant_id=? AND generation_id=? AND chunk_id=?
+                AND chunk_digest=? AND source_version_id=? AND revision_id=? AND chunk_set_id=?", [...$keys, ...$identity]);
+            if ($match === null) {
+                self::conflict();
+            }
         }
-        if ($space->storageFormat === 'halfvec') {
-            $vectors = $this->db->table('vector_documents_halfvec');
-            $this->db->execute("INSERT INTO $vectors (tenant_id,generation_id,chunk_id,space_digest,vector_digest,embedding)
+        $format = VectorStorageFormat::fromString($space->storageFormat);
+        $vectors = $format->table($this->db);
+        if ($format === VectorStorageFormat::Halfvec) {
+            $inserted = $this->db->execute("INSERT INTO $vectors (tenant_id,generation_id,chunk_id,space_digest,vector_digest,embedding)
                 VALUES (?,?,?,?,?,CAST(? AS public.halfvec)) ON CONFLICT (tenant_id,generation_id,chunk_id) DO NOTHING",
                 [...$keys, $view->fingerprint->value, $payload->digest, $payload->literal]);
-            $match = $this->db->row("SELECT vector_digest FROM $vectors WHERE tenant_id=? AND generation_id=? AND chunk_id=?
+            if ($inserted->rowCount() !== 1 && $this->db->row("SELECT vector_digest FROM $vectors WHERE tenant_id=? AND generation_id=? AND chunk_id=?
                 AND space_digest=? AND vector_digest=? AND embedding OPERATOR(public.=) CAST(? AS public.halfvec)",
-                [...$keys, $view->fingerprint->value, $payload->digest, $payload->literal]);
-        } elseif ($space->storageFormat === 'binary_quantized') {
-            $bits = self::bitString($payload->literal);
-            $vectors = $this->db->table('vector_documents_binary');
-            $this->db->execute("INSERT INTO $vectors (tenant_id,generation_id,chunk_id,space_digest,vector_digest,quantized,rescore_halfvec)
+                [...$keys, $view->fingerprint->value, $payload->digest, $payload->literal]) === null) {
+                self::conflict();
+            }
+        } elseif ($format === VectorStorageFormat::BinaryQuantized) {
+            $bits = VectorStorageFormat::bitString($payload->values);
+            $inserted = $this->db->execute("INSERT INTO $vectors (tenant_id,generation_id,chunk_id,space_digest,vector_digest,quantized,rescore_halfvec)
                 VALUES (?,?,?,?,?,CAST(? AS bit varying),CAST(? AS public.halfvec)) ON CONFLICT (tenant_id,generation_id,chunk_id) DO NOTHING",
                 [...$keys, $view->fingerprint->value, $payload->digest, $bits, $payload->literal]);
-            $match = $this->db->row("SELECT vector_digest FROM $vectors WHERE tenant_id=? AND generation_id=? AND chunk_id=?
+            if ($inserted->rowCount() !== 1 && $this->db->row("SELECT vector_digest FROM $vectors WHERE tenant_id=? AND generation_id=? AND chunk_id=?
                 AND space_digest=? AND vector_digest=? AND quantized = CAST(? AS bit varying)
                 AND rescore_halfvec OPERATOR(public.=) CAST(? AS public.halfvec)",
-                [...$keys, $view->fingerprint->value, $payload->digest, $bits, $payload->literal]);
+                [...$keys, $view->fingerprint->value, $payload->digest, $bits, $payload->literal]) === null) {
+                self::conflict();
+            }
         } else {
-            $vectors = $this->db->table('vector_documents');
-            $this->db->execute("INSERT INTO $vectors (tenant_id,generation_id,chunk_id,space_digest,vector_digest,embedding)
+            $inserted = $this->db->execute("INSERT INTO $vectors (tenant_id,generation_id,chunk_id,space_digest,vector_digest,embedding)
                 VALUES (?,?,?,?,?,CAST(? AS public.vector)) ON CONFLICT (tenant_id,generation_id,chunk_id) DO NOTHING",
                 [...$keys, $view->fingerprint->value, $payload->digest, $payload->literal]);
-            $match = $this->db->row("SELECT vector_digest FROM $vectors WHERE tenant_id=? AND generation_id=? AND chunk_id=?
+            if ($inserted->rowCount() !== 1 && $this->db->row("SELECT vector_digest FROM $vectors WHERE tenant_id=? AND generation_id=? AND chunk_id=?
                 AND space_digest=? AND vector_digest=? AND embedding OPERATOR(public.=) CAST(? AS public.vector)",
-                [...$keys, $view->fingerprint->value, $payload->digest, $payload->literal]);
+                [...$keys, $view->fingerprint->value, $payload->digest, $payload->literal]) === null) {
+                self::conflict();
+            }
         }
-        if ($match === null) {
-            self::conflict();
-        }
-    }
-
-    private static function bitString(string $literal): string
-    {
-        /** @var list<float|int> $values */
-        $values = json_decode($literal, true, 512, JSON_THROW_ON_ERROR);
-        $bits = '';
-        foreach ($values as $value) {
-            $bits .= $value > 0 ? '1' : '0';
-        }
-
-        return $bits;
     }
 
     private static function conflict(): never

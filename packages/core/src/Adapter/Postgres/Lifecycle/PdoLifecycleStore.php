@@ -454,6 +454,7 @@ final readonly class PdoLifecycleStore implements LifecycleCommandStore
         }
     }
 
+    /** @param array<string, mixed> $job */
     private function cancelJobRow(array $job): void
     {
         $nextFence = (new D\Decimal((string)$job['fence']))->next();
@@ -508,6 +509,7 @@ final readonly class PdoLifecycleStore implements LifecycleCommandStore
         }
     }
 
+    /** @return array<string, mixed>|null */
     private function findReplacementSnapshot(D\KbId $kbId, D\SnapshotId $activeId, D\SourceVersionId $oldVersionId, ?D\SourceVersionId $replacementId): ?array
     {
         if ($replacementId === null) { return null; } // Urgent invalidation never guesses a new default.

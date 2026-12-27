@@ -24,12 +24,15 @@ use Closure;
 use KnowKit\Chatom\Domain\ConversationDenied;
 
 /** Explicit request-scoped ChannelAccess decorator installed in the owning Chatom pipeline.
- * Contains no durable state. Never share one instance between concurrent fibers/requests.
+ * Contains no durable state. Per-fiber state prevents sibling fiber collisions while rejecting same-fiber re-entrancy;
+ * callers must invoke $reply->send() and its reauthorize() callback synchronously on the same fiber.
  */
 final class ChatomReplyBoundary implements ChannelAccess
 {
-    private ?Closure $guard = null;
-    private ?AgentInvocation $invocation = null;
+    /** @var array<int, Closure> */
+    private array $guards = [];
+    /** @var array<int, AgentInvocation> */
+    private array $invocations = [];
 
     public function __construct(
         private readonly ChannelAccess $native,
@@ -41,18 +44,18 @@ final class ChatomReplyBoundary implements ChannelAccess
         MessageDocument $content,
         Closure $guard,
     ): MessageId {
-        if ($this->guard !== null || $this->invocation !== null) {
+        $key = self::fiberKey();
+        if (isset($this->guards[$key]) || isset($this->invocations[$key])) {
             throw new ConversationDenied();
         }
-        $this->guard = $guard;
-        $this->invocation = $invocation;
+        $this->guards[$key] = $guard;
+        $this->invocations[$key] = $invocation;
         try {
             $guard();
 
             return $reply->send(slot: ChatomReplyMapper::SLOT, content: $content);
         } finally {
-            $this->guard = null;
-            $this->invocation = null;
+            unset($this->guards[$key], $this->invocations[$key]);
         }
     }
 
@@ -78,13 +81,15 @@ final class ChatomReplyBoundary implements ChannelAccess
         ChannelAccessIntent $intent = ChannelAccessIntent::Read,
     ): AuthorizedChannel {
         $authorized = $this->native->reauthorize(context: $context, channel: $channel, action: $action, intent: $intent);
-        if ($this->guard === null && $this->invocation === null) {
+        $key = self::fiberKey();
+        $guard = $this->guards[$key] ?? null;
+        $invocation = $this->invocations[$key] ?? null;
+        if ($guard === null && $invocation === null) {
             return $authorized;
         }
-        if ($this->guard === null || $this->invocation === null) {
+        if ($guard === null || $invocation === null) {
             throw new ConversationDenied();
         }
-        $invocation = $this->invocation;
         if ($context->operation() !== 'message.send' || $context->phase() !== Phase::Reauthorize
             || $intent !== ChannelAccessIntent::Write
             || $action !== ChannelAction::SendMessage || !$context->actor()->equals($invocation->agent)
@@ -93,8 +98,15 @@ final class ChatomReplyBoundary implements ChannelAccess
             || $channel->snapshot->space->value !== $invocation->space->value) {
             throw new ConversationDenied();
         }
-        ($this->guard)();
+        $guard();
 
         return $authorized;
+    }
+
+    private static function fiberKey(): int
+    {
+        $fiber = \Fiber::getCurrent();
+
+        return $fiber !== null ? spl_object_id($fiber) : 0;
     }
 }

@@ -10,13 +10,32 @@ use KnowKit\Http\Server\Response;
 /** Native PHP HTTP(S), verified TLS defaults, bounded buffers and no redirects. */
 final readonly class StreamTransport implements Transport
 {
+    /** RFC 9110 §5.3 comma-combinable list headers permitted to appear multiple times. */
+    private const MULTI_VALUE_HEADERS = [
+        'accept',
+        'accept-encoding',
+        'allow',
+        'cache-control',
+        'connection',
+        'link',
+        'proxy-authenticate',
+        'vary',
+        'via',
+        'warning',
+        'www-authenticate',
+    ];
+
     /**
      * Read bodies are capped at 8 MiB and then base64-encoded. Citation and metadata
      * documents are each capped at 256 KiB. The remainder is envelope framing.
      */
     public const MAX_RESPONSE_BYTES = 11184812 + 262144 + 262144 + 65536;
 
-    /** Host-owned authentication headers only; operation headers belong to Client. */
+    /**
+     * Host-owned authentication headers only; operation headers belong to Client.
+     *
+     * @param array<string, string> $authenticationHeaders
+     */
     public function __construct(
         private string $baseUrl,
         private array $authenticationHeaders = [],
@@ -66,6 +85,7 @@ final readonly class StreamTransport implements Transport
         }
     }
 
+    /** @return list<string> */
     private function headers(Request $request): array
     {
         $headers = ['Connection: close'];
@@ -111,6 +131,10 @@ final readonly class StreamTransport implements Transport
         return $body;
     }
 
+    /**
+     * @param list<string> $lines
+     * @return array{0: int, 1: array<string, string>}
+     */
     private function responseHeaders(array $lines): array
     {
         $status = 0;
@@ -126,10 +150,18 @@ final readonly class StreamTransport implements Transport
                 throw new ProtocolFailure();
             }
             $name = strtolower($parts[0]);
-            if (isset($headers[$name])) {
+            $value = trim($parts[1]);
+            if (preg_match('/[\x00-\x1f\x7f]/', $value) === 1) {
                 throw new ProtocolFailure();
             }
-            $headers[$name] = trim($parts[1]);
+            if (isset($headers[$name])) {
+                if (!in_array($name, self::MULTI_VALUE_HEADERS, true)) {
+                    throw new ProtocolFailure();
+                }
+                $headers[$name] .= ', ' . $value;
+            } else {
+                $headers[$name] = $value;
+            }
         }
         if ($status < 200 || ($status >= 300 && $status < 400)) {
             throw new ProtocolFailure();

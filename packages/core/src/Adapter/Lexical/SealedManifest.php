@@ -10,24 +10,32 @@ use KnowKit\Domain\Contract\JsonObject;
 use KnowKit\Domain\DomainFailure;
 use KnowKit\Domain\Outcome;
 
-/** @internal One immutable schema-validation result; never an authorization or search-result cache. */
+/** @internal Bounded 16-entry LRU of immutable schema-validation results; never an authorization or search-result cache. */
 final class SealedManifest
 {
-    private string $key = '';
-    private ?JsonObject $value = null;
+    private const CAPACITY = 16;
+
+    /** @var array<string, JsonObject> */
+    private array $cache = [];
 
     public function load(string $bytes, string $expectedDigest, ContractValidator $validator): JsonObject
     {
         $key = $expectedDigest . ':' . hash('sha256', $bytes);
-        if ($key === $this->key && $this->value !== null) {
-            return $this->value;
+        if (isset($this->cache[$key])) {
+            $value = $this->cache[$key];
+            unset($this->cache[$key]);
+            $this->cache[$key] = $value;
+            return $value;
         }
         $wire = $validator->decodeValid(bytes: $bytes, schemaId: 'urn:knowkit:schema:index-manifest:1.0');
-        if (HashDomain::IndexManifest->digest($wire) !== $expectedDigest) {
+        if (!hash_equals($expectedDigest, HashDomain::IndexManifest->digest($wire))) {
             throw new DomainFailure(Outcome::Incompatible, 'manifest_mismatch');
         }
-        $this->key = $key;
-        $this->value = $wire;
+        if (count($this->cache) >= self::CAPACITY) {
+            $oldest = array_key_first($this->cache);
+            unset($this->cache[$oldest]);
+        }
+        $this->cache[$key] = $wire;
 
         return $wire;
     }

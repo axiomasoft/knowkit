@@ -11,20 +11,32 @@ import importlib.util
 import json
 from pathlib import Path
 import shutil
+import urllib.parse
 import urllib.request
 
 from knowkit_worker.parsers.pdf.qualification import record, verify_dependencies, verify_models
 from knowkit_worker.protocol import sha256
 
 
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if urllib.parse.urlsplit(newurl).scheme != "https":
+            raise RuntimeError("model download redirect must use https")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
 def fetch(root: Path) -> None:
     root.mkdir(parents=True, exist_ok=True)
+    opener = urllib.request.build_opener(_HttpsOnlyRedirectHandler)
     for asset in record()["modelAssets"]:
         path = root / asset["path"]
         path.parent.mkdir(parents=True, exist_ok=True)
         if path.exists() and sha256(path.read_bytes()) == asset["sha256"]:
             continue
-        with urllib.request.urlopen(asset["source"], timeout=60) as source:
+        url = asset["source"]
+        if urllib.parse.urlsplit(url).scheme != "https":
+            raise RuntimeError("model download URL must use https")
+        with opener.open(url, timeout=60) as source:
             data = source.read(asset["byteLength"] + 1)
         if len(data) != asset["byteLength"] or sha256(data) != asset["sha256"]:
             raise RuntimeError("model download digest mismatch")

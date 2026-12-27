@@ -10,8 +10,11 @@ final readonly class LiteralQuery
 {
     private const IDENTIFIER = '~[\p{L}\p{N}]+(?:[-_./][\p{L}\p{N}]+)+~u';
     private const CJK = '~[\x{3400}-\x{9fff}\x{f900}-\x{faff}\x{3040}-\x{30ff}\x{ac00}-\x{d7af}]+~u';
+    /** @var list<string> */
     public array $identifiers;
+    /** @var list<string> */
     public array $phrases;
+    /** @var list<string> */
     public array $literals;
     public string $lexical;
     public bool $matchNone;
@@ -44,13 +47,27 @@ final readonly class LiteralQuery
     /** Literal matching uses canonical buffers, never a tsvector reconstruction or backend text. */
     public function matchesCanonical(string $text): bool
     {
+        if ($this->phrases === [] && $this->literals === []) {
+            return true;
+        }
         $normalized = self::normalize($text);
-        foreach ([...$this->phrases, ...$this->literals] as $literal) {
-            if (!str_contains($normalized, $literal)) { return false; }
+        foreach ($this->phrases as $literal) {
+            if (!str_contains($normalized, $literal)) {
+                return false;
+            }
+        }
+        foreach ($this->literals as $literal) {
+            if (!str_contains($normalized, $literal)) {
+                return false;
+            }
         }
         return true;
     }
-    /** CJK has a literal channel, without promising tokenization or morphology. */
+    /**
+     * CJK has a literal channel, without promising tokenization or morphology.
+     *
+     * @return list<string>
+     */
     public function ftsPhrases(): array
     {
         return array_values(array_filter($this->phrases, static fn(string $s): bool => preg_match(self::CJK, $s) !== 1));

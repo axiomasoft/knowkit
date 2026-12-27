@@ -49,6 +49,8 @@ final readonly class StrictRegexPiiRedactor implements PiiRedactor
         '/\b(?:sk|pk|rk)-(?:live-|test-|proj-)?[A-Za-z0-9_-]{16,}\b/',
         '/\bghp_[A-Za-z0-9]{20,}\b/',
         '/\bAKIA[0-9A-Z]{16}\b/',
+        '/\bBearer\s+[A-Za-z0-9._\-]{16,}\b/i',
+        '/\b(?:api[_-]?key|secret[_-]?key|access[_-]?token)\s*[:=]\s*["\']?[A-Za-z0-9._\-]{12,}["\']?/i',
         '/[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/u',
         '/\b\d{3}-\d{3}-\d{3}[\s\-]\d{2}\b/',
         '/\b(?:ИНН|INN)\s*[:#№]?\s*\d{10}(?:\d{2})?\b/ui',
@@ -84,7 +86,7 @@ final readonly class StrictRegexPiiRedactor implements PiiRedactor
     public function containsResidualPii(string $utf8): bool
     {
         foreach (self::RESIDUAL_PATTERNS as $pattern) {
-            if (preg_match($pattern, $utf8) === 1) {
+            if (preg_match($pattern, $utf8) !== 0) {
                 return true;
             }
         }

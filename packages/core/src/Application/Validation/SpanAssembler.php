@@ -4,22 +4,20 @@ declare(strict_types=1);
 namespace KnowKit\Application\Validation;
 
 use KnowKit\Domain\{Chunk, DocumentId, DocumentRevisionRef, DomainFailure, IrDocument, Outcome, Span};
-use KnowKit\Domain\Contract\{ContractViolation, Jcs, JsonObject, LocatorConversion};
+use KnowKit\Domain\Contract\{ContractViolation, Jcs, JsonObject};
 
 /** Exact canonical slices, in declared order; never reconstruct from search snippets. */
 final readonly class SpanAssembler
 {
-    /** @var array<string,JsonObject> */
-    private array $units;
-    /** @var array<string,JsonObject> */
-    private array $blocks;
+    public IndexedIrDocument $index;
     /** Unit hash and UTF-8 flag. Span::slice repeats both for every subrange of the same immutable text. */
-    private \stdClass $memo;
+    private SpanAssemblerCache $cache;
 
     public function __construct(
         private IrDocument $document,
         private DocumentRevisionRef $revision,
         private ?DocumentId $documentId = null,
+        ?IndexedIrDocument $index = null,
     ) {
         $ir = $document->toWire();
         if ($ir->get('tenantId') !== $revision->sourceRef->tenantId->value) {
@@ -32,21 +30,10 @@ final readonly class SpanAssembler
         ) {
             self::fail('immutable_conflict');
         }
-        $units = [];
-        $blocks = [];
-        foreach (['pages' => 'pageId', 'segments' => 'segmentId'] as $collection => $key) {
-            foreach ($ir->get($collection) as $unit) {
-                $units[$key . ':' . $unit->get($key)] = $unit;
-            }
-        }
-        foreach ($ir->get('blocks') as $block) {
-            $blocks[$block->get('blockId')] = $block;
-        }
-        $this->units = $units;
-        $this->blocks = $blocks;
-        $this->memo = new \stdClass();
-        $this->memo->hash = [];
-        $this->memo->utf8 = [];
+        $this->index = ($index !== null && $index->document === $document)
+            ? $index
+            : IndexedIrDocument::fromDocument($document);
+        $this->cache = new SpanAssemblerCache();
     }
 
     /** @param array<array-key,mixed> $spans Checked here as a nonempty bounded ordered list of Span. */
@@ -67,18 +54,18 @@ final readonly class SpanAssembler
             if (!$span instanceof Span) {
                 self::fail('invalid_span');
             }
-            $locator = $span->locator->toWire();
-            $block = $this->blocks[$locator->get('blockId')] ?? null;
-            $key = $locator->get('kind') === 'page' ? 'pageId' : 'segmentId';
-            $unitKey = $key . ':' . $locator->get($key);
-            $unit = $this->units[$unitKey] ?? null;
+            $loc = $span->locator;
+            $block = $this->index->blocks[$loc->blockId->value] ?? null;
+            $key = $loc->kind === 'page' ? 'pageId' : 'segmentId';
+            $unitKey = $key . ':' . $loc->unitId->value;
+            $unit = $this->index->units[$unitKey] ?? null;
             if ($block === null || $unit === null) {
                 self::fail('unknown_reference');
             }
             if (
                 $key === 'pageId'
-                && ($unit->get('physicalNo') !== $locator->get('physicalNo')
-                    || $unit->get('printedLabel') !== $locator->get('printedLabel'))
+                && ($unit->get('physicalNo') !== $loc->physicalNo
+                    || $unit->get('printedLabel') !== $loc->printedLabel)
             ) {
                 self::fail('binding_mismatch');
             }
@@ -86,11 +73,11 @@ final readonly class SpanAssembler
             $contained = false;
             foreach ($block->get('spans') as $original) {
                 if (
-                    $original->get('kind') === $locator->get('kind')
-                    && $original->get($key) === $locator->get($key)
-                    && $original->get('byteStart') <= $locator->get('byteStart')
-                    && $original->get('byteEnd') >= $locator->get('byteEnd')
-                    && (!$locator->has('bbox') || Jcs::canonicalize($locator->get('bbox')) === Jcs::canonicalize($original->get('bbox')))
+                    $original->get('kind') === $loc->kind
+                    && $original->get($key) === $loc->unitId->value
+                    && $original->get('byteStart') <= $loc->byteStart
+                    && $original->get('byteEnd') >= $loc->byteEnd
+                    && ($loc->bbox === null || self::bboxMatches($loc->bbox, $original->get('bbox')))
                 ) {
                     $contained = true;
                     break;
@@ -108,6 +95,19 @@ final readonly class SpanAssembler
         return implode($joiner ?? '', $parts);
     }
 
+    private static function bboxMatches(\KnowKit\Domain\Bbox $bbox, mixed $original): bool
+    {
+        return $original instanceof JsonObject
+            && $original->count() === 7
+            && $original->get('space') === 'page-millionths-top-left-v1'
+            && $original->get('origin') === 'top-left'
+            && $original->get('view') === 'rotated-page'
+            && $original->get('x0') === $bbox->x0
+            && $original->get('y0') === $bbox->y0
+            && $original->get('x1') === $bbox->x1
+            && $original->get('y1') === $bbox->y1;
+    }
+
     /**
      * Same checks as Span::slice then TextLocator::slice. The unit hash and UTF-8 scan are once per unit,
      * not once per subrange; digest is still compared before the UTF-8 check.
@@ -115,19 +115,28 @@ final readonly class SpanAssembler
     private function slice(Span $span, JsonObject $unit, string $unitKey): string
     {
         $text = $unit->get('text');
-        if (!isset($this->memo->hash[$unitKey])) {
-            $this->memo->hash[$unitKey] = hash('sha256', $text);
+        if (!isset($this->cache->hash[$unitKey])) {
+            $this->cache->hash[$unitKey] = hash('sha256', $text);
         }
-        if (!hash_equals($span->textDigest->value, $this->memo->hash[$unitKey])) {
+        if (!hash_equals($span->textDigest->value, $this->cache->hash[$unitKey])) {
             throw new DomainFailure(Outcome::Incompatible, 'digest_mismatch');
         }
-        if (!isset($this->memo->utf8[$unitKey])) {
-            $this->memo->utf8[$unitKey] = preg_match('//u', $text) === 1;
+        if (!isset($this->cache->utf8[$unitKey])) {
+            $this->cache->utf8[$unitKey] = preg_match('//u', $text) === 1;
         }
-        if ($this->memo->utf8[$unitKey] !== true) {
+        if ($this->cache->utf8[$unitKey] !== true) {
             throw new \InvalidArgumentException('UTF8 required');
         }
-        return LocatorConversion::resolveSpan($span->locator->toWire()->with('text', $text))->get('text');
+        $loc = $span->locator;
+        $length = strlen($text);
+        if ($loc->byteEnd > $length) {
+            throw new ContractViolation('span_out_of_range');
+        }
+        if ((ord($text[$loc->byteStart]) & 0xC0) === 0x80
+            || ($loc->byteEnd < $length && (ord($text[$loc->byteEnd]) & 0xC0) === 0x80)) {
+            throw new ContractViolation('utf8_boundary');
+        }
+        return substr($text, $loc->byteStart, $loc->byteEnd - $loc->byteStart);
     }
 
     public function assertChunk(Chunk $chunk, ?string $joiner): void

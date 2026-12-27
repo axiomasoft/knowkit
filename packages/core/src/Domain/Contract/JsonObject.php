@@ -9,10 +9,10 @@ namespace KnowKit\Domain\Contract;
  *
  * @implements \IteratorAggregate<string, mixed>
  */
-final class JsonObject implements \IteratorAggregate, \Countable
+final readonly class JsonObject implements \IteratorAggregate, \Countable
 {
     /** @param array<array-key, mixed> $members */
-    public function __construct(private readonly array $members = [])
+    public function __construct(private array $members = [])
     {
     }
 
@@ -24,6 +24,189 @@ final class JsonObject implements \IteratorAggregate, \Countable
     public function get(string $name): mixed
     {
         return $this->members[$name] ?? null;
+    }
+
+    public function string(string $name): string
+    {
+        $value = $this->members[$name] ?? null;
+        if (!is_string($value)) {
+            throw new ContractViolation('type', SchemaSet::pointer($name));
+        }
+
+        return $value;
+    }
+
+    public function optionalString(string $name): ?string
+    {
+        $value = $this->members[$name] ?? null;
+        if ($value === null) {
+            return null;
+        }
+        if (!is_string($value)) {
+            throw new ContractViolation('type', SchemaSet::pointer($name));
+        }
+
+        return $value;
+    }
+
+    public function int(string $name): int
+    {
+        $value = $this->members[$name] ?? null;
+        if (!is_int($value)) {
+            throw new ContractViolation('type', SchemaSet::pointer($name));
+        }
+
+        return $value;
+    }
+
+    public function optionalInt(string $name): ?int
+    {
+        $value = $this->members[$name] ?? null;
+        if ($value === null) {
+            return null;
+        }
+        if (!is_int($value)) {
+            throw new ContractViolation('type', SchemaSet::pointer($name));
+        }
+
+        return $value;
+    }
+
+    public function bool(string $name): bool
+    {
+        $value = $this->members[$name] ?? null;
+        if (!is_bool($value)) {
+            throw new ContractViolation('type', SchemaSet::pointer($name));
+        }
+
+        return $value;
+    }
+
+    public function optionalBool(string $name): ?bool
+    {
+        $value = $this->members[$name] ?? null;
+        if ($value === null) {
+            return null;
+        }
+        if (!is_bool($value)) {
+            throw new ContractViolation('type', SchemaSet::pointer($name));
+        }
+
+        return $value;
+    }
+
+    public function object(string $name): self
+    {
+        $value = $this->members[$name] ?? null;
+        if (!$value instanceof self) {
+            throw new ContractViolation('type', SchemaSet::pointer($name));
+        }
+
+        return $value;
+    }
+
+    public function optionalObject(string $name): ?self
+    {
+        $value = $this->members[$name] ?? null;
+        if ($value === null) {
+            return null;
+        }
+        if (!$value instanceof self) {
+            throw new ContractViolation('type', SchemaSet::pointer($name));
+        }
+
+        return $value;
+    }
+
+    /** @return list<mixed> */
+    public function list(string $name): array
+    {
+        $value = $this->members[$name] ?? null;
+        if (!is_array($value) || !array_is_list($value)) {
+            throw new ContractViolation('type', SchemaSet::pointer($name));
+        }
+
+        return $value;
+    }
+
+    /** @return list<mixed>|null */
+    public function optionalList(string $name): ?array
+    {
+        $value = $this->members[$name] ?? null;
+        if ($value === null) {
+            return null;
+        }
+        if (!is_array($value) || !array_is_list($value)) {
+            throw new ContractViolation('type', SchemaSet::pointer($name));
+        }
+
+        return $value;
+    }
+
+    /** @return list<string> */
+    public function stringList(string $name): array
+    {
+        $items = $this->list($name);
+        $out = [];
+        foreach ($items as $item) {
+            if (!is_string($item)) {
+                throw new ContractViolation('type', SchemaSet::pointer($name));
+            }
+            $out[] = $item;
+        }
+
+        return $out;
+    }
+
+    /** @return list<self> */
+    public function objectList(string $name): array
+    {
+        $items = $this->list($name);
+        $out = [];
+        foreach ($items as $item) {
+            if (!$item instanceof self) {
+                throw new ContractViolation('type', SchemaSet::pointer($name));
+            }
+            $out[] = $item;
+        }
+
+        return $out;
+    }
+
+    /** @return array<array-key, mixed> */
+    public function members(): array
+    {
+        return $this->members;
+    }
+
+    /**
+     * Recursively convert JsonObject trees into plain PHP arrays without JSON round-tripping.
+     *
+     * @return array<array-key, mixed>
+     */
+    public function toArray(): array
+    {
+        return self::exportArray($this->members);
+    }
+
+    /**
+     * @param array<array-key, mixed> $values
+     * @return array<array-key, mixed>
+     */
+    private static function exportArray(array $values): array
+    {
+        $out = [];
+        foreach ($values as $key => $value) {
+            if ($value instanceof self) {
+                $out[$key] = $value->toArray();
+            } elseif (is_array($value)) {
+                $out[$key] = self::exportArray($value);
+            } else {
+                $out[$key] = $value;
+            }
+        }
+
+        return $out;
     }
 
     public function with(string $name, mixed $value): self

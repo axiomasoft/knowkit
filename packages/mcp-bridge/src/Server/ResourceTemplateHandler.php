@@ -85,11 +85,15 @@ final readonly class ResourceTemplateHandler
         if ($this->accessPolicy === null) {
             throw new DomainFailure(Outcome::Denied, 'policy_denied');
         }
-        $resource = match ($kind) {
-            'outline' => new ResourceRef($context->scope->tenantId, 'document_revision', new DocumentRevisionId($id)),
-            'digest' => new ResourceRef($context->scope->tenantId, 'directive_artifact', new Ulid($id)),
-            'citation' => new ResourceRef($context->scope->tenantId, 'knowledge_base', $context->scope->kbId),
-        };
+        try {
+            $resource = match ($kind) {
+                'outline' => new ResourceRef($context->scope->tenantId, 'document_revision', new DocumentRevisionId($id)),
+                'digest' => new ResourceRef($context->scope->tenantId, 'directive_artifact', new Ulid($id)),
+                'citation' => new ResourceRef($context->scope->tenantId, 'knowledge_base', $context->scope->kbId),
+            };
+        } catch (\InvalidArgumentException) {
+            throw new DomainFailure(Outcome::Incompatible, 'invalid_resource_uri');
+        }
         $operation = $kind === 'outline' ? Operation::Navigate : Operation::Disclose;
         $receipt = $this->accessPolicy->decide($context->scope, $resource, $operation);
         $receipt->requireAuthorized($context->scope, $operation, $resource);

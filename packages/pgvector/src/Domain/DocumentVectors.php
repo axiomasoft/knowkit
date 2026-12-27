@@ -9,6 +9,9 @@ use KnowKit\Domain as D;
 /** Host accepts provider results before entering a catalog transaction. No provider I/O here. */
 final readonly class DocumentVectors
 {
+    /** @var array<string, VectorPayload> */
+    private array $payloads;
+
     /**
      * @param array<string, D\Vector> $vectors Exact chunk IDs, never positional provider IDs.
      * @param array<string, D\ChunkRef> $references Immutable input bindings accepted by the host provider pipeline.
@@ -23,14 +26,16 @@ final readonly class DocumentVectors
         if ($role !== $space->documentRole) {
             throw new D\DomainFailure(D\Outcome::Incompatible, 'embedding_role_mismatch');
         }
+        $payloads = [];
         foreach ($vectors as $id => $vector) {
             new D\ChunkId($id);
             if (!isset($references[$id]) || $references[$id]->chunkId->value !== $id) {
                 throw new D\DomainFailure(D\Outcome::Incompatible, 'vector_input_binding_missing');
             }
             $space->assertCompatible($vector->space);
-            new VectorPayload($vector);
+            $payloads[$id] = new VectorPayload($vector);
         }
+        $this->payloads = $payloads;
     }
 
     /** @return array<string, VectorPayload> */
@@ -40,14 +45,14 @@ final readonly class DocumentVectors
         $payloads = [];
         foreach ($set->chunks as $chunk) {
             $id = $chunk->ref->chunkId->value;
-            $vector = $this->vectors[$id] ?? null;
-            if ($vector === null) {
+            $payload = $this->payloads[$id] ?? null;
+            if ($payload === null) {
                 throw new D\DomainFailure(D\Outcome::Incompatible, 'missing_vector');
             }
             if (D\Contract\Jcs::canonicalize($this->references[$id]->toWire()) !== D\Contract\Jcs::canonicalize($chunk->ref->toWire())) {
                 throw new D\DomainFailure(D\Outcome::Incompatible, 'immutable_conflict');
             }
-            $payloads[$id] = new VectorPayload($vector);
+            $payloads[$id] = $payload;
         }
 
         return $payloads;

@@ -57,7 +57,11 @@ final class InMemoryReferenceCache implements ReferenceCache
         unset($this->entries[$id]);
         $this->entries[$id] = $entry;
         while (count($this->entries) > $this->capacity) {
-            array_shift($this->entries);
+            $oldest = array_key_first($this->entries);
+            if ($oldest === null) {
+                break;
+            }
+            unset($this->entries[$oldest]);
         }
     }
 

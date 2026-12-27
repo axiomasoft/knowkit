@@ -50,6 +50,7 @@ final readonly class PdoGenerationBackend implements GenerationReadBackend
         return new ManifestView($manifest, $sets, $this->space);
     }
 
+    /** @return array<string, mixed> */
     public function generation(ManifestView $view): array
     {
         $row = $this->db->row('SELECT * FROM ' . $this->db->table('index_generations')
@@ -104,17 +105,11 @@ final readonly class PdoGenerationBackend implements GenerationReadBackend
     /** @return array{0: string, 1: string} */
     private function vectorStorage(): array
     {
-        return match ($this->space->storageFormat) {
-            'float32' => [$this->db->table('vector_documents'), 'v.embedding::text AS vector_literal'],
-            'halfvec' => [$this->db->table('vector_documents_halfvec'), 'v.embedding::text AS vector_literal'],
-            'binary_quantized' => [
-                $this->db->table('vector_documents_binary'),
-                'v.quantized::text AS quantized_bits, v.rescore_halfvec::text AS vector_literal',
-            ],
-            default => throw new D\DomainFailure(D\Outcome::Incompatible, 'storage_format_unsupported'),
-        };
+        $format = VectorStorageFormat::fromString($this->space->storageFormat);
+        return [$format->table($this->db), $format->selectColumns()];
     }
 
+    /** @param array<string, mixed> $row */
     private function assertVector(array $row): void
     {
         if ($row['vector_literal'] === null || $row['space_digest'] !== $this->space->digest()->value) {
@@ -131,10 +126,7 @@ final readonly class PdoGenerationBackend implements GenerationReadBackend
         if (!is_string($row['vector_digest']) || preg_match('/^[0-9a-f]{64}$/', $row['vector_digest']) !== 1) {
             throw new D\DomainFailure(D\Outcome::Incompatible, 'vector_digest_mismatch');
         }
-        /** @var list<float|int> $values */
-        $values = json_decode($payload->literal, true, 512, JSON_THROW_ON_ERROR);
-        foreach ($values as $value) {
-            $f = (float) $value;
+        foreach ($payload->values as $f) {
             if (abs($f - self::roundToFloat16($f)) > 1e-4 * max(1.0, abs($f))) {
                 throw new D\DomainFailure(D\Outcome::Incompatible, 'vector_digest_mismatch');
             }
@@ -144,8 +136,8 @@ final readonly class PdoGenerationBackend implements GenerationReadBackend
             if (!is_string($bits) || strlen($bits) !== $this->space->dimensions || preg_match('/^[01]+$/', $bits) !== 1) {
                 throw new D\DomainFailure(D\Outcome::Incompatible, 'vector_digest_mismatch');
             }
-            foreach ($values as $index => $value) {
-                if ((float) $value !== 0.0 && ($value > 0 ? '1' : '0') !== $bits[$index]) {
+            foreach ($payload->values as $index => $f) {
+                if ($f !== 0.0 && ($f > 0 ? '1' : '0') !== $bits[$index]) {
                     throw new D\DomainFailure(D\Outcome::Incompatible, 'vector_digest_mismatch');
                 }
             }
@@ -212,6 +204,29 @@ final readonly class PdoGenerationBackend implements GenerationReadBackend
         return $this->inspect(new D\IndexManifest(StrictJson::decode($row['manifest_json']), $this->validator));
     }
 
+    /** Fast post-embed recheck of the pinned sealed generation metadata without re-hashing every vector. */
+    public function verifySealedMetadata(D\AuthorizedSearchScope $scope, ManifestView $view): ManifestView
+    {
+        if ($scope->embeddingSpaceDigest?->value !== $this->space->digest()->value) {
+            throw new D\DomainFailure(D\Outcome::Incompatible, 'space_mismatch');
+        }
+        $row = $this->db->row($this->sealedSql(), [$scope->tenantId->value, $scope->kbId->value,
+            $scope->snapshotId->value, $scope->generationId->value]);
+        if ($row === null) {
+            throw new D\DomainFailure(D\Outcome::Unavailable, 'sealed_generation_unavailable');
+        }
+        if (!hash_equals($view->candidate->digest->value, (string) $row['manifest_digest'])) {
+            return $this->inspect(new D\IndexManifest(StrictJson::decode($row['manifest_json']), $this->validator));
+        }
+        $generation = $this->generation($view);
+        $this->assertSpaceReceipt($view);
+        if ((int) $generation['chunk_count'] !== $view->count()) {
+            self::unreadable();
+        }
+
+        return $view;
+    }
+
     private function sealedSql(): string
     {
         $snapshots = $this->db->table('publication_snapshots');
@@ -219,7 +234,7 @@ final readonly class PdoGenerationBackend implements GenerationReadBackend
         $generations = $this->db->table('index_generations');
 
         return <<<SQL
-            SELECT g.manifest_json FROM $snapshots s
+            SELECT g.manifest_json, g.manifest_digest FROM $snapshots s
             JOIN $mapping sg ON sg.tenant_id=s.tenant_id AND sg.kb_id=s.kb_id AND sg.snapshot_id=s.id
             JOIN $generations g ON g.tenant_id=sg.tenant_id AND g.kb_id=sg.kb_id
                 AND g.id=sg.generation_id AND g.profile_id=sg.profile_id

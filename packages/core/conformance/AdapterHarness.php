@@ -60,6 +60,7 @@ final class AdapterHarness
         }
     }
 
+    /** @return array<string, mixed> */
     public function run(AdapterHost $host, HostProfile $profile, string $contract = 'all'): array
     {
         $known = array_map(static fn(JsonObject $c): string => $c->get('contract'), $this->manifest->get('cases'));
@@ -95,6 +96,10 @@ final class AdapterHarness
             'requiredCaseIds'=>$required,'cases'=>$cases,'optionalSuites'=>$unsupported,'qualification'=>'contract-fixtures-only'];
     }
 
+    /**
+     * @param list<array<string, mixed>> $cases
+     * @param list<string> $required
+     */
     public static function assertComplete(array $cases, array $required): void
     {
         $ids = array_column($cases, 'id');

@@ -90,7 +90,15 @@ def preflight(document) -> list[dict]:
     return pages
 
 
-def map_document(native, document, metadata: list[dict], job: dict, structured: bool = False) -> ParsedDocument:
+def map_document(
+    native,
+    document,
+    metadata: list[dict],
+    job: dict,
+    structured: bool = False,
+    verify_formulas: bool = False,
+) -> ParsedDocument:
+    structured = structured or verify_formulas
     pages = [dict(pageId=f"page-{i + 1}", physicalNo=i + 1, printedLabel=m["label"],
                   text="", textDigest=sha256(b""), status="ok") for i, m in enumerate(metadata)]
     blocks, assets, refs, diagnostics = [], [], [], []
@@ -224,30 +232,48 @@ def map_document(native, document, metadata: list[dict], job: dict, structured: 
               assets=refs, coverage=coverage)
     for block in blocks:
         if block["kind"] == "formula":
-            retain_formula(ir, block["blockId"])
+            retain_formula(ir, block["blockId"], verify_ast=verify_formulas)
     if len(assets) > job["limits"]["maxAssets"] or len(canonical(ir)) + sum(len(a.data) for a in assets) > int(job["limits"]["maxOutputBytes"]):
         raise Refusal("output_limit")
     return ParsedDocument(ir, tuple(assets))
 
 
-def parse(source: bytes, envelope: Envelope, model_root: Path = ROOT / "models", structured: bool = False) -> ParsedDocument:
+def parse(
+    source: bytes,
+    envelope: Envelope,
+    model_root: Path = ROOT / "models",
+    structured: bool = False,
+    verify_formulas: bool = False,
+) -> ParsedDocument:
     with offline_environment():
-        return _parse(source, envelope, model_root=model_root, structured=structured)
+        return _parse(
+            source,
+            envelope,
+            model_root=model_root,
+            structured=structured or verify_formulas,
+            verify_formulas=verify_formulas,
+        )
 
 
-def _parse(source: bytes, envelope: Envelope, model_root: Path = ROOT / "models", structured: bool = False) -> ParsedDocument:
+def _parse(
+    source: bytes,
+    envelope: Envelope,
+    model_root: Path = ROOT / "models",
+    structured: bool = False,
+    verify_formulas: bool = False,
+) -> ParsedDocument:
     from docling.datamodel.base_models import DocumentStream
-    from ...profiles import DOCLING, STRUCTURE
+    from ...profiles import DOCLING, FORMULA_SYMPY_VERIFY, STRUCTURE
 
     job = envelope.value
-    profile = STRUCTURE if structured else DOCLING
+    profile = FORMULA_SYMPY_VERIFY if verify_formulas else STRUCTURE if structured else DOCLING
     if job["parserProfile"] != profile.id or job["parserSignature"] != profile.signature:
         raise Refusal("profile_mismatch")
     if sha256(source) != job["inputDigest"]:
         raise Refusal("input_digest_mismatch", "denied")
     verify_dependencies()
     verify_models(model_root)
-    if structured:
+    if structured or verify_formulas:
         from ...structure.qualification import verify
         verify()
     with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
@@ -259,4 +285,11 @@ def _parse(source: bytes, envelope: Envelope, model_root: Path = ROOT / "models"
                                            raises_on_error=False, max_num_pages=job["limits"]["maxPages"])
             except (AttributeError, TypeError, ValueError, ImportError):
                 raise Refusal("docling_api_incompatible") from None
-            return map_document(converted.document, document, metadata, job, structured=structured)
+            return map_document(
+                converted.document,
+                document,
+                metadata,
+                job,
+                structured=structured or verify_formulas,
+                verify_formulas=verify_formulas,
+            )

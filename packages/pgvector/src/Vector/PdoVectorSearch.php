@@ -31,7 +31,7 @@ final readonly class PdoVectorSearch
 
         $values = SearchSql::values($scope, $query, $view);
         $exactParams = $storageFormat === 'binary_quantized'
-            ? [...$values, self::bitString($vector->literal), $k, $this->policy->oversampleFactor, $vector->literal, $k]
+            ? [...$values, VectorStorageFormat::bitString($vector->values), $k, $this->policy->oversampleFactor, $vector->literal, $k]
             : [...$values, $vector->literal, $k];
         $exact = $this->db->execute(SearchSql::exact($this->db, $storageFormat), $exactParams)->fetchAll(\PDO::FETCH_ASSOC);
         // The exact pass already visits the authorized corpus. Count before LIMIT
@@ -47,7 +47,10 @@ final readonly class PdoVectorSearch
         return $this->result($scope, $view, $fallback ? $exact : $ann, $count, $recall, $fallback);
     }
 
-    /** @param list<string|null> $values */
+    /**
+     * @param list<string|null> $values
+     * @return list<array<string, mixed>>
+     */
     private function ann(array $values, VectorPayload $vector, int $k, string $storageFormat): array
     {
         $name = 'kk_authorized_' . bin2hex(random_bytes(12));
@@ -77,7 +80,7 @@ final readonly class PdoVectorSearch
             $this->db->execute("SELECT pg_catalog.set_config('hnsw.max_scan_tuples', ?, true)", [(string) $this->policy->maxScanTuples]);
             $this->db->execute("SELECT pg_catalog.set_config('enable_seqscan', 'off', true)");
             if ($storageFormat === 'binary_quantized') {
-                $bits = self::bitString($vector->literal);
+                $bits = VectorStorageFormat::bitString($vector->values);
                 $rows = $this->db->execute("WITH coarse AS (
                         SELECT chunk_id, rescore_halfvec FROM $table
                         ORDER BY quantized OPERATOR(public.<~>) CAST(? AS bit varying), chunk_id COLLATE \"C\"
@@ -116,18 +119,7 @@ final readonly class PdoVectorSearch
         return $rows;
     }
 
-    private static function bitString(string $literal): string
-    {
-        /** @var list<float|int> $values */
-        $values = json_decode($literal, true, 512, JSON_THROW_ON_ERROR);
-        $bits = '';
-        foreach ($values as $value) {
-            $bits .= $value > 0 ? '1' : '0';
-        }
-
-        return $bits;
-    }
-
+    /** @param array<int, array<string, mixed>> $rows */
     private function result(D\AuthorizedSearchScope $scope, ManifestView $view, array $rows, int $count, ?float $recall, bool $fallback): SearchResult
     {
         $candidates = [];

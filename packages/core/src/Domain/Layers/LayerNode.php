@@ -4,11 +4,11 @@ declare(strict_types=1);
 namespace KnowKit\Domain\Layers;
 
 use KnowKit\Domain\{Fingerprint, LocalId, ValueGuard};
-use KnowKit\Domain\Contract\{ContractViolation, HashDomain, JsonObject};
+use KnowKit\Domain\Contract\{HashDomain, JsonObject};
 
 final readonly class LayerNode
 {
-    private const RULE_KEY_PATTERN = '/^[a-z][a-z0-9_]{0,31}(\.[a-z][a-z0-9_]{0,31}){0,3}$/D';
+    private Fingerprint $digest;
 
     /**
      * @param list<LayerId> $dependsOnLayerIds
@@ -34,38 +34,42 @@ final readonly class LayerNode
             throw new \InvalidArgumentException('Duplicate dependsOnLayerIds');
         }
 
-        if (count($lockedKeys) > 64 || count(array_unique($lockedKeys)) !== count($lockedKeys)) {
-            throw new \InvalidArgumentException('Unique list of up to 64 lockedKeys required');
-        }
-        foreach ($lockedKeys as $key) {
-            if (preg_match(self::RULE_KEY_PATTERN, $key) !== 1) {
-                throw new \InvalidArgumentException('Invalid lockedKeys entry');
-            }
-        }
-
-        if ($ruleValues->count() > 64) {
-            throw new \InvalidArgumentException('ruleValues exceeds 64 properties');
-        }
-        foreach ($ruleValues as $key => $value) {
-            if (preg_match(self::RULE_KEY_PATTERN, $key) !== 1) {
-                throw new \InvalidArgumentException('Invalid ruleValues key');
-            }
-            if (is_float($value)) {
-                throw new ContractViolation('non_integer_number');
-            }
-            if (!is_string($value) && !is_int($value) && !is_bool($value)) {
-                throw new \InvalidArgumentException('ruleValues values must be string, int, or bool');
-            }
-            if (is_string($value) && mb_strlen($value, 'UTF-8') > 256) {
-                throw new \InvalidArgumentException('ruleValues string exceeds 256 chars');
-            }
-        }
+        RuleValueValidator::assertKeyList($lockedKeys, 'lockedKeys');
+        RuleValueValidator::assertRuleMap($ruleValues, 'ruleValues');
 
         ValueGuard::objects($denySelectors, LocalId::class, 256);
         $denyValues = array_map(static fn(LocalId $id): string => $id->value, $denySelectors);
         if (count(array_unique($denyValues)) !== count($denyValues)) {
             throw new \InvalidArgumentException('Duplicate denySelectors');
         }
+
+        $this->digest = new Fingerprint(HashDomain::LayerNode->digest($this->toWireWithoutDigest()));
+    }
+
+    public static function fromWire(JsonObject $wire): self
+    {
+        $deps = array_map(static fn(string $id): LayerId => new LayerId($id), $wire->stringList('dependsOnLayerIds'));
+        $denies = array_map(static fn(string $id): LocalId => new LocalId($id), $wire->stringList('denySelectors'));
+        $budget = LayerBudgetPolicy::fromWire($wire->object('budget'));
+
+        $node = new self(
+            new LayerId($wire->string('layerId')),
+            $deps,
+            TrustTier::from($wire->string('trustTier')),
+            DeliveryMode::from($wire->string('deliveryMode')),
+            MergeStrategy::from($wire->string('mergeStrategy')),
+            DisclosureMode::from($wire->string('disclosureMode')),
+            $wire->stringList('lockedKeys'),
+            $wire->object('ruleValues'),
+            $denies,
+            $budget,
+            LayerBacking::fromWire($wire->object('backing')),
+        );
+        if ($wire->has('nodeDigest') && !hash_equals($node->digest->value, $wire->string('nodeDigest'))) {
+            throw new \KnowKit\Domain\DomainFailure(\KnowKit\Domain\Outcome::Incompatible, 'digest_mismatch');
+        }
+
+        return $node;
     }
 
     public function toWireWithoutDigest(): JsonObject
@@ -93,11 +97,11 @@ final readonly class LayerNode
 
     public function nodeDigest(): Fingerprint
     {
-        return new Fingerprint(HashDomain::LayerNode->digest($this->toWireWithoutDigest()));
+        return $this->digest;
     }
 
     public function toWire(): JsonObject
     {
-        return $this->toWireWithoutDigest()->with('nodeDigest', $this->nodeDigest()->value);
+        return $this->toWireWithoutDigest()->with('nodeDigest', $this->digest->value);
     }
 }

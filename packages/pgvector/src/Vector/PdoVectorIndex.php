@@ -70,14 +70,15 @@ final readonly class PdoVectorIndex implements VectorIndex
         if ($scope->embeddingSpaceDigest?->value !== $space->digest()->value) {
             self::spaceMismatch();
         }
-        $this->backend->sealed($scope);
+        // Full corpus verification before provider I/O ensures missing/tampered vectors abort before embedQuery.
+        $verified = $this->backend->sealed($scope);
         $vector = ($this->embedQuery)($scope, $query, $space)->payload($scope, $query, $space);
 
-        return $this->tx->run(function () use ($scope, $query, $k, $vector, $space): SearchResult {
+        return $this->tx->run(function () use ($scope, $query, $k, $verified, $vector, $space): SearchResult {
             $this->tx->lockTenant($scope->tenantId, D\LockMode::Share);
             $this->tx->lockKb($scope->kbId, D\LockMode::Share);
-            // Re-resolve after remote provider I/O; a rebuild cannot swap this pinned generation.
-            $view = $this->backend->sealed($scope);
+            // Re-verify pinned generation metadata under shared guards without re-hashing the whole corpus.
+            $view = $this->backend->verifySealedMetadata($scope, $verified);
 
             return (new PdoVectorSearch($this->db, $this->policy))->search($scope, $query, $k, $view, $vector, $space->storageFormat);
         });

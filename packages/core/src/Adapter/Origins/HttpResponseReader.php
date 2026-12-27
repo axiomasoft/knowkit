@@ -63,10 +63,18 @@ final class HttpResponseReader
             if ($name === 'set-cookie') {
                 continue;
             }
+            $value = trim($parts[2]);
             if (isset($headers[$name])) {
-                throw new DomainFailure(Outcome::Incompatible, 'origin_headers');
+                if (in_array($name, [
+                    'content-length', 'content-encoding', 'transfer-encoding', 'host', 'location',
+                    'content-type', 'content-range', 'content-disposition', 'etag', 'last-modified', 'content-digest',
+                ], true)) {
+                    throw new DomainFailure(Outcome::Incompatible, 'origin_headers');
+                }
+                $headers[$name] .= ', ' . $value;
+            } else {
+                $headers[$name] = $value;
             }
-            $headers[$name] = trim($parts[2]);
         }
 
         return [(int) $match[1], $headers];

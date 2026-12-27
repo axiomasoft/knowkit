@@ -12,6 +12,10 @@ abstract class PolicyCheckedEmbeddingProvider implements EmbeddingProvider
     public function __construct(private readonly AccessPolicy $policy, private readonly EgressPolicy $egress,
         private readonly Clock $clock) {}
 
+    /**
+     * @param list<EmbeddingInput> $inputs
+     * @return Result<EmbeddingBatch>
+     */
     final public function embedDocuments(EmbeddingAccess $access, array $inputs, SpaceRef $space): Result
     {
         try {
@@ -32,6 +36,7 @@ abstract class PolicyCheckedEmbeddingProvider implements EmbeddingProvider
         }
     }
 
+    /** @return Result<Vector> */
     final public function embedQuery(EmbeddingAccess $access, QueryInput $input, SpaceRef $space): Result
     {
         try {

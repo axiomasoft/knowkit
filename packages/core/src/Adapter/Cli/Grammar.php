@@ -83,6 +83,10 @@ final readonly class Grammar
             isset($options['expected-revision']) ? new D\Decimal($options['expected-revision']) : null, $upload);
     }
 
+    /**
+     * @param list<string> $arguments
+     * @return array{json?: true, input?: string, file?: string, 'idempotency-key'?: string, 'expected-epoch'?: string, 'expected-revision'?: string}
+     */
     private function options(array $arguments): array
     {
         $options = [];
@@ -110,6 +114,7 @@ final readonly class Grammar
         return $options;
     }
 
+    /** @param array{json?: true, input?: string, file?: string, 'idempotency-key'?: string, 'expected-epoch'?: string, 'expected-revision'?: string} $options */
     private function mutationOptions(string $name, array $options, bool $mutation): void
     {
         if ($mutation && !isset($options['idempotency-key'])) {
@@ -193,6 +198,7 @@ final readonly class Grammar
         }
     }
 
+    /** @param array<string, string> $fields */
     private function shape(mixed $wire, array $fields): void
     {
         if (!$wire instanceof JsonObject || count($wire) !== count($fields) || array_diff($wire->keys(), array_keys($fields)) !== []) {

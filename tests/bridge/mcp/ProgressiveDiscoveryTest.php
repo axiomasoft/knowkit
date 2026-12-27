@@ -45,7 +45,7 @@ final class ProgressiveDiscoveryTest extends TestCase
             ];
         }
 
-        foreach ($toolsIndex as $entry) {
+        foreach ($toolsIndex as $idx => $entry) {
             $name = $entry['name'];
             $properties = [];
             for ($p = 1; $p <= 20; ++$p) {
@@ -62,6 +62,7 @@ final class ProgressiveDiscoveryTest extends TestCase
                 'required' => ['param_1'],
                 'properties' => $properties,
             ];
+            $toolsIndex[$idx]['schemaDigest'] = hash('sha256', Jcs::canonicalize($fullSchemas[$name]));
         }
 
         $transport = (new ScriptedMcpTransport())

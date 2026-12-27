@@ -34,11 +34,25 @@ final readonly class AuthorizedSearchScope
         $wire = $grant->toWire();
         if ($wire->get('grantEpoch') !== $scope->policyEpoch->value) { throw new DomainFailure(Outcome::Denied, 'POLICY_CHANGED'); }
         if ((new UtcInstant($wire->get('expiresAt')))->compare($now) <= 0) { throw new DomainFailure(Outcome::Denied, 'POLICY_CHANGED'); }
-        $allowed = array_values(array_filter($eligibleVersions, static fn(SourceVersionId $id): bool =>
-            in_array($id->value, $wire->get('allowedSourceVersionIds'), true)));
+        $allowedByGrant = array_flip($wire->stringList('allowedSourceVersionIds'));
+        $allowed = [];
+        foreach ($eligibleVersions as $id) {
+            if (isset($allowedByGrant[$id->value])) {
+                $allowed[] = $id;
+            }
+        }
         if ($query?->sourceVersionIds !== null) {
-            $requested = array_map(static fn(SourceVersionId $id): string => $id->value, $query->sourceVersionIds);
-            $allowed = array_values(array_filter($allowed, static fn(SourceVersionId $id): bool => in_array($id->value, $requested, true)));
+            $requested = [];
+            foreach ($query->sourceVersionIds as $id) {
+                $requested[$id->value] = true;
+            }
+            $filtered = [];
+            foreach ($allowed as $id) {
+                if (isset($requested[$id->value])) {
+                    $filtered[] = $id;
+                }
+            }
+            $allowed = $filtered;
         }
         // Collection filters need authoritative memberships. Do not guess them or broaden the universe.
         if ($query?->collectionIds !== null) {
@@ -48,13 +62,27 @@ final readonly class AuthorizedSearchScope
             if (!$memberships->scope->equals($scope)) {
                 throw new DomainFailure(Outcome::Denied, 'scope_mismatch');
             }
-            $collections = array_values(array_intersect(
-                array_map(static fn(CollectionId $id): string => $id->value, $query->collectionIds),
-                $wire->get('allowedCollectionIds')));
-            $allowed = array_values(array_filter($allowed, static function (SourceVersionId $id) use ($memberships, $collections): bool {
-                $memberOf = array_map(static fn(CollectionId $id): string => $id->value, $memberships->bySourceVersion[$id->value] ?? []);
-                return array_intersect($collections, $memberOf) !== [];
-            }));
+            $grantCollections = array_flip($wire->stringList('allowedCollectionIds'));
+            $collections = [];
+            foreach ($query->collectionIds as $id) {
+                if (isset($grantCollections[$id->value])) {
+                    $collections[$id->value] = true;
+                }
+            }
+            if ($collections === []) {
+                $allowed = [];
+            } else {
+                $filtered = [];
+                foreach ($allowed as $id) {
+                    foreach ($memberships->bySourceVersion[$id->value] ?? [] as $memberCollection) {
+                        if (isset($collections[$memberCollection->value])) {
+                            $filtered[] = $id;
+                            break;
+                        }
+                    }
+                }
+                $allowed = $filtered;
+            }
         }
         $binding = new Sha256($wire->get('policyBindingDigest'));
         return new self($scope->tenantId, $scope->kbId, $snapshot->snapshotId, $generation, $allowed, $binding,
@@ -91,6 +119,38 @@ final readonly class AuthorizedSearchScope
             'allowedSourceVersionIds'=>array_map(static fn(SourceVersionId $id): string => $id->value, $this->allowedSourceVersionIds),
             'policyBindingDigest'=>$this->policyBindingDigest->value,'embeddingSpaceDigest'=>$this->embeddingSpaceDigest?->value]);
     }
+    /** @param list<self> $scopes */
+    public function withMergedAllowedVersions(array $scopes): self
+    {
+        $merged = [];
+        foreach ($this->allowedSourceVersionIds as $id) {
+            $merged[$id->value] = $id;
+        }
+        foreach ($scopes as $other) {
+            if (!$this->tenantId->equals($other->tenantId)
+                || !$this->hostScopeHash->equals($other->hostScopeHash)) {
+                throw new DomainFailure(Outcome::Denied, 'scope_mismatch');
+            }
+            foreach ($other->allowedSourceVersionIds as $id) {
+                $merged[$id->value] ??= $id;
+            }
+        }
+        $ids = array_values($merged);
+        usort($ids, static fn(SourceVersionId $a, SourceVersionId $b): int => strcmp($a->value, $b->value));
+
+        return new self(
+            $this->tenantId,
+            $this->kbId,
+            $this->snapshotId,
+            $this->generationId,
+            $ids,
+            $this->policyBindingDigest,
+            $this->embeddingSpaceDigest,
+            $this->hostScopeHash,
+            $this->scopeBindingDigest,
+        );
+    }
+
     public function assertCandidate(ChunkRef $ref): void
     {
         if (!$this->tenantId->equals($ref->revisionRef->sourceRef->tenantId)

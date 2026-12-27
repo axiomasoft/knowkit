@@ -8,7 +8,4 @@ parameters:
         - packages/pgvector/src
         - tools/qa.php
         - tests/tooling/baseline
-    ignoreErrors:
-        - identifier: missingType.iterableValue
-        - identifier: missingType.generics
     tmpDir: vendor/.phpstan-cache

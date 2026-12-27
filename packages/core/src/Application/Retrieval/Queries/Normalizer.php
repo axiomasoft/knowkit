@@ -10,8 +10,10 @@ use KnowKit\Domain\Query;
 use KnowKit\Domain\QueryBinding;
 use KnowKit\Domain\SelectionLimits;
 
+use KnowKit\Port\QueryNormalizer;
+
 /** Adapted from AgenTools Query: whitespace only; exact identifier case is preserved. */
-final readonly class Normalizer
+final readonly class Normalizer implements QueryNormalizer
 {
     public function bind(
         Query $query,

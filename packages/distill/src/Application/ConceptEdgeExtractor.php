@@ -7,7 +7,7 @@ namespace KnowKit\Distill\Application;
 use KnowKit\Application\Access\{AccessContext, PolicyChecks};
 use KnowKit\Distill\Domain\{DistillJobKinds, DistillProfile, DistillRequest};
 use KnowKit\Distill\Port\DistillModelTransport;
-use KnowKit\Domain\Contract\{ContractValidator, HashDomain, Jcs, JsonObject, StrictJson};
+use KnowKit\Domain\Contract\{ContractValidator, ContractViolation, HashDomain, Jcs, JsonObject, StrictJson};
 use KnowKit\Domain\{ChunkId, ConceptEdge, DocumentRevisionRef, DomainFailure, Outcome, ResourceRef, Scope, TenantId, Ulid};
 
 /** Extracts directed ConceptEdge relations under EgressPolicy and validates against concept-edges.schema.json. */
@@ -64,9 +64,18 @@ final readonly class ConceptEdgeExtractor
         );
 
         $raw = $output->assertUsable($profile->maxOutputBytes);
-        $decoded = StrictJson::decode($raw, $profile->maxOutputBytes);
+        try {
+            $decoded = StrictJson::decode($raw, $profile->maxOutputBytes);
+        } catch (ContractViolation) {
+            throw new DomainFailure(Outcome::Incompatible, 'invalid_concept_edges');
+        }
         if (!$decoded instanceof JsonObject || !is_array($decoded->get('edges'))) {
             throw new DomainFailure(Outcome::Incompatible, 'invalid_concept_edges');
+        }
+
+        $allowedChunks = [];
+        foreach ($chunks as $chunk) {
+            $allowedChunks[$chunk['chunkId']->value] = true;
         }
 
         /** @var list<ConceptEdge> $edges */
@@ -81,6 +90,9 @@ final readonly class ConceptEdgeExtractor
             $weightBps = $item->get('weightBps');
             $origin = $item->get('origin');
             if (!is_string($from) || !is_string($to) || !is_string($relation) || !is_int($weightBps) || !is_string($origin)) {
+                throw new DomainFailure(Outcome::Incompatible, 'invalid_concept_edges');
+            }
+            if (!isset($allowedChunks[$from]) || !isset($allowedChunks[$to])) {
                 throw new DomainFailure(Outcome::Incompatible, 'invalid_concept_edges');
             }
             try {

@@ -4,8 +4,10 @@ declare(strict_types=1);
 namespace KnowKit\Bridge\Mcp\Client;
 
 use KnowKit\Domain\Contract\Jcs;
+use KnowKit\Domain\DomainFailure;
 use KnowKit\Domain\Layers\DeliveryMode;
 use KnowKit\Domain\Layers\TrustTier;
+use KnowKit\Domain\Outcome;
 
 final class McpToolCatalogLayer
 {
@@ -141,8 +143,10 @@ final class McpToolCatalogLayer
 
         $selected = array_slice($scored, 0, $limit);
         $byServer = [];
+        $descriptorsByServer = [];
         foreach ($selected as $row) {
             $desc = $row['descriptor'];
+            $descriptorsByServer[$desc->serverId][$desc->toolName] = $desc;
             if (!isset($this->schemaCache[$desc->serverId][$desc->toolName])) {
                 $byServer[$desc->serverId][] = $desc->toolName;
             }
@@ -152,12 +156,17 @@ final class McpToolCatalogLayer
             $response = $this->transport->call($serverId, 'tools/schemas', ['names' => $toolNames]);
             $schemas = is_array($response['schemas'] ?? null) ? $response['schemas'] : [];
             foreach ($schemas as $toolName => $rawSchema) {
-                if (is_string($toolName) && is_array($rawSchema)) {
-                    $canonicalJson = Jcs::canonicalize($rawSchema);
-                    /** @var array<string, mixed> $canonicalSchema */
-                    $canonicalSchema = json_decode($canonicalJson, true, 512, JSON_THROW_ON_ERROR);
-                    $this->schemaCache[$serverId][$toolName] = $canonicalSchema;
+                if (!is_string($toolName) || !is_array($rawSchema)) {
+                    continue;
                 }
+                $canonicalJson = Jcs::canonicalize($rawSchema);
+                $expected = $descriptorsByServer[$serverId][$toolName]->schemaDigest ?? null;
+                if ($expected !== null && !hash_equals($expected, hash('sha256', $canonicalJson))) {
+                    throw new DomainFailure(Outcome::Incompatible, 'tool_schema_digest_mismatch');
+                }
+                /** @var array<string, mixed> $canonicalSchema */
+                $canonicalSchema = json_decode($canonicalJson, true, 512, JSON_THROW_ON_ERROR);
+                $this->schemaCache[$serverId][$toolName] = $canonicalSchema;
             }
         }
 

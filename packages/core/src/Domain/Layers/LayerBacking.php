@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 namespace KnowKit\Domain\Layers;
 
-use KnowKit\Domain\{LocalId, Sha256, SnapshotRef, TenantId, Ulid, ValueGuard};
+use KnowKit\Domain\{Fingerprint, KbId, LocalId, Sha256, SnapshotId, SnapshotRef, TenantId, Ulid, ValueGuard};
 use KnowKit\Domain\Contract\JsonObject;
 
 final readonly class LayerBacking
@@ -54,6 +54,41 @@ final readonly class LayerBacking
     public static function overlay(LocalId $overlayKey): self
     {
         return new self('overlay', overlayKey: $overlayKey);
+    }
+
+    public static function fromWire(JsonObject $wire): self
+    {
+        $kind = $wire->string('kind');
+
+        return match ($kind) {
+            'directive' => self::directive(
+                new Ulid($wire->string('directiveId')),
+                new Sha256($wire->string('directiveDigest')),
+            ),
+            'snapshot' => self::snapshot(
+                self::snapshotRefFromWire($wire->object('snapshotRef')),
+            ),
+            'catalog_mount' => self::catalogMount(
+                new Ulid($wire->string('catalogMountId')),
+                new TenantId($wire->string('catalogTenantId')),
+                new Sha256($wire->string('mountGrantDigest')),
+            ),
+            'tool_catalog' => self::toolCatalog(
+                array_map(static fn(string $id): LocalId => new LocalId($id), $wire->stringList('serverIds')),
+            ),
+            'overlay' => self::overlay(new LocalId($wire->string('overlayKey'))),
+            default => throw new \InvalidArgumentException('Unknown LayerBacking kind: ' . $kind),
+        };
+    }
+
+    private static function snapshotRefFromWire(JsonObject $wire): SnapshotRef
+    {
+        return new SnapshotRef(
+            new TenantId($wire->string('tenantId')),
+            new KbId($wire->string('kbId')),
+            new SnapshotId($wire->string('snapshotId')),
+            new Fingerprint($wire->string('manifestDigest')),
+        );
     }
 
     public function toWire(): JsonObject

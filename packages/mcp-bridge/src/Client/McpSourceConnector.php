@@ -49,8 +49,25 @@ final readonly class McpSourceConnector implements SourceConnector
         $allPages = true;
         $capped = false;
 
+        $seenCursors = [];
+        $pageCount = 0;
+        $maxPages = 1000;
         try {
             do {
+                if (++$pageCount > $maxPages) {
+                    $allPages = false;
+                    $capped = true;
+                    $failures[] = 'pagination_incomplete';
+                    break;
+                }
+                if ($cursor !== null) {
+                    if (isset($seenCursors[$cursor])) {
+                        $allPages = false;
+                        $failures[] = 'pagination_incomplete';
+                        break;
+                    }
+                    $seenCursors[$cursor] = true;
+                }
                 $params = ['selector' => $request->selector];
                 if ($cursor !== null) {
                     $params['cursor'] = $cursor;
