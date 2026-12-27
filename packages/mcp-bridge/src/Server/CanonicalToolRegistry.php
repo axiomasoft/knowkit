@@ -67,10 +67,12 @@ final class CanonicalToolRegistry
         ksort($this->schemaDigests, SORT_STRING);
     }
 
+    /** @param list<McpTool> $extraTools */
     public static function withDefaultTools(
         McpBackend $backend,
         ?AccessPolicy $accessPolicy = null,
         ?Clock $clock = null,
+        array $extraTools = [],
     ): self {
         return new self([
             new NavigateOutlineTool($backend, $accessPolicy, $clock),
@@ -78,6 +80,7 @@ final class CanonicalToolRegistry
             new DiscloseEvidenceTool($backend, $accessPolicy, $clock),
             new ReadUnitsTool($backend, $accessPolicy, $clock),
             new VerifyGroundingTool($backend, $accessPolicy, $clock),
+            ...$extraTools,
         ]);
     }
 

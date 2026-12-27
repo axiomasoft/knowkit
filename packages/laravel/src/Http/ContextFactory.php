@@ -21,15 +21,21 @@ final readonly class ContextFactory
     public function __construct(
         private HttpIdentity $identity,
         private int $maxBodyBytes = self::MAX_BODY_BYTES,
+        private ?string $guard = null,
     ) {
         if ($maxBodyBytes < 1) {
             throw new \InvalidArgumentException('maxBodyBytes must be >= 1');
+        }
+        if ($guard !== null && trim($guard) === '') {
+            throw new \InvalidArgumentException('guard must be non-empty when specified');
         }
     }
 
     public function fromRequest(Request $request): AccessContext
     {
-        $user = $request->user();
+        $routeGuard = $request->route()?->defaults['knowkit_guard'] ?? null;
+        $effectiveGuard = is_string($routeGuard) && $routeGuard !== '' ? $routeGuard : $this->guard;
+        $user = $request->user($effectiveGuard);
         if (!$user instanceof Authenticatable) {
             throw new DomainFailure(outcome: Outcome::Denied, errorCode: 'unauthenticated');
         }

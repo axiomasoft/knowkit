@@ -22,6 +22,8 @@ final readonly class Server
         private IdGenerator $ids,
         private Limits\RequestQuotas $quotas = new Limits\RequestQuotas(),
         private ?D\InstanceId $instanceId = null,
+        private Limits\ServerLimits $limits = new Limits\ServerLimits(),
+        private ?HttpObserver $observer = null,
     ) {}
 
     public static function forInstance(
@@ -32,6 +34,8 @@ final readonly class Server
         CommandFactory $commands,
         IdGenerator $ids,
         Limits\RequestQuotas $quotas = new Limits\RequestQuotas(),
+        Limits\ServerLimits $limits = new Limits\ServerLimits(),
+        ?HttpObserver $observer = null,
     ): self {
         return new self(
             authenticator: $authenticator,
@@ -41,6 +45,8 @@ final readonly class Server
             ids: $ids,
             quotas: $quotas,
             instanceId: $instanceId,
+            limits: $limits,
+            observer: $observer,
         );
     }
 
@@ -57,7 +63,12 @@ final readonly class Server
         try {
             return $this->authenticated(request: $request, requestId: $requestId);
         } catch (InputFailure $failure) {
-            return Response::error(status: $failure->status, code: $failure->errorCode, requestId: $requestId);
+            return Response::error(
+                status: $failure->status,
+                code: $failure->errorCode,
+                requestId: $requestId,
+                retryAfterSeconds: $this->limits->retryAfterSeconds,
+            );
         } catch (D\DomainFailure $failure) {
             return Response::reply(
                 reply: new Reply(D\Result::failure(failure: $failure, retryable: $failure->outcome === D\Outcome::Unavailable)),
@@ -66,9 +77,15 @@ final readonly class Server
                     epoch: false, revision: false, successStatus: 200,
                 ),
                 requestId: $requestId,
+                retryAfterSeconds: $this->limits->retryAfterSeconds,
             );
         } catch (\Throwable) {
-            return Response::error(status: 500, code: 'internal_error', requestId: $requestId);
+            return Response::error(
+                status: 500,
+                code: 'internal_error',
+                requestId: $requestId,
+                retryAfterSeconds: $this->limits->retryAfterSeconds,
+            );
         } finally {
             while (ob_get_level() > $level) {
                 ob_end_clean();
@@ -95,11 +112,38 @@ final readonly class Server
             request: $request, route: $route, parameters: $parameters, requestId: $requestId, host: $host,
         );
         $context->assertCurrent();
+        $started = hrtime(true);
         $permit = $this->quotas->acquire(tenant: $context->scope()->tenantId, operation: $route->operation);
         try {
+            if ($this->observer !== null) {
+                try {
+                    $this->observer->beforeExecute($context, $route, $requestId);
+                } catch (\Throwable) {
+                    // Observers must never block or fail authenticated requests.
+                }
+            }
             $reply = $this->execute(command: $command, context: $context);
+            $response = Response::reply(
+                reply: $reply,
+                route: $route,
+                requestId: $requestId,
+                retryAfterSeconds: $this->limits->retryAfterSeconds,
+            );
+            if ($this->observer !== null) {
+                try {
+                    $this->observer->afterResponse(
+                        $context,
+                        $route,
+                        $requestId,
+                        $response->status,
+                        intdiv(hrtime(true) - $started, 1000000),
+                    );
+                } catch (\Throwable) {
+                    // Observers must never turn committed responses into failures.
+                }
+            }
 
-            return Response::reply(reply: $reply, route: $route, requestId: $requestId);
+            return $response;
         } finally {
             $permit?->release();
         }
@@ -158,7 +202,7 @@ final readonly class Server
 
     private function body(Request $request, Route $route): JsonObject
     {
-        $limit = $route->operation === 'addVersion' ? 1403000 : 262144;
+        $limit = $this->limits->bodyLimitFor($route->operation);
         $bytes = $request->read($limit);
         if ($route->method === 'GET') {
             if ($bytes !== '') {

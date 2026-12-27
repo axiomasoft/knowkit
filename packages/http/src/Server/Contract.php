@@ -16,28 +16,49 @@ final readonly class Contract
     public JsonObject $document;
     private SchemaSet $schemas;
 
-    public function __construct()
-    {
-        $shared = self::shared();
+    /** @var list<Route> */
+    private array $routes;
+
+    public function __construct(
+        public string $basePath = '/v1',
+        ?string $openApiPath = null,
+    ) {
+        if (str_contains($basePath, '..') || preg_match('/\A(?:\/[a-zA-Z0-9._-]+){1,8}\z/D', $basePath) !== 1) {
+            throw new \InvalidArgumentException('Safe HTTP basePath required');
+        }
+        $path = $openApiPath ?? (dirname(__DIR__, 2) . '/resources/openapi.json');
+        $resolved = realpath($path);
+        if ($resolved === false || !is_file($resolved)) {
+            throw new \InvalidArgumentException('Readable OpenAPI contract file required');
+        }
+
+        $shared = self::shared($resolved, $basePath);
         $this->document = $shared['document'];
         $this->schemas = $shared['schemas'];
+        $this->routes = $shared['routes'];
     }
 
     /** @return list<Route> */
     public function routes(): array
     {
-        return self::shared()['routes'];
+        return $this->routes;
     }
 
     /** @return array{document: JsonObject, schemas: SchemaSet, routes: list<Route>} */
-    private static function shared(): array
+    private static function shared(string $resolvedPath, string $basePath): array
     {
-        static $shared = null;
-        if ($shared === null) {
-            $document = StrictJson::decode(
-                (string) file_get_contents(dirname(__DIR__, 2) . '/resources/openapi.json'),
-                4194304,
-            );
+        /** @var array<string, array{document: JsonObject, schemas: SchemaSet, routes: list<Route>}> $cache */
+        static $cache = [];
+        $cacheKey = $resolvedPath . "\0" . $basePath;
+        if (!isset($cache[$cacheKey])) {
+            $raw = file_get_contents($resolvedPath);
+            if ($raw === false) {
+                throw new \InvalidArgumentException('Cannot read OpenAPI contract file');
+            }
+            $document = StrictJson::decode($raw, 4194304);
+            if (!$document instanceof JsonObject) {
+                throw new \InvalidArgumentException('OpenAPI contract must be a JSON object');
+            }
             $definitions = self::definitions($document->get('components')->get('schemas'));
             $schemas = [];
             foreach ($definitions as $name => $definition) {
@@ -51,7 +72,7 @@ final readonly class Contract
             foreach ($document->get('paths') as $path => $methods) {
                 foreach ($methods as $method => $operation) {
                     $routes[] = new Route(
-                        method: strtoupper($method), path: '/v1' . $path,
+                        method: strtoupper($method), path: $basePath . $path,
                         operation: $operation->get('operationId'), schema: $operation->get('x-knowkit-schema'),
                         mutation: $operation->get('x-knowkit-mutation'), epoch: $operation->get('x-knowkit-epoch'),
                         revision: $operation->get('x-knowkit-revision'), successStatus: $operation->get('x-knowkit-success'),
@@ -59,10 +80,10 @@ final readonly class Contract
                     );
                 }
             }
-            $shared = ['document' => $document, 'schemas' => new SchemaSet($schemas), 'routes' => $routes];
+            $cache[$cacheKey] = ['document' => $document, 'schemas' => new SchemaSet($schemas), 'routes' => $routes];
         }
 
-        return $shared;
+        return $cache[$cacheKey];
     }
 
     /** @return array{Route, array<string, \KnowKit\Domain\Ulid>} */

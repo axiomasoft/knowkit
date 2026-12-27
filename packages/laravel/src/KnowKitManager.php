@@ -100,13 +100,17 @@ final class KnowKitManager
         return $this->registry->readinessAll();
     }
 
-    /** @return list<array{id: InstanceId, registrar: mixed}> */
+    /** @return list<array{id: InstanceId, registrar: mixed, guard: ?string}> */
     public function enabledHttpRegistrars(): array
     {
         $registrars = [];
         foreach ($this->configs as $config) {
             if ($config->httpEnabled) {
-                $registrars[] = ['id' => $config->id, 'registrar' => $config->registrar];
+                $registrars[] = [
+                    'id' => $config->id,
+                    'registrar' => $config->registrar,
+                    'guard' => $config->httpGuard,
+                ];
             }
         }
 
