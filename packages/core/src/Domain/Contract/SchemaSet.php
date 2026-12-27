@@ -23,8 +23,68 @@ final class SchemaSet
         'x-knowkit-maxDocumentBytes', 'x-knowkit-schemaVersion',
     ];
 
+    private const NON_ASCII_BYTES =
+        "\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f" .
+        "\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f" .
+        "\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf" .
+        "\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf" .
+        "\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf" .
+        "\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf" .
+        "\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef" .
+        "\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff";
+
     /** @var array<string, array<string, array{0: mixed, 1: string}>> Pre-resolved $ref targets keyed by base schema ID then $ref string. */
     private array $refCache = [];
+
+    /**
+     * Pre-extracted schema descriptors keyed by spl_object_id(JsonObject).
+     *
+     * @var array<int, array{
+     *     type: string|list<string>|null,
+     *     ref: array{0: mixed, 1: string}|null,
+     *     hasConst: bool,
+     *     const: mixed,
+     *     enumStrings: array<string, true>|null,
+     *     enum: list<mixed>|null,
+     *     required: list<string>|null,
+     *     properties: array<string, mixed>|null,
+     *     hasAdditional: bool,
+     *     additional: mixed,
+     *     hasPropertyNames: bool,
+     *     propertyNames: mixed,
+     *     minProperties: ?int,
+     *     maxProperties: ?int,
+     *     lessThan: array{pairs: list<array{0: string, 1: string}>, orEqual: bool, code: string}|null,
+     *     hasItems: bool,
+     *     items: mixed,
+     *     minItems: ?int,
+     *     maxItems: ?int,
+     *     uniqueItems: bool,
+     *     hasContains: bool,
+     *     contains: mixed,
+     *     uniqueBy: ?string,
+     *     sortedBy: list<string>|null,
+     *     minLength: ?int,
+     *     maxLength: ?int,
+     *     pattern: ?string,
+     *     decimalMax: ?string,
+     *     decimalMaxLen: int,
+     *     minimum: ?int,
+     *     maximum: ?int,
+     *     allOf: list<mixed>|null,
+     *     hasIf: bool,
+     *     if: mixed,
+     *     hasThen: bool,
+     *     then: mixed,
+     *     hasElse: bool,
+     *     else: mixed,
+     *     unevaluatedFalse: bool
+     * }>
+     */
+    private array $compiled = [];
+
+    /** @var list<string|int> */
+    private array $pathSegments = [];
 
     /** @param array<string, mixed> $schemas decoded schema documents keyed by $id (validated here) */
     public function __construct(private readonly array $schemas)
@@ -62,8 +122,13 @@ final class SchemaSet
     public function validate(mixed $instance, string $schemaId): array
     {
         $errors = [];
-        $this->evaluate($this->root($schemaId), $instance, '', $schemaId, $errors);
-        return self::sortErrors($errors);
+        $this->pathSegments = [];
+        try {
+            $this->evaluate($this->root($schemaId), $instance, $schemaId, $errors, false);
+        } finally {
+            $this->pathSegments = [];
+        }
+        return $errors === [] ? [] : self::sortErrors($errors);
     }
 
     /**
@@ -90,18 +155,13 @@ final class SchemaSet
     public static function jsonEqual(mixed $left, mixed $right): bool
     {
         if ($left instanceof JsonObject && $right instanceof JsonObject) {
-            if ($left->count() !== $right->count()) {
+            $leftMembers = $left->members();
+            $rightMembers = $right->members();
+            if (count($leftMembers) !== count($rightMembers)) {
                 return false;
             }
-            $keys = $left->keys();
-            $other = $right->keys();
-            sort($keys, SORT_STRING);
-            sort($other, SORT_STRING);
-            if ($keys !== $other) {
-                return false;
-            }
-            foreach ($keys as $key) {
-                if (!self::jsonEqual($left->get($key), $right->get($key))) {
+            foreach ($leftMembers as $key => $val) {
+                if (!array_key_exists($key, $rightMembers) || !self::jsonEqual($val, $rightMembers[$key])) {
                     return false;
                 }
             }
@@ -139,18 +199,22 @@ final class SchemaSet
         if ($schema->has('unevaluatedProperties') && $schema->get('unevaluatedProperties') !== false) {
             throw new \LogicException('unevaluatedProperties must be false');
         }
+        $compiledPattern = null;
         if ($schema->has('pattern')) {
             $pattern = $schema->get('pattern');
             if (!is_string($pattern) || !str_starts_with($pattern, '^') || !str_ends_with($pattern, '$') || str_contains($pattern, '#')) {
                 throw new \LogicException('pattern must be anchored and #-free');
             }
+            $compiledPattern = '#' . $pattern . '#Du';
         }
+        $resolvedRef = null;
         if ($schema->has('$ref')) {
-            $this->resolve((string) $schema->get('$ref'), $base);
+            $resolvedRef = $this->resolve((string) $schema->get('$ref'), $base);
         }
         foreach (['properties', '$defs'] as $keyword) {
-            if ($schema->get($keyword) instanceof JsonObject) {
-                foreach ($schema->get($keyword) as $child) {
+            $obj = $schema->get($keyword);
+            if ($obj instanceof JsonObject) {
+                foreach ($obj->members() as $child) {
                     $this->lint($child, $base);
                 }
             }
@@ -160,9 +224,118 @@ final class SchemaSet
                 $this->lint($schema->get($keyword), $base);
             }
         }
-        foreach ((array) $schema->get('allOf') as $child) {
-            $this->lint($child, $base);
+        $allOfRaw = $schema->get('allOf');
+        $allOf = is_array($allOfRaw) ? array_values($allOfRaw) : null;
+        if ($allOf !== null) {
+            foreach ($allOf as $child) {
+                $this->lint($child, $base);
+            }
         }
+
+        $enumStrings = null;
+        $enum = null;
+        if ($schema->has('enum')) {
+            $rawEnum = $schema->get('enum');
+            if (is_array($rawEnum)) {
+                $enum = array_values($rawEnum);
+                $allStrings = true;
+                $map = [];
+                foreach ($enum as $option) {
+                    if (!is_string($option)) {
+                        $allStrings = false;
+                        break;
+                    }
+                    $map[$option] = true;
+                }
+                if ($allStrings) {
+                    $enumStrings = $map;
+                }
+            }
+        }
+
+        $typeRaw = $schema->get('type');
+        $type = null;
+        if (is_string($typeRaw)) {
+            $type = $typeRaw;
+        } elseif (is_array($typeRaw)) {
+            $type = array_values(array_map(static fn(mixed $t): string => (string) $t, $typeRaw));
+        }
+
+        $requiredRaw = $schema->get('required');
+        $required = is_array($requiredRaw) && $requiredRaw !== []
+            ? array_values(array_map(static fn(mixed $k): string => (string) $k, $requiredRaw))
+            : null;
+
+        $propertiesObj = $schema->get('properties');
+        $properties = $propertiesObj instanceof JsonObject ? $propertiesObj->members() : null;
+
+        $lessThan = null;
+        $rule = $schema->get('x-knowkit-lessThan');
+        if ($rule instanceof JsonObject) {
+            $pairs = [];
+            foreach ((array) $rule->get('pairs') as $pair) {
+                if (is_array($pair) && isset($pair[0], $pair[1])) {
+                    $pairs[] = [(string) $pair[0], (string) $pair[1]];
+                }
+            }
+            $lessThan = [
+                'pairs' => $pairs,
+                'orEqual' => $rule->get('orEqual') === true,
+                'code' => (string) $rule->get('code'),
+            ];
+        }
+
+        $sortedByRaw = $schema->get('x-knowkit-sortedBy');
+        $sortedBy = is_array($sortedByRaw)
+            ? array_values(array_map(static fn(mixed $k): string => (string) $k, $sortedByRaw))
+            : null;
+
+        $decimalMaxRaw = $schema->get('x-knowkit-decimalMax');
+        $decimalMax = is_string($decimalMaxRaw) ? $decimalMaxRaw : null;
+
+        $uniqueByRaw = $schema->get('x-knowkit-uniqueBy');
+
+        $this->compiled[spl_object_id($schema)] = [
+            'type' => $type,
+            'ref' => $resolvedRef,
+            'hasConst' => $schema->has('const'),
+            'const' => $schema->get('const'),
+            'enumStrings' => $enumStrings,
+            'enum' => $enum,
+            'required' => $required,
+            'properties' => $properties,
+            'hasAdditional' => $schema->has('additionalProperties'),
+            'additional' => $schema->get('additionalProperties'),
+            'hasPropertyNames' => $schema->has('propertyNames'),
+            'propertyNames' => $schema->get('propertyNames'),
+            'minProperties' => is_int($schema->get('minProperties')) ? $schema->get('minProperties') : null,
+            'maxProperties' => is_int($schema->get('maxProperties')) ? $schema->get('maxProperties') : null,
+            'lessThan' => $lessThan,
+            'hasItems' => $schema->has('items'),
+            'items' => $schema->get('items'),
+            'minItems' => is_int($schema->get('minItems')) ? $schema->get('minItems') : null,
+            'maxItems' => is_int($schema->get('maxItems')) ? $schema->get('maxItems') : null,
+            'uniqueItems' => $schema->get('uniqueItems') === true,
+            'hasContains' => $schema->has('contains'),
+            'contains' => $schema->get('contains'),
+            'uniqueBy' => is_string($uniqueByRaw) ? $uniqueByRaw : null,
+            'sortedBy' => $sortedBy,
+            'minLength' => is_int($schema->get('minLength')) ? $schema->get('minLength') : null,
+            'maxLength' => is_int($schema->get('maxLength')) ? $schema->get('maxLength') : null,
+            'pattern' => $compiledPattern,
+            'decimalMax' => $decimalMax,
+            'decimalMaxLen' => $decimalMax !== null ? strlen($decimalMax) : 0,
+            'minimum' => is_int($schema->get('minimum')) ? $schema->get('minimum') : null,
+            'maximum' => is_int($schema->get('maximum')) ? $schema->get('maximum') : null,
+            'allOf' => $allOf,
+            'hasIf' => $schema->has('if'),
+            'if' => $schema->get('if'),
+            'hasThen' => $schema->has('then'),
+            'then' => $schema->get('then'),
+            'hasElse' => $schema->has('else'),
+            'else' => $schema->get('else'),
+            'unevaluatedFalse' => $schema->get('unevaluatedProperties') === false,
+        ];
     }
 
     /** @return array{0: mixed, 1: string} */
@@ -194,16 +367,28 @@ final class SchemaSet
         return $resolved;
     }
 
-    private static function typeOk(mixed $expected, mixed $value): bool
+    /** @param string|list<string> $expected */
+    private static function typeOk(string|array $expected, mixed $value): bool
     {
-        foreach (is_array($expected) ? $expected : [$expected] as $name) {
-            $ok = match ($name) {
-                'integer', 'number' => is_int($value),
+        if (is_string($expected)) {
+            return match ($expected) {
                 'string' => is_string($value),
+                'object' => $value instanceof JsonObject,
+                'array' => is_array($value),
+                'integer', 'number' => is_int($value),
                 'boolean' => is_bool($value),
                 'null' => $value === null,
-                'array' => is_array($value),
+                default => false,
+            };
+        }
+        foreach ($expected as $name) {
+            $ok = match ($name) {
+                'string' => is_string($value),
                 'object' => $value instanceof JsonObject,
+                'array' => is_array($value),
+                'integer', 'number' => is_int($value),
+                'boolean' => is_bool($value),
+                'null' => $value === null,
                 default => false,
             };
             if ($ok) {
@@ -213,131 +398,190 @@ final class SchemaSet
         return false;
     }
 
+    /** @param list<array{code: string, path: string}> $errors */
+    private function recordError(array &$errors, string $code, bool $probeMode, string|int|null $extra = null, string|int|null $extra2 = null): void
+    {
+        if ($probeMode) {
+            $errors[] = ['code' => $code, 'path' => ''];
+            return;
+        }
+        $path = '';
+        foreach ($this->pathSegments as $seg) {
+            $path .= is_int($seg) ? '/' . $seg : self::pointer($seg);
+        }
+        if ($extra !== null) {
+            $path .= is_int($extra) ? '/' . $extra : self::pointer($extra);
+        }
+        if ($extra2 !== null) {
+            $path .= is_int($extra2) ? '/' . $extra2 : self::pointer($extra2);
+        }
+        $errors[] = ['code' => $code, 'path' => $path];
+    }
+
     /**
      * @param list<array{code: string, path: string}> $errors
      * @return array<string, true> evaluated member names
      */
-    private function evaluate(mixed $schema, mixed $value, string $path, string $base, array &$errors): array
+    private function evaluate(mixed $schema, mixed $value, string $base, array &$errors, bool $probeMode): array
     {
         if ($schema === true) {
             return [];
         }
         if ($schema === false) {
-            $errors[] = ['code' => 'forbidden_field', 'path' => $path];
+            $this->recordError($errors, 'forbidden_field', $probeMode);
             return [];
         }
         /** @var JsonObject $schema */
-        if ($schema->has('type') && !self::typeOk($schema->get('type'), $value)) {
-            $errors[] = ['code' => 'type', 'path' => $path];
+        $node = $this->compiled[spl_object_id($schema)];
+        if ($node['type'] !== null && !self::typeOk($node['type'], $value)) {
+            $this->recordError($errors, 'type', $probeMode);
             return [];
         }
         $evaluated = [];
-        if ($schema->has('$ref')) {
-            [$target, $targetBase] = $this->resolve((string) $schema->get('$ref'), $base);
-            $evaluated += $this->evaluate($target, $value, $path, $targetBase, $errors);
+        if ($node['ref'] !== null) {
+            [$target, $targetBase] = $node['ref'];
+            $evaluated += $this->evaluate($target, $value, $targetBase, $errors, $probeMode);
         }
-        if ($schema->has('const') && !self::jsonEqual($schema->get('const'), $value)) {
-            $errors[] = ['code' => 'const', 'path' => $path];
+        if ($node['hasConst'] && !self::jsonEqual($node['const'], $value)) {
+            $this->recordError($errors, 'const', $probeMode);
         }
-        if ($schema->has('enum')) {
-            $found = false;
-            foreach ($schema->get('enum') as $option) {
-                $found = $found || self::jsonEqual($option, $value);
-            }
-            if (!$found) {
-                $errors[] = ['code' => 'enum', 'path' => $path];
+        if ($node['enum'] !== null) {
+            if ($node['enumStrings'] !== null) {
+                if (!is_string($value) || !isset($node['enumStrings'][$value])) {
+                    $this->recordError($errors, 'enum', $probeMode);
+                }
+            } else {
+                $found = false;
+                foreach ($node['enum'] as $option) {
+                    if (self::jsonEqual($option, $value)) {
+                        $found = true;
+                        break;
+                    }
+                }
+                if (!$found) {
+                    $this->recordError($errors, 'enum', $probeMode);
+                }
             }
         }
         if ($value instanceof JsonObject) {
-            $evaluated += $this->object($schema, $value, $path, $base, $errors);
+            $evaluated += $this->object($node, $value, $base, $errors, $probeMode);
         } elseif (is_array($value)) {
-            $this->array($schema, $value, $path, $base, $errors);
+            $this->array($node, $value, $base, $errors, $probeMode);
         } elseif (is_string($value)) {
-            $this->string($schema, $value, $path, $errors);
+            $this->string($node, $value, $errors, $probeMode);
         } elseif (is_int($value)) {
-            if ($schema->has('minimum') && $value < $schema->get('minimum')) {
-                $errors[] = ['code' => 'minimum', 'path' => $path];
+            if ($node['minimum'] !== null && $value < $node['minimum']) {
+                $this->recordError($errors, 'minimum', $probeMode);
             }
-            if ($schema->has('maximum') && $value > $schema->get('maximum')) {
-                $errors[] = ['code' => 'maximum', 'path' => $path];
+            if ($node['maximum'] !== null && $value > $node['maximum']) {
+                $this->recordError($errors, 'maximum', $probeMode);
             }
         }
-        foreach ((array) $schema->get('allOf') as $child) {
-            $evaluated += $this->evaluate($child, $value, $path, $base, $errors);
+        if ($node['allOf'] !== null) {
+            foreach ($node['allOf'] as $child) {
+                $evaluated += $this->evaluate($child, $value, $base, $errors, $probeMode);
+            }
         }
-        if ($schema->has('if')) {
+        if ($node['hasIf']) {
             $probe = [];
-            $matched = $this->evaluate($schema->get('if'), $value, $path, $base, $probe);
+            $matched = $this->evaluate($node['if'], $value, $base, $probe, true);
             if ($probe === []) {
                 $evaluated += $matched;
-                if ($schema->has('then')) {
-                    $evaluated += $this->evaluate($schema->get('then'), $value, $path, $base, $errors);
+                if ($node['hasThen']) {
+                    $evaluated += $this->evaluate($node['then'], $value, $base, $errors, $probeMode);
                 }
-            } elseif ($schema->has('else')) {
-                $evaluated += $this->evaluate($schema->get('else'), $value, $path, $base, $errors);
+            } elseif ($node['hasElse']) {
+                $evaluated += $this->evaluate($node['else'], $value, $base, $errors, $probeMode);
             }
         }
-        if ($value instanceof JsonObject && $schema->get('unevaluatedProperties') === false) {
-            foreach ($value->keys() as $key) {
-                if (!isset($evaluated[$key])) {
-                    $errors[] = ['code' => 'unknown_field', 'path' => $path . self::pointer($key)];
+        if ($value instanceof JsonObject && $node['unevaluatedFalse']) {
+            foreach ($value->members() as $key => $_) {
+                $keyStr = (string) $key;
+                if (!isset($evaluated[$keyStr])) {
+                    $this->recordError($errors, 'unknown_field', $probeMode, $keyStr);
                 }
-                $evaluated[$key] = true;
+                $evaluated[$keyStr] = true;
             }
         }
         return $evaluated;
     }
 
     /**
+     * @param array<string, mixed> $node
      * @param list<array{code: string, path: string}> $errors
      * @return array<string, true>
      */
-    private function object(JsonObject $schema, JsonObject $value, string $path, string $base, array &$errors): array
+    private function object(array $node, JsonObject $value, string $base, array &$errors, bool $probeMode): array
     {
+        $members = $value->members();
         $evaluated = [];
-        foreach ((array) $schema->get('required') as $name) {
-            if (!$value->has($name)) {
-                $errors[] = ['code' => 'required', 'path' => $path . self::pointer($name)];
-            }
-        }
-        $properties = $schema->get('properties');
-        $properties = $properties instanceof JsonObject ? $properties : new JsonObject();
-        foreach ($properties as $name => $child) {
-            if ($value->has($name)) {
-                $evaluated[$name] = true;
-                $this->evaluate($child, $value->get($name), $path . self::pointer($name), $base, $errors);
-            }
-        }
-        if ($schema->has('additionalProperties')) {
-            foreach ($value as $key => $child) {
-                if (!$properties->has($key)) {
-                    $evaluated[$key] = true;
-                    $this->evaluate($schema->get('additionalProperties'), $child, $path . self::pointer($key), $base, $errors);
+        if ($node['required'] !== null) {
+            foreach ($node['required'] as $name) {
+                if (!array_key_exists($name, $members)) {
+                    $this->recordError($errors, 'required', $probeMode, $name);
                 }
             }
         }
-        if ($schema->has('propertyNames')) {
-            foreach ($value->keys() as $key) {
+        /** @var array<string, mixed>|null $properties */
+        $properties = $node['properties'];
+        if ($properties !== null) {
+            if (count($members) <= count($properties)) {
+                foreach ($members as $name => $memberVal) {
+                    $nameStr = (string) $name;
+                    if (array_key_exists($nameStr, $properties)) {
+                        $evaluated[$nameStr] = true;
+                        $this->pathSegments[] = $nameStr;
+                        $this->evaluate($properties[$nameStr], $memberVal, $base, $errors, $probeMode);
+                        array_pop($this->pathSegments);
+                    }
+                }
+            } else {
+                foreach ($properties as $name => $child) {
+                    if (array_key_exists($name, $members)) {
+                        $evaluated[$name] = true;
+                        $this->pathSegments[] = $name;
+                        $this->evaluate($child, $members[$name], $base, $errors, $probeMode);
+                        array_pop($this->pathSegments);
+                    }
+                }
+            }
+        }
+        if ($node['hasAdditional']) {
+            $additional = $node['additional'];
+            foreach ($members as $key => $child) {
+                $keyStr = (string) $key;
+                if ($properties === null || !array_key_exists($keyStr, $properties)) {
+                    $evaluated[$keyStr] = true;
+                    $this->pathSegments[] = $keyStr;
+                    $this->evaluate($additional, $child, $base, $errors, $probeMode);
+                    array_pop($this->pathSegments);
+                }
+            }
+        }
+        if ($node['hasPropertyNames']) {
+            $propNamesSchema = $node['propertyNames'];
+            foreach ($members as $key => $_) {
+                $keyStr = (string) $key;
                 $probe = [];
-                $this->evaluate($schema->get('propertyNames'), $key, $path . self::pointer($key), $base, $probe);
+                $this->evaluate($propNamesSchema, $keyStr, $base, $probe, true);
                 if ($probe !== []) {
-                    $errors[] = ['code' => 'property_name', 'path' => $path . self::pointer($key)];
+                    $this->recordError($errors, 'property_name', $probeMode, $keyStr);
                 }
             }
         }
-        if ($schema->has('minProperties') && count($value) < $schema->get('minProperties')) {
-            $errors[] = ['code' => 'min_properties', 'path' => $path];
+        if ($node['minProperties'] !== null && count($members) < $node['minProperties']) {
+            $this->recordError($errors, 'min_properties', $probeMode);
         }
-        if ($schema->has('maxProperties') && count($value) > $schema->get('maxProperties')) {
-            $errors[] = ['code' => 'max_properties', 'path' => $path];
+        if ($node['maxProperties'] !== null && count($members) > $node['maxProperties']) {
+            $this->recordError($errors, 'max_properties', $probeMode);
         }
-        $rule = $schema->get('x-knowkit-lessThan');
-        if ($rule instanceof JsonObject) {
-            foreach ($rule->get('pairs') as [$left, $right]) {
-                $a = $value->get($left);
-                $b = $value->get($right);
-                if (is_int($a) && is_int($b) && !($rule->get('orEqual') === true ? $a <= $b : $a < $b)) {
-                    $errors[] = ['code' => (string) $rule->get('code'), 'path' => $path . self::pointer($right)];
+        if ($node['lessThan'] !== null) {
+            $rule = $node['lessThan'];
+            foreach ($rule['pairs'] as [$left, $right]) {
+                $a = $members[$left] ?? null;
+                $b = $members[$right] ?? null;
+                if (is_int($a) && is_int($b) && !($rule['orEqual'] ? $a <= $b : $a < $b)) {
+                    $this->recordError($errors, $rule['code'], $probeMode, $right);
                 }
             }
         }
@@ -345,23 +589,28 @@ final class SchemaSet
     }
 
     /**
+     * @param array<string, mixed> $node
      * @param array<array-key, mixed> $value
      * @param list<array{code: string, path: string}> $errors
      */
-    private function array(JsonObject $schema, array $value, string $path, string $base, array &$errors): void
+    private function array(array $node, array $value, string $base, array &$errors, bool $probeMode): void
     {
-        if ($schema->has('items')) {
+        if ($node['hasItems']) {
+            $itemsSchema = $node['items'];
             foreach ($value as $index => $item) {
-                $this->evaluate($schema->get('items'), $item, $path . '/' . $index, $base, $errors);
+                $this->pathSegments[] = (int) $index;
+                $this->evaluate($itemsSchema, $item, $base, $errors, $probeMode);
+                array_pop($this->pathSegments);
             }
         }
-        if ($schema->has('minItems') && count($value) < $schema->get('minItems')) {
-            $errors[] = ['code' => 'min_items', 'path' => $path];
+        $count = count($value);
+        if ($node['minItems'] !== null && $count < $node['minItems']) {
+            $this->recordError($errors, 'min_items', $probeMode);
         }
-        if ($schema->has('maxItems') && count($value) > $schema->get('maxItems')) {
-            $errors[] = ['code' => 'max_items', 'path' => $path];
+        if ($node['maxItems'] !== null && $count > $node['maxItems']) {
+            $this->recordError($errors, 'max_items', $probeMode);
         }
-        if ($schema->get('uniqueItems') === true) {
+        if ($node['uniqueItems']) {
             $seenItems = [];
             foreach ($value as $index => $item) {
                 $signature = is_string($item)
@@ -372,40 +621,45 @@ final class SchemaSet
                             ? ($item ? 'b:1' : 'b:0')
                             : ($item === null ? 'n' : 'j:' . Jcs::canonicalize($item))));
                 if (isset($seenItems[$signature])) {
-                    $errors[] = ['code' => 'unique_items', 'path' => $path . '/' . $index];
+                    $this->recordError($errors, 'unique_items', $probeMode, (int) $index);
                 } else {
                     $seenItems[$signature] = true;
                 }
             }
         }
-        if ($schema->has('contains')) {
+        if ($node['hasContains']) {
+            $containsSchema = $node['contains'];
             $found = false;
-            foreach ($value as $index => $item) {
+            foreach ($value as $item) {
                 $probe = [];
-                $this->evaluate($schema->get('contains'), $item, $path . '/' . $index, $base, $probe);
+                $this->evaluate($containsSchema, $item, $base, $probe, true);
                 if ($probe === []) {
                     $found = true;
                     break;
                 }
             }
             if (!$found) {
-                $errors[] = ['code' => 'contains', 'path' => $path];
+                $this->recordError($errors, 'contains', $probeMode);
             }
         }
-        $key = $schema->get('x-knowkit-uniqueBy');
-        if (is_string($key)) {
+        if ($node['uniqueBy'] !== null) {
+            $key = $node['uniqueBy'];
             $seen = [];
             foreach ($value as $index => $item) {
-                if ($item instanceof JsonObject && is_string($item->get($key))) {
-                    if (isset($seen[$item->get($key)])) {
-                        $errors[] = ['code' => 'duplicate_identifier', 'path' => $path . '/' . $index . self::pointer($key)];
+                if ($item instanceof JsonObject) {
+                    $idVal = $item->get($key);
+                    if (is_string($idVal)) {
+                        if (isset($seen[$idVal])) {
+                            $this->recordError($errors, 'duplicate_identifier', $probeMode, (int) $index, $key);
+                        }
+                        $seen[$idVal] = true;
                     }
-                    $seen[$item->get($key)] = true;
                 }
             }
         }
-        $keys = $schema->get('x-knowkit-sortedBy');
-        if (is_array($keys)) {
+        if ($node['sortedBy'] !== null) {
+            /** @var list<string> $keys */
+            $keys = $node['sortedBy'];
             $previous = null;
             foreach ($value as $index => $item) {
                 if (!$item instanceof JsonObject) {
@@ -413,13 +667,14 @@ final class SchemaSet
                 }
                 $current = [];
                 foreach ($keys as $field) {
-                    if (!is_string($item->get($field))) {
+                    $fieldVal = $item->get($field);
+                    if (!is_string($fieldVal)) {
                         continue 2;
                     }
-                    $current[] = $item->get($field);
+                    $current[] = $fieldVal;
                 }
                 if ($previous !== null && self::compareTuples($previous, $current) >= 0) {
-                    $errors[] = ['code' => 'unsorted_members', 'path' => $path . '/' . $index];
+                    $this->recordError($errors, 'unsorted_members', $probeMode, (int) $index);
                 }
                 $previous = $current;
             }
@@ -441,25 +696,38 @@ final class SchemaSet
         return 0;
     }
 
-    /** @param list<array{code: string, path: string}> $errors */
-    private function string(JsonObject $schema, string $value, string $path, array &$errors): void
+    /**
+     * @param array<string, mixed> $node
+     * @param list<array{code: string, path: string}> $errors
+     */
+    private function string(array $node, string $value, array &$errors, bool $probeMode): void
     {
-        if ($schema->has('minLength') || $schema->has('maxLength')) {
-            $length = mb_strlen($value, 'UTF-8');
-            if ($schema->has('minLength') && $length < $schema->get('minLength')) {
-                $errors[] = ['code' => 'min_length', 'path' => $path];
-            }
-            if ($schema->has('maxLength') && $length > $schema->get('maxLength')) {
-                $errors[] = ['code' => 'max_length', 'path' => $path];
+        $minLength = $node['minLength'];
+        $maxLength = $node['maxLength'];
+        if ($minLength !== null || $maxLength !== null) {
+            $byteLen = strlen($value);
+            if ($minLength === null && $byteLen <= $maxLength) {
+                // UTF-8 codepoint count is always <= byte length.
+            } else {
+                $length = strcspn($value, self::NON_ASCII_BYTES) === $byteLen
+                    ? $byteLen
+                    : mb_strlen($value, 'UTF-8');
+                if ($minLength !== null && $length < $minLength) {
+                    $this->recordError($errors, 'min_length', $probeMode);
+                }
+                if ($maxLength !== null && $length > $maxLength) {
+                    $this->recordError($errors, 'max_length', $probeMode);
+                }
             }
         }
-        if ($schema->has('pattern') && preg_match('#' . $schema->get('pattern') . '#Du', $value) !== 1) {
-            $errors[] = ['code' => 'pattern', 'path' => $path];
+        if ($node['pattern'] !== null && preg_match($node['pattern'], $value) !== 1) {
+            $this->recordError($errors, 'pattern', $probeMode);
         }
-        $maximum = $schema->get('x-knowkit-decimalMax');
-        if (is_string($maximum) && preg_match('/^[0-9]+$/D', $value) === 1) {
-            if (strlen($value) > strlen($maximum) || (strlen($value) === strlen($maximum) && strcmp($value, $maximum) > 0)) {
-                $errors[] = ['code' => 'decimal_out_of_range', 'path' => $path];
+        if ($node['decimalMax'] !== null && $value !== '' && strspn($value, '0123456789') === strlen($value)) {
+            $valLen = strlen($value);
+            $maxLen = $node['decimalMaxLen'];
+            if ($valLen > $maxLen || ($valLen === $maxLen && strcmp($value, $node['decimalMax']) > 0)) {
+                $this->recordError($errors, 'decimal_out_of_range', $probeMode);
             }
         }
     }

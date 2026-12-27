@@ -36,16 +36,22 @@ final class ChunkEmissionAccumulator
     }
 
     /** @param non-empty-list<UnitShape> $units */
-    public function emit(array $units): void
+    public function emit(array $units, ?string $verifiedText = null): void
     {
         /** @var list<Span> $spans */
-        $spans = array_merge(...array_column($units, 'spans'));
-        $text = $this->map->text($spans);
+        $spans = [];
+        foreach ($units as $unit) {
+            foreach ($unit['spans'] as $span) {
+                $spans[] = $span;
+            }
+        }
+        $text = $verifiedText ?? $this->map->text($spans);
         $first = $units[0];
         $block = $first['block'];
         $path = $this->map->path($block);
-        foreach (array_slice($units, 1) as $unit) {
-            $other = $this->map->path($unit['block']);
+        $unitCount = count($units);
+        for ($i = 1; $i < $unitCount; $i++) {
+            $other = $this->map->path($units[$i]['block']);
             while ($path !== [] && array_slice($other, 0, count($path)) !== $path) {
                 array_pop($path);
             }
@@ -72,7 +78,9 @@ final class ChunkEmissionAccumulator
             'entry' => $entry,
         ])));
         $chunk = new Chunk(new ChunkRef($this->revision, $this->setId, $chunkId, $digest), $this->documentId, $spans, $text);
-        $this->map->assembler->assertChunk($chunk, $metadata->get('joiner'));
+        if ($verifiedText === null) {
+            $this->map->assembler->assertChunk($chunk, $metadata->get('joiner'));
+        }
         $this->chunks[] = $chunk;
         $this->entries[] = $entry->with('chunkId', $chunkId->value);
     }

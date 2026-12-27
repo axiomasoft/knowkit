@@ -15,6 +15,9 @@ interface BlobDecoder
 
     public function eof(): bool;
 
+    /** True only after the decoder has cryptographically verified the exact yielded bytes at EOF. */
+    public function isDigestVerified(): bool;
+
     /** Releases codec-specific resources (stream filters or decompression contexts) without closing the handle. */
     public function detach(): void;
 }

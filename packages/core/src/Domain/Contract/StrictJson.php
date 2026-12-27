@@ -232,10 +232,10 @@ final class StrictJson
 
     private function hex(): int
     {
-        $hex = substr($this->text, $this->offset, 4);
-        if (preg_match('/^[0-9A-Fa-f]{4}$/', $hex) !== 1) {
+        if (strspn($this->text, '0123456789ABCDEFabcdef', $this->offset, 4) !== 4) {
             throw new ContractViolation('invalid_json');
         }
+        $hex = substr($this->text, $this->offset, 4);
         $this->offset += 4;
         return (int) hexdec($hex);
     }
@@ -270,17 +270,52 @@ final class StrictJson
 
     private function number(): int
     {
-        if (preg_match('/\G-?(?:0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?/', $this->text, $match, 0, $this->offset) !== 1) {
+        $start = $this->offset;
+        $pos = $start;
+        $len = $this->length;
+        if ($pos < $len && $this->text[$pos] === '-') {
+            $pos++;
+        }
+        if ($pos >= $len) {
             throw new ContractViolation('invalid_json');
         }
-        $this->offset += strlen($match[0]);
-        if (($match[1] ?? '') !== '' || ($match[2] ?? '') !== '') {
+        $digitStart = $pos;
+        $first = $this->text[$pos];
+        if ($first === '0') {
+            $pos++;
+        } elseif ($first >= '1' && $first <= '9') {
+            $pos += 1 + strspn($this->text, '0123456789', $pos + 1);
+        } else {
+            throw new ContractViolation('invalid_json');
+        }
+        $digitEnd = $pos;
+        $nonInteger = false;
+        if ($pos < $len && $this->text[$pos] === '.') {
+            $fracDigits = strspn($this->text, '0123456789', $pos + 1);
+            if ($fracDigits > 0) {
+                $pos += 1 + $fracDigits;
+                $nonInteger = true;
+            }
+        }
+        if ($pos < $len && ($this->text[$pos] === 'e' || $this->text[$pos] === 'E')) {
+            $expPos = $pos + 1;
+            if ($expPos < $len && ($this->text[$expPos] === '+' || $this->text[$expPos] === '-')) {
+                $expPos++;
+            }
+            $expDigits = strspn($this->text, '0123456789', $expPos);
+            if ($expDigits > 0) {
+                $pos = $expPos + $expDigits;
+                $nonInteger = true;
+            }
+        }
+        $this->offset = $pos;
+        if ($nonInteger) {
             throw new ContractViolation('non_integer_number');
         }
-        $digits = ltrim($match[0], '-');
-        if (strlen($digits) > 16 || (strlen($digits) === 16 && strcmp($digits, (string) self::SAFE_INTEGER) > 0)) {
+        $digitLen = $digitEnd - $digitStart;
+        if ($digitLen > 16 || ($digitLen === 16 && substr_compare($this->text, '9007199254740991', $digitStart, 16) > 0)) {
             throw new ContractViolation('unsafe_integer');
         }
-        return (int) $match[0];
+        return (int) substr($this->text, $start, $pos - $start);
     }
 }

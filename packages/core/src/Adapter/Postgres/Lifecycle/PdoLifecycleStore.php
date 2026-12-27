@@ -355,7 +355,7 @@ final readonly class PdoLifecycleStore implements LifecycleCommandStore
         ]);
         // An empty owned inventory is still pending, never proof of physical erasure.
         if ($required !== []) {
-            $this->validator->decodeValid(Jcs::canonicalize($taskWire), 'urn:knowkit:schema:deletion-task:1.0');
+            $this->validator->assertValid($taskWire, 'urn:knowkit:schema:deletion-task:1.0');
         }
         $this->db->execute(
             'INSERT INTO ' . $this->db->table('deletion_tasks')

@@ -4,10 +4,10 @@ declare(strict_types=1);
 namespace KnowKit\Adapter\LocalBlob;
 
 use KnowKit\Domain\{BlobRef, DomainFailure, Outcome, SourceBytes};
-use KnowKit\Port\ReadableStream;
+use KnowKit\Port\DigestVerifiedStream;
 
 /** Private buffers only. A disclosure workflow still owns Usage commit and exact-version checks. */
-final class VerifiedStream implements ReadableStream
+final class VerifiedStream implements DigestVerifiedStream
 {
     private const FATAL_READ_ERROR_CODES = [
         'digest_mismatch',
@@ -17,6 +17,7 @@ final class VerifiedStream implements ReadableStream
 
     private bool $closed = false;
     private readonly BlobDecoder $decoder;
+    private readonly BlobRef $ref;
 
     /** @param resource $handle */
     public function __construct(
@@ -27,6 +28,7 @@ final class VerifiedStream implements ReadableStream
         \Closure $authorize,
         ?BlobCompressionCodec $expectedCodec = null,
     ) {
+        $this->ref = $ref;
         $codec = self::verifyHandle($this->handle, $fs, $ref, $maxBytes, $expectedCodec);
         $expectedLength = self::expectedByteLength($ref, $maxBytes);
         $this->decoder = $codec->createDecoder($this->handle, $fs, $ref, $maxBytes, $expectedLength, $authorize);
@@ -148,6 +150,11 @@ final class VerifiedStream implements ReadableStream
     public function eof(): bool
     {
         return $this->closed || $this->decoder->eof();
+    }
+
+    public function verifiedDigestHex(): ?string
+    {
+        return $this->decoder->isDigestVerified() ? $this->ref->digest->value : null;
     }
 
     public function close(): void

@@ -17,8 +17,20 @@ use KnowKit\Port\{ChunkSetBuilder, SpanSplitter, Tokenizer};
  *     spans: list<Span>,
  *     context: list<JsonObject>,
  *     whole: bool,
+ *     text?: string,
  *     requiresRead?: bool,
  *     table?: array{rowRange: array{int, int}, cells: list<JsonObject>}
+ * }
+ * @phpstan-type PendingGroupState array{
+ *     units: non-empty-list<UnitShape>,
+ *     spanCount: int,
+ *     text: string,
+ *     contextPrefix: string,
+ *     parentId: ?string,
+ *     origin: string,
+ *     provenanceJcs: string,
+ *     contextCount: int,
+ *     contextJcs: string
  * }
  */
 final readonly class StructuralChunker implements ChunkSetBuilder
@@ -63,8 +75,8 @@ final readonly class StructuralChunker implements ChunkSetBuilder
         ]);
         $setId = new ChunkSetId(ChunkEmissionAccumulator::contentId($identity->with('identityKind', 'chunkset')));
         $accumulator = new ChunkEmissionAccumulator($this->revision, $this->documentId, $map, $setId);
-        /** @var list<UnitShape> $pending */
-        $pending = [];
+        /** @var PendingGroupState|null $pending */
+        $pending = null;
 
         foreach ($map->blocks as $block) {
             $units = $this->unitsForBlock($map, $block);
@@ -72,8 +84,8 @@ final readonly class StructuralChunker implements ChunkSetBuilder
                 $this->processUnit($map, $budget, $accumulator, $block, $unit, $pending);
             }
         }
-        if ($pending !== []) {
-            $accumulator->emit($pending);
+        if ($pending !== null) {
+            $accumulator->emit($pending['units'], $pending['text']);
         }
 
         $manifest = $identity
@@ -87,7 +99,7 @@ final readonly class StructuralChunker implements ChunkSetBuilder
 
     /**
      * @param UnitShape $unit
-     * @param list<UnitShape> $pending
+     * @param PendingGroupState|null $pending
      */
     private function processUnit(
         CanonicalMap $map,
@@ -95,26 +107,32 @@ final readonly class StructuralChunker implements ChunkSetBuilder
         ChunkEmissionAccumulator $accumulator,
         JsonObject $block,
         array $unit,
-        array &$pending,
+        ?array &$pending,
     ): void {
         if ($unit['spans'] === [] || ($unit['requiresRead'] ?? false)) {
-            if ($pending !== []) {
-                $accumulator->emit($pending);
-                $pending = [];
+            if ($pending !== null) {
+                $accumulator->emit($pending['units'], $pending['text']);
+                $pending = null;
             }
             $accumulator->followup($unit, 'canonical_text_required');
             return;
         }
-        if (!$this->fits($map, $budget, [$unit])) {
-            if ($pending !== []) {
-                $accumulator->emit($pending);
-                $pending = [];
+        $spanCount = count($unit['spans']);
+        $prefix = $this->contextPrefix($unit);
+        $unitText = $spanCount <= 64 ? $map->text($unit['spans']) : null;
+        if ($unitText !== null) {
+            $unit['text'] = $unitText;
+        }
+        if ($unitText === null || !$this->within($budget, $prefix, $unitText)) {
+            if ($pending !== null) {
+                $accumulator->emit($pending['units'], $pending['text']);
+                $pending = null;
             }
             if ($block->get('kind') !== 'text') {
                 $accumulator->followup($unit, 'structural_unit_exceeds_budget');
                 return;
             }
-            $pieces = $this->split($map, $budget, $unit);
+            $pieces = $this->split($map, $budget, $unit, $prefix);
             if ($pieces === []) {
                 $accumulator->followup($unit, 'budget_exhausted');
             } else {
@@ -125,23 +143,62 @@ final readonly class StructuralChunker implements ChunkSetBuilder
             return;
         }
         $packable = $block->get('kind') === 'text';
-        if ($pending !== [] && (!$packable || !$this->compatible($pending[0], $unit))) {
-            $accumulator->emit($pending);
-            $pending = [];
+        if ($pending !== null && (!$packable || !$this->compatibleWithPending($pending, $unit))) {
+            $accumulator->emit($pending['units'], $pending['text']);
+            $pending = null;
         }
         if (!$packable) {
-            $accumulator->emit([$unit]);
+            $accumulator->emit([$unit], $unitText);
             return;
         }
-        if ($pending !== [] && !$this->fits($map, $budget, [...$pending, $unit])) {
-            $accumulator->emit($pending);
-            $last = $pending[array_key_last($pending)];
-            $pending = [];
-            if ($budget->overlapBlocks === 1 && $last['whole'] && $this->fits($map, $budget, [$last, $unit])) {
-                $pending[] = $last;
+        if ($pending !== null) {
+            $combinedSpans = $pending['spanCount'] + $spanCount;
+            $combinedText = $pending['text'] . "\n" . $unitText;
+            if ($combinedSpans > 64 || !$this->within($budget, $pending['contextPrefix'], $combinedText)) {
+                $accumulator->emit($pending['units'], $pending['text']);
+                $last = $pending['units'][array_key_last($pending['units'])];
+                $lastText = $last['text'] ?? $map->text($last['spans']);
+                $lastSpans = count($last['spans']);
+                $prevMeta = $pending;
+                $pending = null;
+                if (
+                    $budget->overlapBlocks === 1
+                    && $last['whole']
+                    && ($lastSpans + $spanCount) <= 64
+                    && $this->within($budget, $prevMeta['contextPrefix'], $lastText . "\n" . $unitText)
+                ) {
+                    $pending = [
+                        'units' => [$last, $unit],
+                        'spanCount' => $lastSpans + $spanCount,
+                        'text' => $lastText . "\n" . $unitText,
+                        'contextPrefix' => $prevMeta['contextPrefix'],
+                        'parentId' => $prevMeta['parentId'],
+                        'origin' => $prevMeta['origin'],
+                        'provenanceJcs' => $prevMeta['provenanceJcs'],
+                        'contextCount' => $prevMeta['contextCount'],
+                        'contextJcs' => $prevMeta['contextJcs'],
+                    ];
+                    return;
+                }
+            } else {
+                $pending['units'][] = $unit;
+                $pending['spanCount'] = $combinedSpans;
+                $pending['text'] = $combinedText;
+                return;
             }
         }
-        $pending[] = $unit;
+        $parentId = $block->get('parentId');
+        $pending = [
+            'units' => [$unit],
+            'spanCount' => $spanCount,
+            'text' => $unitText,
+            'contextPrefix' => $prefix,
+            'parentId' => is_string($parentId) ? $parentId : null,
+            'origin' => (string) $block->get('origin'),
+            'provenanceJcs' => Jcs::canonicalize($block->get('provenance')),
+            'contextCount' => count($unit['context']),
+            'contextJcs' => Jcs::canonicalize($unit['context']),
+        ];
     }
 
     /** @return list<UnitShape> */
@@ -167,33 +224,23 @@ final readonly class StructuralChunker implements ChunkSetBuilder
     }
 
     /**
-     * @param UnitShape $a
-     * @param UnitShape $b
+     * @param PendingGroupState $pending
+     * @param UnitShape $unit
      */
-    private function compatible(array $a, array $b): bool
+    private function compatibleWithPending(array $pending, array $unit): bool
     {
-        if ($a['block']->get('parentId') !== $b['block']->get('parentId')
-            || $a['block']->get('origin') !== $b['block']->get('origin')) {
+        $block = $unit['block'];
+        if ($pending['parentId'] !== $block->get('parentId')
+            || $pending['origin'] !== $block->get('origin')) {
             return false;
         }
-        if (Jcs::canonicalize($a['block']->get('provenance')) !== Jcs::canonicalize($b['block']->get('provenance'))) {
+        if ($pending['contextCount'] !== count($unit['context'])) {
             return false;
         }
-        return count($a['context']) === count($b['context'])
-            && Jcs::canonicalize($a['context']) === Jcs::canonicalize($b['context']);
-    }
-
-    /** @param non-empty-list<UnitShape> $units */
-    private function fits(CanonicalMap $map, ChunkBudget $budget, array $units): bool
-    {
-        /** @var list<Span> $spans */
-        $spans = array_merge(...array_column($units, 'spans'));
-        if (count($spans) > 64) {
+        if ($pending['provenanceJcs'] !== Jcs::canonicalize($block->get('provenance'))) {
             return false;
         }
-        $parts = array_map(static fn(JsonObject $c): string => $c->get('text'), $units[0]['context']);
-        $parts[] = $map->text($spans);
-        return $budget->fits(implode("\n", $parts));
+        return $pending['contextJcs'] === Jcs::canonicalize($unit['context']);
     }
 
     /**
@@ -202,12 +249,11 @@ final readonly class StructuralChunker implements ChunkSetBuilder
      * @param UnitShape $unit
      * @return list<UnitShape>
      */
-    private function split(CanonicalMap $map, ChunkBudget $budget, array $unit): array
+    private function split(CanonicalMap $map, ChunkBudget $budget, array $unit, string $prefix): array
     {
         $pieces = [];
         // fits() joins this context to the quote with a newline. The quote bytes are already the span text,
         // so budget probes must not re-slice the unit on every codepoint.
-        $prefix = $this->contextPrefix($unit);
         foreach ($unit['spans'] as $span) {
             $text = $map->text([$span]);
             $locator = $span->locator->toWire();
@@ -216,7 +262,7 @@ final readonly class StructuralChunker implements ChunkSetBuilder
             $buffer = '';
             foreach ($sentences as $sentence) {
                 if ($buffer !== '' && !$this->within($budget, $prefix, $buffer . $sentence)) {
-                    $pieces[] = $this->sliceUnit($map, $unit, $locator, $start, strlen($buffer));
+                    $pieces[] = $this->sliceUnit($map, $unit, $locator, $start, strlen($buffer), $buffer);
                     $start += strlen($buffer);
                     $buffer = '';
                 }
@@ -226,14 +272,14 @@ final readonly class StructuralChunker implements ChunkSetBuilder
                     if ($cut === '') {
                         return [];
                     }
-                    $pieces[] = $this->sliceUnit($map, $unit, $locator, $start, strlen($cut));
+                    $pieces[] = $this->sliceUnit($map, $unit, $locator, $start, strlen($cut), $cut);
                     $start += strlen($cut);
                     $sentence = substr($sentence, strlen($cut));
                 }
                 $buffer .= $sentence;
             }
             if ($buffer !== '') {
-                $pieces[] = $this->sliceUnit($map, $unit, $locator, $start, strlen($buffer));
+                $pieces[] = $this->sliceUnit($map, $unit, $locator, $start, strlen($buffer), $buffer);
             }
         }
         return $pieces;
@@ -282,10 +328,11 @@ final readonly class StructuralChunker implements ChunkSetBuilder
      * @param UnitShape $unit
      * @return UnitShape
      */
-    private function sliceUnit(CanonicalMap $map, array $unit, JsonObject $locator, int $start, int $length): array
+    private function sliceUnit(CanonicalMap $map, array $unit, JsonObject $locator, int $start, int $length, string $sliceText): array
     {
         $unit['spans'] = [$map->span($locator->with('byteStart', $start)->with('byteEnd', $start + $length))];
         $unit['whole'] = false;
+        $unit['text'] = $sliceText;
         return $unit;
     }
 }

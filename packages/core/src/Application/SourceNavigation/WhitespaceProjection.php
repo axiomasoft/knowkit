@@ -17,45 +17,37 @@ final class WhitespaceProjection
     public function project(string $text): Projection
     {
         $projected = '';
-        $map = '';
+        $runs = '';
+        $flags = '';
         $offset = 0;
         $length = strlen($text);
+        $hasCollapsed = false;
         while ($offset < $length && preg_match(self::RUN, $text, $match, 0, $offset) === 1) {
             $original = $match[0];
-            $end = $offset + strlen($original);
+            $runLen = strlen($original);
+            $end = $offset + $runLen;
+            $projectedStart = strlen($projected);
             if (($match[2] ?? '') !== '') {
-                $start = strlen($projected);
                 $projected .= ' ';
-                $map .= pack('N4', $start, strlen($projected), $offset, $end);
-            } else {
-                $projectedStart = strlen($projected);
-                $projected .= $original;
-                $index = 0;
-                $run = strlen($original);
-                while ($index < $run) {
-                    $width = self::sequence($original, $index);
-                    if ($width < 1 || $index + $width > $run) {
-                        throw new DomainFailure(Outcome::Incompatible, 'projection_failed');
-                    }
-                    $map .= pack('N4', $projectedStart, $projectedStart + $width, $offset + $index, $offset + $index + $width);
-                    $projectedStart += $width;
-                    $index += $width;
+                $runs .= pack('N4', $projectedStart, $projectedStart + 1, $offset, $end);
+                $flags .= "\x00";
+                if ($original !== ' ') {
+                    $hasCollapsed = true;
                 }
+            } else {
+                $projected .= $original;
+                $runs .= pack('N4', $projectedStart, $projectedStart + $runLen, $offset, $end);
+                $flags .= "\x01";
             }
             $offset = $end;
         }
         if ($offset !== $length) {
             throw new DomainFailure(Outcome::Incompatible, 'projection_failed');
         }
+        if (!$hasCollapsed && $projected === $text) {
+            return Projection::identity($text);
+        }
 
-        return new Projection($projected, $map);
-    }
-
-    /** Byte width of one UTF-8 code point already accepted by the /u run matcher. */
-    private static function sequence(string $text, int $offset): int
-    {
-        $byte = ord($text[$offset]);
-
-        return $byte < 0x80 ? 1 : ($byte < 0xE0 ? 2 : ($byte < 0xF0 ? 3 : 4));
+        return Projection::fromRuns($projected, $runs, $flags);
     }
 }
