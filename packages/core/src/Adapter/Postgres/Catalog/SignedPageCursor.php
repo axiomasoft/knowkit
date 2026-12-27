@@ -9,7 +9,7 @@ use KnowKit\Domain\Contract\{Jcs, JsonObject};
 /** HMAC-authenticated keyset cursor bound to tenant, KB, filter, security scope, and limit. */
 final readonly class SignedPageCursor
 {
-    public function __construct(private string $secret)
+    public function __construct(#[\SensitiveParameter] private string $secret)
     {
         if (strlen($secret) < 32) {
             throw new \InvalidArgumentException('Cursor secret >= 32 bytes required');
@@ -47,5 +47,17 @@ final readonly class SignedPageCursor
             'security' => $cursor->securityScopeDigest->value,
             'limit' => $cursor->limit,
         ]));
+    }
+
+    /** @return array<string, mixed> */
+    public function __debugInfo(): array
+    {
+        return ['cursor' => 'hmac-sha256'];
+    }
+
+    /** @return array<string, mixed> */
+    public function __serialize(): array
+    {
+        throw new \LogicException('SignedPageCursor cannot be serialized');
     }
 }

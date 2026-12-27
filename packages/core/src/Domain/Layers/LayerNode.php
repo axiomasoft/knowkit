@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 namespace KnowKit\Domain\Layers;
 
-use KnowKit\Domain\{Fingerprint, LocalId, ValueGuard};
+use KnowKit\Domain\{DomainFailure, Fingerprint, LocalId, Outcome, ValueGuard};
 use KnowKit\Domain\Contract\{HashDomain, JsonObject};
 
 final readonly class LayerNode
@@ -36,6 +36,10 @@ final readonly class LayerNode
 
         RuleValueValidator::assertKeyList($lockedKeys, 'lockedKeys');
         RuleValueValidator::assertRuleMap($ruleValues, 'ruleValues');
+        if ($trustTier !== TrustTier::TrustedDirective
+            && ($mergeStrategy === MergeStrategy::ImmutableSeal || $lockedKeys !== [])) {
+            throw new DomainFailure(Outcome::Denied, 'invalid_trust_tier');
+        }
 
         ValueGuard::objects($denySelectors, LocalId::class, 256);
         $denyValues = array_map(static fn(LocalId $id): string => $id->value, $denySelectors);

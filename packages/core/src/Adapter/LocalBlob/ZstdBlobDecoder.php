@@ -12,6 +12,8 @@ use KnowKit\Domain\{BlobRef, DomainFailure, Outcome};
  */
 final class ZstdBlobDecoder extends CompressedBlobDecoder
 {
+    public const COMPRESSED_SLICE_BYTES = 4096;
+
     private mixed $context = null;
     private string $buffer = '';
 
@@ -40,7 +42,7 @@ final class ZstdBlobDecoder extends CompressedBlobDecoder
             throw new DomainFailure(Outcome::Unavailable, 'missing_extension_zstd');
         }
         while (strlen($this->buffer) < $limit && !feof($this->handle)) {
-            $compressed = @fread($this->handle, BlobCompressionCodec::CHUNK_BYTES);
+            $compressed = @fread($this->handle, self::COMPRESSED_SLICE_BYTES);
             if ($compressed === false) {
                 throw new DomainFailure(Outcome::Incompatible, 'digest_mismatch');
             }
@@ -52,12 +54,14 @@ final class ZstdBlobDecoder extends CompressedBlobDecoder
             }
             $decoded = @zstd_uncompress_add($this->context, $compressed);
             if (!is_string($decoded)) {
+                $this->buffer = '';
+                throw new DomainFailure(Outcome::Incompatible, 'digest_mismatch');
+            }
+            if ($this->uncompressedRead + strlen($this->buffer) + strlen($decoded) > $this->expectedLength) {
+                $this->buffer = '';
                 throw new DomainFailure(Outcome::Incompatible, 'digest_mismatch');
             }
             $this->buffer .= $decoded;
-            if ($this->uncompressedRead + strlen($this->buffer) > $this->expectedLength) {
-                throw new DomainFailure(Outcome::Incompatible, 'digest_mismatch');
-            }
         }
         $chunk = substr($this->buffer, 0, $limit);
         $this->buffer = substr($this->buffer, strlen($chunk));

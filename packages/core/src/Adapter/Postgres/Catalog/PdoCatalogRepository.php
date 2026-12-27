@@ -26,7 +26,7 @@ final readonly class PdoCatalogRepository implements CatalogRepository, SourceCo
         IdGenerator $ids,
         \Closure $createEvent,
         Outbox $outbox,
-        string $cursorSecret,
+        #[\SensitiveParameter] string $cursorSecret,
     ) {
         if ($db !== $transaction->db || strlen($cursorSecret) < 32) {
             throw new \InvalidArgumentException('Shared transaction and cursor authentication required');
@@ -167,8 +167,15 @@ final readonly class PdoCatalogRepository implements CatalogRepository, SourceCo
         return $this->commands->acceptSourceVersion($scope, $version, $context);
     }
 
+    /** @return array<string, mixed> */
     public function __debugInfo(): array
     {
         return ['adapter' => 'postgres-catalog'];
+    }
+
+    /** @return array<string, mixed> */
+    public function __serialize(): array
+    {
+        throw new \LogicException('PdoCatalogRepository cannot be serialized');
     }
 }

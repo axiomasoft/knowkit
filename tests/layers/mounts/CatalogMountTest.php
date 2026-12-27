@@ -242,4 +242,76 @@ final class CatalogMountTest extends TestCase
             self::assertSame($mount->mountId->value, $event->get('payload')->get('mountId'));
         });
     }
+
+    public function testRejectsSuspendedOrRemovedSharedCatalogAndEnforcesRevokeReceipt(): void
+    {
+        CatalogFixture::run(function (CatalogFixture $fx): void {
+            $fx->tenant(1);
+            $fx->kb(1);
+            $scope = $fx->scope(1);
+            $store = new PdoCatalogMountStore($fx->db, $fx->tx, $fx->clock, $fx->ids);
+
+            // 1) Reject mount() when shared catalog tenant is not ready.
+            $suspendedSnap = $this->seedSharedCatalogTenant($fx, 4, 104, 204, true);
+            $fx->db->execute('UPDATE ' . $fx->db->table('tenants') . " SET serving_state = 'blocked' WHERE id = ?", [$suspendedSnap->tenantId->value]);
+            $suspendedMount = $this->buildMountRef(810, $scope->tenantId, $suspendedSnap);
+            $receipt = $fx->owner->decide($scope, new ResourceRef($scope->tenantId, 'knowledge_base', $scope->kbId), Operation::CatalogMount);
+            try {
+                $store->mount($scope, $suspendedMount, $receipt);
+                self::fail('Expected mount of suspended catalog tenant to be denied');
+            } catch (DomainFailure $e) {
+                self::assertSame(Outcome::Denied, $e->outcome);
+                self::assertSame('catalog_mount_forbidden', $e->errorCode);
+            }
+
+            // 2) Reject mount() when shared catalog KB is removed.
+            $removedKbSnap = $this->seedSharedCatalogTenant($fx, 5, 105, 205, true);
+            $fx->db->execute('UPDATE ' . $fx->db->table('knowledge_bases') . " SET removed_at = '2026-11-06T12:00:00Z' WHERE tenant_id = ? AND id = ?", [$removedKbSnap->tenantId->value, $removedKbSnap->kbId->value]);
+            $removedKbMount = $this->buildMountRef(811, $scope->tenantId, $removedKbSnap);
+            $receipt2 = $fx->owner->decide($scope, new ResourceRef($scope->tenantId, 'knowledge_base', $scope->kbId), Operation::CatalogMount);
+            try {
+                $store->mount($scope, $removedKbMount, $receipt2);
+                self::fail('Expected mount of removed catalog KB to be denied');
+            } catch (DomainFailure $e) {
+                self::assertSame(Outcome::Denied, $e->outcome);
+                self::assertSame('catalog_mount_forbidden', $e->errorCode);
+            }
+
+            // 3) listActiveMounts() immediately hides mount when catalog tenant becomes blocked or catalog KB is removed.
+            $healthySnap = $this->seedSharedCatalogTenant($fx, 6, 106, 206, true);
+            $healthyMount = $this->buildMountRef(812, $scope->tenantId, $healthySnap);
+            $receipt3 = $fx->owner->decide($scope, new ResourceRef($scope->tenantId, 'knowledge_base', $scope->kbId), Operation::CatalogMount);
+            $store->mount($scope, $healthyMount, $receipt3);
+            self::assertCount(1, $store->listActiveMounts($scope->tenantId));
+
+            $fx->db->execute('UPDATE ' . $fx->db->table('tenants') . " SET serving_state = 'blocked' WHERE id = ?", [$healthySnap->tenantId->value]);
+            self::assertSame([], $store->listActiveMounts($scope->tenantId));
+
+            $fx->db->execute('UPDATE ' . $fx->db->table('tenants') . " SET serving_state = 'ready' WHERE id = ?", [$healthySnap->tenantId->value]);
+            self::assertCount(1, $store->listActiveMounts($scope->tenantId));
+
+            $fx->db->execute('UPDATE ' . $fx->db->table('knowledge_bases') . " SET removed_at = '2026-11-06T12:00:00Z' WHERE tenant_id = ? AND id = ?", [$healthySnap->tenantId->value, $healthySnap->kbId->value]);
+            self::assertSame([], $store->listActiveMounts($scope->tenantId));
+
+            $fx->db->execute('UPDATE ' . $fx->db->table('knowledge_bases') . ' SET removed_at = NULL WHERE tenant_id = ? AND id = ?', [$healthySnap->tenantId->value, $healthySnap->kbId->value]);
+            self::assertCount(1, $store->listActiveMounts($scope->tenantId));
+
+            // 4) revokeMount() enforces provided DecisionReceipt (rejects denied and stale epochs, accepts fresh Allow).
+            $fx->owner->decision = Decision::Deny;
+            $deniedReceipt = $fx->owner->decide($scope, new ResourceRef($scope->tenantId, 'knowledge_base', $scope->kbId), Operation::CatalogMount);
+            $fx->owner->decision = Decision::Allow;
+            try {
+                $store->revokeMount($scope, $healthyMount->mountId, $deniedReceipt);
+                self::fail('Expected denied revoke receipt to fail');
+            } catch (DomainFailure $e) {
+                self::assertSame(Outcome::Denied, $e->outcome);
+                self::assertSame('policy_denied', $e->errorCode);
+            }
+            self::assertCount(1, $store->listActiveMounts($scope->tenantId));
+
+            $allowRevokeReceipt = $fx->owner->decide($scope, new ResourceRef($scope->tenantId, 'knowledge_base', $scope->kbId), Operation::CatalogMount);
+            $store->revokeMount($scope, $healthyMount->mountId, $allowRevokeReceipt);
+            self::assertSame([], $store->listActiveMounts($scope->tenantId));
+        });
+    }
 }

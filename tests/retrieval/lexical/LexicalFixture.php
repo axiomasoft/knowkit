@@ -64,6 +64,10 @@ final class LexicalFixture
             }
             $db->execute('INSERT INTO ' . $db->table('source_versions') . ' (tenant_id,id,source_id,blob_resource_id,source_digest,byte_length,media_type,rights_ref,idempotency_fingerprint,created_at)
                 VALUES (?,?,?,?,?,?,?,?,?,?)', [$tenant, $sourceRef->sourceVersionId->value, $source, self::id(7000+10*$n), $doc['textDigest'], strlen($doc['text']), 'text/plain', 'synthetic', str_repeat('a',64), '2026-11-07T00:00:00Z']);
+            $db->execute('INSERT INTO ' . $db->table('source_version_state') . " (tenant_id,id,usability,corrected_by_version_id,event_id)
+                VALUES (?,?,'usable',NULL,NULL)", [$tenant, $sourceRef->sourceVersionId->value]);
+            $db->execute('INSERT INTO ' . $db->table('source_memberships') . " (tenant_id,id,source_id,kb_id,collection_id,metadata)
+                VALUES (?,?,?,?,NULL,'{}')", [$tenant, $f->ids->next()->value, $source, self::id(100)]);
             $db->execute('INSERT INTO ' . $db->table('document_revisions') . ' (tenant_id,id,source_version_id,parser_name,parser_version,profile_digest,ir_schema,ir_digest,ir_resource_id,coverage_state,coverage_json,created_at)
                 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)', [$tenant, $revision->documentRevisionId->value, $sourceRef->sourceVersionId->value, $revision->parserSignature->name, '1', str_repeat('0',64), 'ir-1.0', $revision->irDigest->value, self::id(7001+10*$n), 'complete', Jcs::canonicalize($ir->toWire()->get('coverage')), '2026-11-07T00:00:00Z']);
             $db->execute('INSERT INTO ' . $db->table('documents') . ' VALUES (?,?,?,?)', [$tenant, $chunk->documentId->value, $revision->documentRevisionId->value, 'document']);

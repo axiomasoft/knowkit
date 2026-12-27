@@ -62,7 +62,7 @@ final readonly class LayeredRetriever
                 }
 
                 $corpus->assertBinding($context->scope());
-                $this->assertScopeExcludesDenied($corpus->scope, $denyLookup);
+                $this->assertScopeExcludesDenied($corpus, $denyLookup);
                 if ($primaryCorpus === null) {
                     $primaryCorpus = $corpus;
                 } elseif (!$primaryCorpus->scope->equals($corpus->scope)) {
@@ -184,17 +184,43 @@ final readonly class LayeredRetriever
     }
 
     /** @param array<string, true> $denyLookup */
-    private function assertScopeExcludesDenied(D\AuthorizedSearchScope $scope, array $denyLookup): void
+    private function assertScopeExcludesDenied(D\SearchCorpus $corpus, array $denyLookup): void
     {
         if ($denyLookup === []) {
             return;
         }
-        foreach ($scope->allowedSourceVersionIds as $versionId) {
+        /** @var array<string, true> $allowedVersions */
+        $allowedVersions = [];
+        foreach ($corpus->scope->allowedSourceVersionIds as $versionId) {
             if (
                 isset($denyLookup[$versionId->value])
                 || isset($denyLookup['source_version:' . $versionId->value])
                 || isset($denyLookup['version:' . $versionId->value])
             ) {
+                throw new D\DomainFailure(D\Outcome::Denied, 'scope_mismatch');
+            }
+            $allowedVersions[$versionId->value] = true;
+        }
+
+        $members = $corpus->inventory->manifest->manifest->toWire()->get('members');
+        if (!is_array($members)) {
+            return;
+        }
+        foreach ($members as $member) {
+            if (!$member instanceof D\Contract\JsonObject) {
+                continue;
+            }
+            $sourceVersionId = (string) $member->get('sourceVersionId');
+            if (!isset($allowedVersions[$sourceVersionId])) {
+                continue;
+            }
+            if (DenySelectorMatcher::isMemberDenied(
+                (string) $member->get('sourceId'),
+                $sourceVersionId,
+                (string) $member->get('documentRevisionId'),
+                (string) $member->get('chunkSetId'),
+                $denyLookup,
+            )) {
                 throw new D\DomainFailure(D\Outcome::Denied, 'scope_mismatch');
             }
         }

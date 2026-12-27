@@ -201,4 +201,76 @@ final class PolicyTest extends TestCase
             self::assertSame([],$observed);
         }
     }
+
+    public function testRequireAuthorizedEnforcesPolicyEpochExpiryAndFreshnessWindow(): void
+    {
+        $scope = PolicyFixture::scope();
+        $resource = new D\ResourceRef($scope->tenantId, 'knowledge_base', $scope->kbId);
+        $baseNow = new D\UtcInstant('2026-11-06T12:00:00Z');
+        $makeReceipt = static function (string $kbEpoch, string $checkedAt, string $expiresAt) use ($scope, $resource): D\DecisionReceipt {
+            $wire = new JsonObject([
+                'decision' => 'Allow',
+                'operation' => D\Operation::Disclose->value,
+                'resourceRefs' => [$resource->toWire()],
+                'binding' => new JsonObject([
+                    'tenantPolicyEpoch' => '1',
+                    'kbPolicyEpoch' => $kbEpoch,
+                    'sources' => [],
+                ]),
+                'ownerRevision' => 'test:v1',
+                'checkedAt' => $checkedAt,
+                'expiresAt' => $expiresAt,
+                'hostScopeHash' => $scope->hostScopeHash->value,
+            ]);
+            return new D\DecisionReceipt($wire->with('receiptDigest', HashDomain::DecisionReceipt->digest($wire)), PortFixture::validator());
+        };
+
+        // Valid fresh receipt passes.
+        $valid = $makeReceipt($scope->policyEpoch->value, '2026-11-06T12:00:00Z', '2026-11-06T12:00:05Z');
+        $valid->requireAuthorized($scope, D\Operation::Disclose, $resource, $baseNow);
+        $valid->requireAuthorized($scope, D\Operation::Disclose, $resource, $baseNow->plusSeconds(4));
+
+        // Mismatched kbPolicyEpoch fails even without explicit $now.
+        $staleEpoch = $makeReceipt('99', '2026-11-06T12:00:00Z', '2026-11-06T12:00:05Z');
+        $this->rejects(fn() => $staleEpoch->requireAuthorized($scope, D\Operation::Disclose, $resource), D\Outcome::Denied, 'POLICY_CHANGED');
+
+        // expiresAt <= checkedAt fails even without explicit $now.
+        $nonPositiveWindow = $makeReceipt($scope->policyEpoch->value, '2026-11-06T12:00:00Z', '2026-11-06T12:00:00Z');
+        $this->rejects(fn() => $nonPositiveWindow->requireAuthorized($scope, D\Operation::Disclose, $resource), D\Outcome::Denied, 'POLICY_CHANGED');
+
+        // Future checkedAt > $now fails.
+        $future = $makeReceipt($scope->policyEpoch->value, '2026-11-06T12:00:02Z', '2026-11-06T12:00:07Z');
+        $this->rejects(fn() => $future->requireAuthorized($scope, D\Operation::Disclose, $resource, $baseNow), D\Outcome::Denied, 'POLICY_CHANGED');
+
+        // Stale checkedAt + 5s <= $now fails even if expiresAt is still far in the future.
+        $longLived = $makeReceipt($scope->policyEpoch->value, '2026-11-06T12:00:00Z', '2026-11-06T12:05:00Z');
+        $this->rejects(fn() => $longLived->requireAuthorized($scope, D\Operation::Disclose, $resource, $baseNow->plusSeconds(5)), D\Outcome::Denied, 'POLICY_CHANGED');
+
+        // Expired expiresAt <= $now fails.
+        $shortLived = $makeReceipt($scope->policyEpoch->value, '2026-11-06T12:00:00Z', '2026-11-06T12:00:02Z');
+        $this->rejects(fn() => $shortLived->requireAuthorized($scope, D\Operation::Disclose, $resource, $baseNow->plusSeconds(2)), D\Outcome::Denied, 'POLICY_CHANGED');
+
+        // QueryGrant::requireFresh checks grantEpoch and expiresAt.
+        $grant = new D\QueryGrant(new JsonObject([
+            'allowedCollectionIds' => [],
+            'allowedSourceVersionIds' => [],
+            'grantEpoch' => $scope->policyEpoch->value,
+            'policyBindingDigest' => str_repeat('c', 64),
+            'expiresAt' => '2026-11-06T12:00:05Z',
+        ]), PortFixture::validator());
+        $grant->requireFresh($scope, $baseNow);
+        $this->rejects(fn() => $grant->requireFresh($scope, $baseNow->plusSeconds(5)), D\Outcome::Denied, 'POLICY_CHANGED');
+        $wrongEpochGrant = new D\QueryGrant(new JsonObject([
+            'allowedCollectionIds' => [],
+            'allowedSourceVersionIds' => [],
+            'grantEpoch' => '999',
+            'policyBindingDigest' => str_repeat('c', 64),
+            'expiresAt' => '2026-11-06T12:00:05Z',
+        ]), PortFixture::validator());
+        $this->rejects(fn() => $wrongEpochGrant->requireFresh($scope, $baseNow), D\Outcome::Denied, 'POLICY_CHANGED');
+
+        // RequestBoundary rejects usageContext spoofing.
+        $boundary = new A\RequestBoundary(PolicyFixture::host());
+        $this->rejects(fn() => $boundary->context(new JsonObject(['usageContext' => 'forged'])), D\Outcome::Denied, 'untrusted_context');
+    }
 }

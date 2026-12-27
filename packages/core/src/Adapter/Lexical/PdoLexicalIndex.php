@@ -94,47 +94,51 @@ final readonly class PdoLexicalIndex implements LexicalIndex
     public function search(D\AuthorizedSearchScope $scope, D\Query $query, int $k): D\CandidateList
     {
         if ($k < 1 || $k > 512) { throw new \InvalidArgumentException('Top-k must be 1..512'); }
-        $manifest = $this->manifest($scope);
-        $allowed = array_map(static fn(D\SourceVersionId $id): string => $id->value, $scope->allowedSourceVersionIds);
-        if ($query->sourceVersionIds !== null) {
-            $allowed = array_values(array_intersect($allowed, array_map(static fn(D\SourceVersionId $id): string => $id->value, $query->sourceVersionIds)));
-        }
-        $allowedSet = array_flip($allowed);
-        $plan = new LiteralQuery($query->text()); $verified = []; $refs = [];
-        foreach ($manifest->get('members') as $member) {
-            if (!isset($allowedSet[$member->get('sourceVersionId')])) { continue; }
-            $result = $this->canonical->get($scope->tenantId, new D\ChunkSetId($member->get('chunkSetId')));
-            $set = $result->chunkSet; $revision = $set->revisionRef; $source = $revision->sourceRef;
-            if ($member->get('sourceId') !== $source->sourceId->value || $member->get('sourceVersionId') !== $source->sourceVersionId->value
-                || $member->get('sourceDigest') !== $source->sourceDigest->value || $member->get('documentRevisionId') !== $revision->documentRevisionId->value
-                || $member->get('irDigest') !== $revision->irDigest->value || $member->get('chunkSetDigest') !== $result->manifestDigest->value
-                || $member->get('chunkCount') !== count($set->chunks)
-                || Jcs::canonicalize($manifest->get('profile')->get('parserSignature')) !== Jcs::canonicalize($revision->parserSignature->toWire())
-                || Jcs::canonicalize($manifest->get('profile')->get('chunkerSignature')) !== Jcs::canonicalize($set->chunkerSignature->toWire())) { self::invalid(); }
-            foreach ($set->chunks as $chunk) {
-                $id = $chunk->ref->chunkId->value;
-                if (isset($refs[$id])) { self::invalid(); }
-                $scope->assertCandidate($chunk->ref); $refs[$id] = $chunk->ref;
-                $verified[] = ['source_id' => $source->sourceId->value, 'source_version_id' => $source->sourceVersionId->value,
-                    'revision_id' => $revision->documentRevisionId->value, 'chunk_set_id' => $set->chunkSetId->value,
-                    'chunk_id' => $id, 'chunk_digest' => $chunk->ref->chunkDigest->value, 'source_digest' => $source->sourceDigest->value,
-                    'ir_digest' => $revision->irDigest->value, 'chunk_set_digest' => $result->manifestDigest->value,
-                    'literal_match' => $plan->matchesCanonical($chunk->text())];
+        return $this->transaction->run(function () use ($scope, $query, $k): D\CandidateList {
+            $this->transaction->lockTenant($scope->tenantId, D\LockMode::Share);
+            $this->transaction->lockKb($scope->kbId, D\LockMode::Share);
+            $manifest = $this->manifest($scope);
+            $allowed = array_map(static fn(D\SourceVersionId $id): string => $id->value, $scope->allowedSourceVersionIds);
+            if ($query->sourceVersionIds !== null) {
+                $allowed = array_values(array_intersect($allowed, array_map(static fn(D\SourceVersionId $id): string => $id->value, $query->sourceVersionIds)));
             }
-        }
-        $collections = $query->collectionIds === null ? null : json_encode(array_map(static fn(D\CollectionId $id): string => $id->value, $query->collectionIds), JSON_THROW_ON_ERROR);
-        $values = [$scope->tenantId->value, $scope->kbId->value, $scope->snapshotId->value, $scope->generationId->value,
-            json_encode($allowed, JSON_THROW_ON_ERROR), $collections, json_encode($plan->identifiers, JSON_THROW_ON_ERROR),
-            json_encode($plan->ftsPhrases(), JSON_THROW_ON_ERROR), $plan->lexical, $plan->matchNone, json_encode($verified, JSON_THROW_ON_ERROR), $k];
-        $rows = $this->db->execute(SearchSql::select($this->db), $values)->fetchAll(\PDO::FETCH_ASSOC);
-        $candidates = [];
-        foreach ($rows as $row) {
-            // Defense in depth after the SQL manifest join; never refill an invalid backend response.
-            $ref = $refs[$row['chunk_id']] ?? null;
-            if ($ref === null || !is_numeric($row['score']) || (float) $row['score'] <= 0) { self::invalid('adapter_contract_violation'); }
-            $candidates[] = new D\Candidate($ref, count($candidates) + 1, (float) $row['score']);
-        }
-        return new D\CandidateList($scope, $candidates);
+            $allowedSet = array_flip($allowed);
+            $plan = new LiteralQuery($query->text()); $verified = []; $refs = [];
+            foreach ($manifest->get('members') as $member) {
+                if (!isset($allowedSet[$member->get('sourceVersionId')])) { continue; }
+                $result = $this->canonical->get($scope->tenantId, new D\ChunkSetId($member->get('chunkSetId')));
+                $set = $result->chunkSet; $revision = $set->revisionRef; $source = $revision->sourceRef;
+                if ($member->get('sourceId') !== $source->sourceId->value || $member->get('sourceVersionId') !== $source->sourceVersionId->value
+                    || $member->get('sourceDigest') !== $source->sourceDigest->value || $member->get('documentRevisionId') !== $revision->documentRevisionId->value
+                    || $member->get('irDigest') !== $revision->irDigest->value || $member->get('chunkSetDigest') !== $result->manifestDigest->value
+                    || $member->get('chunkCount') !== count($set->chunks)
+                    || Jcs::canonicalize($manifest->get('profile')->get('parserSignature')) !== Jcs::canonicalize($revision->parserSignature->toWire())
+                    || Jcs::canonicalize($manifest->get('profile')->get('chunkerSignature')) !== Jcs::canonicalize($set->chunkerSignature->toWire())) { self::invalid(); }
+                foreach ($set->chunks as $chunk) {
+                    $id = $chunk->ref->chunkId->value;
+                    if (isset($refs[$id])) { self::invalid(); }
+                    $scope->assertCandidate($chunk->ref); $refs[$id] = $chunk->ref;
+                    $verified[] = ['source_id' => $source->sourceId->value, 'source_version_id' => $source->sourceVersionId->value,
+                        'revision_id' => $revision->documentRevisionId->value, 'chunk_set_id' => $set->chunkSetId->value,
+                        'chunk_id' => $id, 'chunk_digest' => $chunk->ref->chunkDigest->value, 'source_digest' => $source->sourceDigest->value,
+                        'ir_digest' => $revision->irDigest->value, 'chunk_set_digest' => $result->manifestDigest->value,
+                        'literal_match' => $plan->matchesCanonical($chunk->text())];
+                }
+            }
+            $collections = $query->collectionIds === null ? null : json_encode(array_map(static fn(D\CollectionId $id): string => $id->value, $query->collectionIds), JSON_THROW_ON_ERROR);
+            $values = [$scope->tenantId->value, $scope->kbId->value, $scope->snapshotId->value, $scope->generationId->value,
+                json_encode($allowed, JSON_THROW_ON_ERROR), $collections, json_encode($plan->identifiers, JSON_THROW_ON_ERROR),
+                json_encode($plan->ftsPhrases(), JSON_THROW_ON_ERROR), $plan->lexical, $plan->matchNone, json_encode($verified, JSON_THROW_ON_ERROR), $k];
+            $rows = $this->db->execute(SearchSql::select($this->db), $values)->fetchAll(\PDO::FETCH_ASSOC);
+            $candidates = [];
+            foreach ($rows as $row) {
+                // Defense in depth after the SQL manifest join; never refill an invalid backend response.
+                $ref = $refs[$row['chunk_id']] ?? null;
+                if ($ref === null || !is_numeric($row['score']) || (float) $row['score'] <= 0) { self::invalid('adapter_contract_violation'); }
+                $candidates[] = new D\Candidate($ref, count($candidates) + 1, (float) $row['score']);
+            }
+            return new D\CandidateList($scope, $candidates);
+        });
     }
     private function manifest(D\AuthorizedSearchScope $scope): JsonObject
     {

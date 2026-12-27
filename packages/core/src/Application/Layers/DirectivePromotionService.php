@@ -20,7 +20,7 @@ use KnowKit\Domain\{
 };
 use KnowKit\Domain\Contract\{HashDomain, JsonObject};
 use KnowKit\Domain\Layers\DirectiveArtifact;
-use KnowKit\Port\{AccessPolicy, CatalogTransaction, Clock, DependencyStore, LayerStore};
+use KnowKit\Port\{AccessPolicy, CatalogTransaction, Clock, DependencyStore, LayerStore, PolicyBindingReader};
 
 final readonly class DirectivePromotionService
 {
@@ -30,6 +30,7 @@ final readonly class DirectivePromotionService
         private DependencyStore $dependencyStore,
         private Clock $clock,
         private ?CatalogTransaction $tx = null,
+        private ?PolicyBindingReader $policyBindings = null,
     ) {
     }
 
@@ -45,9 +46,17 @@ final readonly class DirectivePromotionService
         $resource = new ResourceRef($scope->tenantId, 'knowledge_base', $scope->kbId);
         $receipt = $this->accessPolicy->decide($scope, $resource, Operation::DirectivePromote);
         $binding = $receipt->toWire()->get('binding');
-        $bindingDigest = new Sha256(HashDomain::PolicyBinding->digest($binding));
+        if (!$binding instanceof JsonObject) {
+            throw new DomainFailure(Outcome::Denied, 'scope_mismatch');
+        }
         $now = $this->clock->now();
-        $receipt->requireAllow($scope, $resource, Operation::DirectivePromote, $now, $bindingDigest);
+        $receipt->requireAllow(
+            $scope,
+            $resource,
+            Operation::DirectivePromote,
+            $now,
+            new Sha256(HashDomain::PolicyBinding->digest($binding)),
+        );
 
         $artifact = new DirectiveArtifact(
             tenantId: $scope->tenantId,
@@ -64,12 +73,35 @@ final readonly class DirectivePromotionService
             approvalDigest: $command->approvalDigest,
         );
 
+        $bindingReader = $this->policyBindings ?? ($this->layerStore instanceof PolicyBindingReader ? $this->layerStore : null);
+
         if ($this->tx !== null) {
-            $this->tx->run(function () use ($scope, $artifact, $command): void {
+            $this->tx->run(function () use ($scope, $resource, $receipt, $artifact, $command, $bindingReader): void {
                 $this->tx->lockTenant($scope->tenantId, LockMode::Update);
+                $this->tx->lockKb($scope->kbId, LockMode::Share);
+                if ($bindingReader !== null) {
+                    $authoritativeBinding = $bindingReader->currentKbPolicyBinding($scope->tenantId, $scope->kbId);
+                    $receipt->requireAllow(
+                        $scope,
+                        $resource,
+                        Operation::DirectivePromote,
+                        $this->clock->now(),
+                        new Sha256(HashDomain::PolicyBinding->digest($authoritativeBinding)),
+                    );
+                }
                 $this->persist($scope, $artifact, $command);
             });
         } else {
+            if ($bindingReader !== null) {
+                $authoritativeBinding = $bindingReader->currentKbPolicyBinding($scope->tenantId, $scope->kbId);
+                $receipt->requireAllow(
+                    $scope,
+                    $resource,
+                    Operation::DirectivePromote,
+                    $this->clock->now(),
+                    new Sha256(HashDomain::PolicyBinding->digest($authoritativeBinding)),
+                );
+            }
             $this->persist($scope, $artifact, $command);
         }
 

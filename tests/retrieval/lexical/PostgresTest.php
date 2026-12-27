@@ -204,4 +204,50 @@ final class PostgresTest extends TestCase
         self::assertSame($case['expected'],$f->names($list),$id);
         foreach ($list->candidates as $n=>$candidate) { self::assertSame($n+1,$candidate->rank); self::assertGreaterThan(0,$candidate->score); }
     }
+
+    public function testSearchEnforcesTenantKbSourceUsabilityTombstonesMembershipAndTransactionLocks(): void
+    {
+        $mutations = [
+            'tenant_not_ready' => static function (LexicalFixture $f): void {
+                $f->catalog->db->execute('UPDATE ' . $f->catalog->db->table('tenants') . " SET serving_state='blocked' WHERE id=?", [LexicalFixture::id(1)]);
+            },
+            'kb_removed' => static function (LexicalFixture $f): void {
+                $f->catalog->db->execute('UPDATE ' . $f->catalog->db->table('knowledge_bases') . " SET removed_at='2026-11-07T00:00:00Z' WHERE tenant_id=? AND id=?", [LexicalFixture::id(1), LexicalFixture::id(100)]);
+            },
+            'source_revoked' => static function (LexicalFixture $f): void {
+                $sourceId = $f->sets['allowed']->chunkSet->revisionRef->sourceRef->sourceId->value;
+                $f->catalog->db->execute('UPDATE ' . $f->catalog->db->table('sources') . " SET lifecycle_state='revoked' WHERE tenant_id=? AND id=?", [LexicalFixture::id(1), $sourceId]);
+            },
+            'version_not_usable' => static function (LexicalFixture $f): void {
+                $versionId = $f->sets['allowed']->chunkSet->revisionRef->sourceRef->sourceVersionId->value;
+                $f->catalog->db->execute('UPDATE ' . $f->catalog->db->table('source_version_state') . " SET usability='revoked' WHERE tenant_id=? AND id=?", [LexicalFixture::id(1), $versionId]);
+            },
+            'tombstone_present' => static function (LexicalFixture $f): void {
+                $sourceId = $f->sets['allowed']->chunkSet->revisionRef->sourceRef->sourceId->value;
+                $f->catalog->db->execute('INSERT INTO ' . $f->catalog->db->table('tombstones') . " VALUES (?,?,?,'source_revoked',?,1,'future_versions')", [LexicalFixture::id(1), $f->catalog->ids->next()->value, $sourceId, $f->catalog->ids->next()->value]);
+            },
+            'membership_deleted' => static function (LexicalFixture $f): void {
+                $sourceId = $f->sets['allowed']->chunkSet->revisionRef->sourceRef->sourceId->value;
+                $f->catalog->db->execute('DELETE FROM ' . $f->catalog->db->table('source_memberships') . ' WHERE tenant_id=? AND kb_id=? AND source_id=?', [LexicalFixture::id(1), LexicalFixture::id(100), $sourceId]);
+            },
+        ];
+
+        foreach ($mutations as $case => $mutate) {
+            LexicalFixture::run(function (LexicalFixture $f) use ($case, $mutate): void {
+                $scope = $f->scope(['allowed']);
+                self::assertSame(['allowed'], $f->names($f->index->search($scope, new D\Query('gravity'), 5)), $case . ':before');
+                $mutate($f);
+                self::assertSame([], $f->names($f->index->search($scope, new D\Query('gravity'), 5)), $case . ':after');
+            });
+        }
+
+        // Verify PdoLexicalIndex::search() acquires its own locked catalog transaction (rejects caller-active TX).
+        LexicalFixture::run(function (LexicalFixture $f): void {
+            $scope = $f->scope(['allowed']);
+            $this->expectException(\LogicException::class);
+            $f->catalog->tx->run(static function () use ($f, $scope): void {
+                $f->index->search($scope, new D\Query('gravity'), 5);
+            });
+        });
+    }
 }

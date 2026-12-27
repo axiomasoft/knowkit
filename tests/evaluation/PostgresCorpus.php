@@ -91,6 +91,14 @@ final readonly class PostgresCorpus
         if ($this->catalog->db->row('SELECT id FROM ' . $this->catalog->db->table('sources') . ' WHERE tenant_id=? AND id=?',
             [$s->tenantId->value, $s->sourceId->value]) === null) {
             $this->catalog->source($sourceNumber, $doc['tenant']);
+            $this->insert('source_memberships', [
+                'tenant_id' => $s->tenantId->value,
+                'id' => $this->catalog->ids->next()->value,
+                'source_id' => $s->sourceId->value,
+                'kb_id' => LexicalFixture::id(100),
+                'collection_id' => null,
+                'metadata' => '{}',
+            ]);
         }
         $ir = Jcs::canonicalize(StrictJson::decode(json_encode($doc['ir'], JSON_THROW_ON_ERROR)));
         foreach ([$doc['text'], $ir] as $offset => $bytes) {
@@ -104,6 +112,8 @@ final readonly class PostgresCorpus
             'source_digest' => $s->sourceDigest->value, 'byte_length' => strlen($doc['text']), 'media_type' => 'text/plain',
             'rights_ref' => 'evaluation-v1:approved-project-authored', 'idempotency_fingerprint' => str_repeat('a', 64),
             'created_at' => '2026-11-08T00:00:00Z']);
+        $this->insert('source_version_state', ['tenant_id' => $s->tenantId->value, 'id' => $s->sourceVersionId->value,
+            'usability' => 'usable', 'corrected_by_version_id' => null, 'event_id' => null]);
         $this->insert('document_revisions', ['tenant_id' => $s->tenantId->value, 'id' => $r->documentRevisionId->value,
             'source_version_id' => $s->sourceVersionId->value, 'parser_name' => $r->parserSignature->name,
             'parser_version' => '1', 'profile_digest' => str_repeat('0', 64), 'ir_schema' => 'ir-1.0',
