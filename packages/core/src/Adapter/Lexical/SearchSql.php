@@ -9,8 +9,17 @@ use KnowKit\Adapter\Postgres\Catalog\Connection;
  */
 final class SearchSql
 {
-    public static function select(Connection $db): string
+    public static function select(Connection $db, ?LexicalProfileConfig $config = null): string
     {
+        $profile = $config ?? new LexicalProfileConfig();
+        $profileId = $profile->profileId;
+        $regconfig = $profile->regconfig;
+        $rankFn = $profile->rankFunction;
+        $rankArgs = $profile->rankNormalization > 0
+            ? "p.simple_tsvector,websearch_to_tsquery('$regconfig',a.lexical),{$profile->rankNormalization}"
+            : "p.simple_tsvector,websearch_to_tsquery('$regconfig',a.lexical)";
+        $rankExpr = "{$rankFn}({$rankArgs})";
+
         $t = $db->table('tenants'); $k = $db->table('knowledge_bases');
         $src = $db->table('sources'); $svs = $db->table('source_version_state');
         $ts = $db->table('tombstones');
@@ -47,7 +56,7 @@ WITH args AS MATERIALIZED (
  JOIN $sv sv ON sv.tenant_id=i.tenant_id AND sv.id=i.source_version_id AND sv.source_id=s.source_id AND sv.source_digest=v.source_digest
  JOIN $l l ON l.tenant_id=i.tenant_id AND l.generation_id=i.generation_id AND l.chunk_id=i.chunk_id
    AND l.source_id=s.source_id AND l.source_version_id=i.source_version_id AND l.text_digest=i.chunk_digest
- WHERE s.profile_id='postgres-fts-simple-v1'
+ WHERE s.profile_id='$profileId'
    AND s.source_version_id IN (SELECT value::char(26) FROM jsonb_array_elements_text(a.allowed))
    AND NOT EXISTS (SELECT 1 FROM $ts ts WHERE ts.tenant_id=s.tenant_id AND ts.source_id=s.source_id)
    AND EXISTS (
@@ -55,14 +64,14 @@ WITH args AS MATERIALIZED (
        AND (a.collections IS NULL OR m.collection_id IN (SELECT value::char(26) FROM jsonb_array_elements_text(a.collections))))
 ), matched AS MATERIALIZED (
  SELECT p.chunk_id, CASE WHEN jsonb_array_length(a.identifiers)>0 THEN 1 ELSE 0 END exact_match,
-   CASE WHEN a.lexical='' THEN 1.0 ELSE ts_rank(p.simple_tsvector,websearch_to_tsquery('pg_catalog.simple',a.lexical)) END score
+   CASE WHEN a.lexical='' THEN 1.0 ELSE $rankExpr END score
  FROM permitted p CROSS JOIN args a
  WHERE NOT a.match_none AND p.literal_match
    AND p.exact_tokens @> ARRAY(SELECT value FROM jsonb_array_elements_text(a.identifiers))
    AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(a.phrases) AS phrase(value)
-     WHERE NOT (p.simple_tsvector @@ phraseto_tsquery('pg_catalog.simple',phrase.value)))
-   AND (a.lexical='' OR (p.simple_tsvector @@ websearch_to_tsquery('pg_catalog.simple',a.lexical)
-     AND ts_rank(p.simple_tsvector,websearch_to_tsquery('pg_catalog.simple',a.lexical))>0))
+     WHERE NOT (p.simple_tsvector @@ phraseto_tsquery('$regconfig',phrase.value)))
+   AND (a.lexical='' OR (p.simple_tsvector @@ websearch_to_tsquery('$regconfig',a.lexical)
+     AND $rankExpr>0))
 )
 SELECT chunk_id, score FROM matched ORDER BY exact_match DESC, score DESC, chunk_id COLLATE "C" LIMIT CAST(? AS integer)
 SQL;

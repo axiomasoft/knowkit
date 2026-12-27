@@ -5,10 +5,11 @@ declare(strict_types=1);
 namespace KnowKit\Application\Retrieval\Selection;
 
 use KnowKit\Domain as D;
+use KnowKit\Port\ReferenceSelector;
 use KnowKit\Port\Tokenizer;
 
 /** Adapts AgenTools Selector's overlap/budgets with whole canonical units and stable ID ties. */
-final readonly class BoundedSelector
+final readonly class BoundedSelector implements ReferenceSelector
 {
     public function __construct(private ?Tokenizer $tokenizer = null) {}
 

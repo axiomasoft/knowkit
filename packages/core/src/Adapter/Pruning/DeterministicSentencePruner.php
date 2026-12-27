@@ -4,6 +4,8 @@ declare(strict_types=1);
 
 namespace KnowKit\Adapter\Pruning;
 
+use KnowKit\Domain\DomainFailure;
+use KnowKit\Domain\Outcome;
 use KnowKit\Domain\Pruning\AtomicByteRange;
 use KnowKit\Domain\Pruning\PrunableUnit;
 use KnowKit\Domain\Pruning\PrunedSelection;
@@ -11,12 +13,13 @@ use KnowKit\Domain\Pruning\PrunedSubspan;
 use KnowKit\Domain\Pruning\PruningPolicy;
 use KnowKit\Domain\QueryBinding;
 use KnowKit\Port\ContextPruner;
+use KnowKit\Port\SpanSplitter;
 
 /** Zero-dependency deterministic sentence pruner preserving UTF-8 byte offsets and indivisible atoms. */
 final readonly class DeterministicSentencePruner implements ContextPruner
 {
     /** @var list<string> */
-    private const ANAPHORIC_MARKERS = [
+    public const DEFAULT_ANAPHORIC_MARKERS = [
         'при этом',
         'данный',
         'данная',
@@ -39,6 +42,34 @@ final readonly class DeterministicSentencePruner implements ContextPruner
         'its',
         'such',
     ];
+
+    /** @var list<string> */
+    private array $anaphoricMarkers;
+
+    /**
+     * @param list<string>|null $anaphoricMarkers Custom anaphoric markers (null uses built-in RU/EN defaults).
+     * @param ?SpanSplitter $spanSplitter Optional span splitter (must preserve contiguous UTF-8 bytes verbatim).
+     * @param (\Closure(string, list<string>): int)|null $segmentScorer Optional segment scorer returning 0..1000.
+     */
+    public function __construct(
+        ?array $anaphoricMarkers = null,
+        private ?SpanSplitter $spanSplitter = null,
+        private ?\Closure $segmentScorer = null,
+    ) {
+        if ($anaphoricMarkers === null) {
+            $this->anaphoricMarkers = self::DEFAULT_ANAPHORIC_MARKERS;
+        } else {
+            $normalized = [];
+            foreach ($anaphoricMarkers as $marker) {
+                /** @var mixed $marker */
+                if (!is_string($marker) || trim($marker) === '') {
+                    throw new \InvalidArgumentException('Non-empty string anaphoric marker required');
+                }
+                $normalized[] = mb_strtolower(trim($marker), 'UTF-8');
+            }
+            $this->anaphoricMarkers = $normalized;
+        }
+    }
 
     /**
      * @param list<PrunableUnit> $units
@@ -233,6 +264,25 @@ final readonly class DeterministicSentencePruner implements ContextPruner
             return [];
         }
 
+        if ($this->spanSplitter !== null) {
+            $pieces = $this->spanSplitter->split($slice);
+            if (implode('', $pieces) !== $slice) {
+                throw new DomainFailure(Outcome::Incompatible, 'adapter_contract_violation');
+            }
+            $segments = [];
+            $offset = $rangeStart;
+            foreach ($pieces as $piece) {
+                $len = strlen($piece);
+                $trimmed = $this->trimSpan($text, $offset, $offset + $len);
+                if ($trimmed !== null) {
+                    $segments[] = $trimmed;
+                }
+                $offset += $len;
+            }
+
+            return $segments;
+        }
+
         $parts = preg_split('/(?<=[.!?])\s+|\R+/u', $slice, -1, PREG_SPLIT_OFFSET_CAPTURE);
         if (!is_array($parts)) {
             $trimmed = $this->trimSpan($text, $rangeStart, $rangeEnd);
@@ -311,6 +361,11 @@ final readonly class DeterministicSentencePruner implements ContextPruner
      */
     private function scoreSegment(string $segmentText, array $queryTokens): int
     {
+        if ($this->segmentScorer !== null) {
+            $score = ($this->segmentScorer)($segmentText, $queryTokens);
+
+            return max(0, min(1000, $score));
+        }
         if ($queryTokens === []) {
             return 1000;
         }
@@ -331,7 +386,7 @@ final readonly class DeterministicSentencePruner implements ContextPruner
     private function startsWithAnaphora(string $segmentText): bool
     {
         $lower = mb_strtolower(ltrim($segmentText), 'UTF-8');
-        foreach (self::ANAPHORIC_MARKERS as $marker) {
+        foreach ($this->anaphoricMarkers as $marker) {
             if (str_starts_with($lower, $marker)) {
                 $nextOffset = strlen($marker);
                 if ($nextOffset === strlen($lower) || preg_match('/^[\s,.:;!?-]/u', substr($lower, $nextOffset)) === 1) {

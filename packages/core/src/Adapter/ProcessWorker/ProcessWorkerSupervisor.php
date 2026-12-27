@@ -13,6 +13,8 @@ use KnowKit\Domain\JobEnvelope;
 use KnowKit\Domain\Origins\DocumentInput;
 use KnowKit\Domain\Outcome;
 use KnowKit\Domain\ParserCapabilities;
+use KnowKit\Domain\SourceBytes;
+use KnowKit\Port\QuotaGate;
 use KnowKit\Port\WorkerRunner;
 
 final readonly class ProcessWorkerSupervisor implements WorkerRunner
@@ -20,22 +22,39 @@ final readonly class ProcessWorkerSupervisor implements WorkerRunner
     public function __construct(
         private SandboxRuntime $runtime,
         private WorkerIngressBundleValidator $validator,
-        private TenantQuota $quotas = new TenantQuota(),
+        private QuotaGate $quotas = new TenantQuota(),
+        private int $maxConcurrentPerTenant = 2,
+        private int $maxPerMinutePerTenant = 1000000,
+        private int $maxInputBytes = SourceBytes::MAX_BYTES,
     ) {
+        if ($maxConcurrentPerTenant < 1 || $maxConcurrentPerTenant > 1024) {
+            throw new \InvalidArgumentException('maxConcurrentPerTenant must be between 1 and 1024');
+        }
+        if ($maxPerMinutePerTenant < 1 || $maxPerMinutePerTenant > 1000000) {
+            throw new \InvalidArgumentException('maxPerMinutePerTenant must be between 1 and 1000000');
+        }
+        if ($maxInputBytes < 1 || $maxInputBytes > SourceBytes::MAX_BYTES) {
+            throw new \InvalidArgumentException('maxInputBytes must be between 1 and ' . SourceBytes::MAX_BYTES);
+        }
     }
 
     public function run(JobEnvelope $job, #[\SensitiveParameter] string $source, ?\Closure $cancel = null): WorkerBundle
     {
         $job->assertStagingPaths();
         DocumentInput::assertSupported($source);
-        if (strlen($source) > 67108864 || !hash_equals($job->inputDigest(), hash('sha256', $source))) {
+        if (strlen($source) > $this->maxInputBytes || !hash_equals($job->inputDigest(), hash('sha256', $source))) {
             throw new DomainFailure(Outcome::Incompatible, 'input_digest_mismatch');
         }
         if ($job->secondsRemaining() <= 0) {
             throw new DomainFailure(Outcome::Denied, 'stale_lease');
         }
         $this->runtime->assertAvailable();
-        $permit = $this->quotas->acquire(tenant: $job->tenantId(), lane: 'worker', concurrent: 2, perMinute: 1000000);
+        $permit = $this->quotas->acquire(
+            tenant: $job->tenantId(),
+            lane: 'worker',
+            concurrent: $this->maxConcurrentPerTenant,
+            perMinute: $this->maxPerMinutePerTenant,
+        );
         $limits = $job->limits();
         $group = WorkerCgroup::create($this->runtime->cgroupParent, $limits);
         $stage = $this->runtime->stagingParent . '/job-' . bin2hex(random_bytes(12));

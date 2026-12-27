@@ -27,10 +27,8 @@ use KnowKit\Port\Tokenizer;
 /** Fresh object reads and span checks happen before BEGIN; no backend snippets are accepted. */
 final readonly class CanonicalBuffer
 {
-    private const MAX_PRELOAD_BYTES = 8388608;
-    private const MAX_DERIVED_ARTIFACT_BYTES = 262144;
-
     private DisclosureBudgetGuard $budget;
+    private D\DisclosureBufferConfig $config;
 
     public function __construct(
         private SelectionCatalog $catalog,
@@ -41,8 +39,10 @@ final readonly class CanonicalBuffer
         private ?BlobStore $blobs = null,
         private ?ContextPruner $pruner = null,
         private ?SubspanProjector $projector = null,
+        ?D\DisclosureBufferConfig $config = null,
     ) {
         $this->budget = new DisclosureBudgetGuard($tokenizer);
+        $this->config = $config ?? new D\DisclosureBufferConfig();
     }
 
     public function preload(
@@ -66,7 +66,7 @@ final readonly class CanonicalBuffer
         }
 
         $documents = $maps = [];
-        $remaining = self::MAX_PRELOAD_BYTES;
+        $remaining = $this->config->maxPreloadBytes;
         $bytes = 0;
         $units = [];
         $sets = $this->sets($inventory);
@@ -168,8 +168,8 @@ final readonly class CanonicalBuffer
                 $atomMap[$index],
                 $selection,
                 $map,
-                ' … ',
-                false,
+                $this->config->prunedJoiner,
+                $this->config->strictAtomRejection,
                 $policy->maxKeptBytes,
                 $meta->get('joiner'),
                 $meta,
@@ -217,7 +217,7 @@ final readonly class CanonicalBuffer
         }
 
         $sets = $this->sets($inventory);
-        $remaining = self::MAX_PRELOAD_BYTES;
+        $remaining = $this->config->maxPreloadBytes;
         $bytes = 0;
         $fragments = [];
         $units = [];
@@ -240,7 +240,7 @@ final readonly class CanonicalBuffer
                 if ($artifact->tier !== $tier) {
                     throw new D\DomainFailure(D\Outcome::Incompatible, 'immutable_conflict');
                 }
-                if ($artifact->byteLength < 1 || $artifact->byteLength > $remaining || $artifact->byteLength > self::MAX_DERIVED_ARTIFACT_BYTES) {
+                if ($artifact->byteLength < 1 || $artifact->byteLength > $remaining || $artifact->byteLength > $this->config->maxDerivedArtifactBytes) {
                     throw new D\DomainFailure(D\Outcome::Incompatible, 'canonical_preload_limit');
                 }
                 $blobBytes = $this->readVerifiedArtifact($artifact, $tenantId, $revisionRef->sourceRef->sourceId);

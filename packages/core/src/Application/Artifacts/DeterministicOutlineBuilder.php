@@ -10,7 +10,8 @@ use KnowKit\Domain\Contract\JsonObject;
 
 final readonly class DeterministicOutlineBuilder
 {
-    private const STOPWORDS = [
+    /** @var array<string, true> */
+    public const DEFAULT_STOPWORDS = [
         'the' => true, 'and' => true, 'for' => true, 'that' => true, 'with' => true,
         'this' => true, 'from' => true, 'are' => true, 'was' => true, 'were' => true,
         'have' => true, 'has' => true, 'had' => true, 'not' => true, 'but' => true,
@@ -21,6 +22,32 @@ final readonly class DeterministicOutlineBuilder
         'она' => true, 'они' => true, 'быть' => true, 'так' => true, 'уже' => true,
         'под' => true, 'над' => true, 'между' => true, 'через' => true, 'после' => true,
     ];
+
+    /** @var array<string, true> */
+    private array $stopwords;
+
+    /** @param list<string>|null $stopwords Optional custom stopwords (null uses built-in EN/RU defaults). */
+    public function __construct(
+        ?array $stopwords = null,
+        private int $maxTitleBytes = 96,
+    ) {
+        if ($maxTitleBytes < 8 || $maxTitleBytes > 512) {
+            throw new \InvalidArgumentException('maxTitleBytes must be between 8 and 512');
+        }
+        if ($stopwords === null) {
+            $this->stopwords = self::DEFAULT_STOPWORDS;
+        } else {
+            $map = [];
+            foreach ($stopwords as $word) {
+                /** @var mixed $word */
+                if (!is_string($word) || trim($word) === '') {
+                    throw new \InvalidArgumentException('Non-empty string stopword required');
+                }
+                $map[mb_strtolower(trim($word), 'UTF-8')] = true;
+            }
+            $this->stopwords = $map;
+        }
+    }
 
     public function build(IrDocument $ir, DocumentRevisionRef $revision): NavigationTreeArtifact
     {
@@ -230,10 +257,10 @@ final readonly class DeterministicOutlineBuilder
         if ($normalized === '') {
             return 'Untitled';
         }
-        if (strlen($normalized) <= 96) {
+        if (strlen($normalized) <= $this->maxTitleBytes) {
             return $normalized;
         }
-        $cut = mb_strcut($normalized, 0, 93, 'UTF-8');
+        $cut = mb_strcut($normalized, 0, $this->maxTitleBytes - 3, 'UTF-8');
         return rtrim($cut) . '...';
     }
 
@@ -250,7 +277,7 @@ final readonly class DeterministicOutlineBuilder
             : strtolower($text);
         if (preg_match_all('/\p{L}[\p{L}\p{N}_-]{2,31}/u', $lower, $matches) !== false) {
             foreach ($matches[0] as $term) {
-                if (isset(self::STOPWORDS[$term])) {
+                if (isset($this->stopwords[$term])) {
                     continue;
                 }
                 $counts[$term] = ($counts[$term] ?? 0) + 1;

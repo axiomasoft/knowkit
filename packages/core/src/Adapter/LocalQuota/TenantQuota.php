@@ -8,15 +8,35 @@ use KnowKit\Adapter\LocalBlob\PrivateFilesystem;
 use KnowKit\Domain\DomainFailure;
 use KnowKit\Domain\Outcome;
 use KnowKit\Domain\TenantId;
+use KnowKit\Port\Clock;
+use KnowKit\Port\QuotaGate;
 
 /** Single-host reference quota, shared across processes. Multi-host delivery needs a shared host gate. */
-final readonly class TenantQuota
+final readonly class TenantQuota implements QuotaGate
 {
-    public function __construct(private ?string $root = null) {}
+    /** @var list<string> */
+    public const DEFAULT_ALLOWED_LANES = ['search', 'ingest', 'worker'];
+
+    /** @param list<string> $allowedLanes */
+    public function __construct(
+        private ?string $root = null,
+        private ?Clock $clock = null,
+        private array $allowedLanes = self::DEFAULT_ALLOWED_LANES,
+    ) {
+        if ($allowedLanes === [] || count($allowedLanes) > 64) {
+            throw new \InvalidArgumentException('Bounded non-empty allowed lanes required');
+        }
+        foreach ($allowedLanes as $lane) {
+            /** @var mixed $lane */
+            if (!is_string($lane) || preg_match('/^[a-z][a-z0-9_-]{0,31}$/D', $lane) !== 1) {
+                throw new \InvalidArgumentException('Safe lane identifier required');
+            }
+        }
+    }
 
     public function acquire(TenantId $tenant, string $lane, int $concurrent, int $perMinute): QuotaLease
     {
-        if (!in_array($lane, ['search', 'ingest', 'worker'], true) || $concurrent < 1 || $concurrent > 1024
+        if (!in_array($lane, $this->allowedLanes, true) || $concurrent < 1 || $concurrent > 1024
             || $perMinute < 1 || $perMinute > 1000000) {
             throw new \InvalidArgumentException('Finite named quota required');
         }
@@ -70,13 +90,14 @@ final readonly class TenantQuota
             if ($wire === false) {
                 throw new DomainFailure(Outcome::Unavailable, 'quota_store_unavailable');
             }
-            $state = $wire === '' ? ['until' => time() + 60, 'count' => 0] : json_decode($wire, true);
+            $now = $this->now();
+            $state = $wire === '' ? ['until' => $now + 60, 'count' => 0] : json_decode($wire, true);
             if (!is_array($state) || !is_int($state['until'] ?? null) || !is_int($state['count'] ?? null)
                 || $state['count'] < 0 || strlen($wire) > 4096) {
                 throw new DomainFailure(Outcome::Unavailable, 'quota_store_unavailable');
             }
-            if (time() >= $state['until']) {
-                $state = ['until' => time() + 60, 'count' => 0];
+            if ($now >= $state['until']) {
+                $state = ['until' => $now + 60, 'count' => 0];
             }
             if ($state['count'] >= $perMinute) {
                 throw new DomainFailure(Outcome::Unavailable, 'quota_exceeded');
@@ -89,6 +110,11 @@ final readonly class TenantQuota
         } finally {
             fclose($handle);
         }
+    }
+
+    private function now(): int
+    {
+        return $this->clock !== null ? $this->clock->now()->unixTimestamp() : time();
     }
 
     private function filesystem(): PrivateFilesystem

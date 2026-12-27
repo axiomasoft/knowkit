@@ -7,6 +7,7 @@ namespace KnowKit\Application\Retrieval\Fusion;
 use KnowKit\Application\Access\AccessContext;
 use KnowKit\Application\Retrieval\Rerank\ConstrainedRerank;
 use KnowKit\Domain as D;
+use KnowKit\Port\EvidenceDiversifier;
 use KnowKit\Port\LexicalIndex;
 use KnowKit\Port\RankFuser;
 use KnowKit\Port\VectorIndex;
@@ -27,6 +28,8 @@ final readonly class HybridSearch
         private ?VectorIndex $vector = null,
         private ?ConstrainedRerank $rerank = null,
         private array $vectorProfiles = self::DEFAULT_VECTOR_PROFILES,
+        private ?D\FusionPolicy $fusionPolicy = null,
+        private ?EvidenceDiversifier $diversifier = null,
     ) {}
 
     /** @return D\Result<D\CandidateList> */
@@ -105,15 +108,15 @@ final readonly class HybridSearch
         int $topK,
         ?\Closure $currentBinding,
     ): D\Result {
-        $rankings = [$matches];
+        $vectorMatches = null;
         $corpus = $lexical;
         $stage = 'vector';
         try {
             if ($profile->space !== null && $vector !== null) {
-                $rankings[] = $this->vectorRanking($vector, $query, $profile->space, $topK);
+                $vectorMatches = $this->vectorRanking($vector, $query, $profile->space, $topK);
                 $corpus = $vector;
             }
-            $candidates = $this->fusion->fuse($corpus, $rankings);
+            $candidates = $this->fuseRankings($corpus, $matches, $vectorMatches);
             $stage = 'rerank';
             if ($profile->rerank !== null && $candidates->candidates !== []) {
                 $rerank = $this->rerank ?? throw new D\DomainFailure(D\Outcome::Unavailable, 'rerank_unavailable');
@@ -122,18 +125,56 @@ final readonly class HybridSearch
                 }
                 $candidates = $rerank->apply($context, $corpus, $candidates, $query, $profile->rerank, $currentBinding);
             }
+            if ($this->diversifier !== null && $candidates->candidates !== []) {
+                $stage = 'diversify';
+                $candidates = $this->applyDiversifier($corpus, $candidates, $query);
+            }
         } catch (D\DomainFailure $failure) {
             if (!$profile->mayDegrade($failure, $profile->rerankRequired)) {
                 throw $failure;
             }
             $context->assertCurrent();
 
-            return $this->result($this->fusion->fuse($lexical, [$matches]), $profile, true,
+            return $this->result($this->fuseRankings($lexical, $matches, null), $profile, true,
                 [$stage . ':' . $failure->errorCode]);
         }
         $context->assertCurrent();
 
         return $this->result($candidates, $profile);
+    }
+
+    /**
+     * @param list<D\Candidate> $lexicalMatches
+     * @param list<D\Candidate>|null $vectorMatches
+     */
+    private function fuseRankings(D\SearchCorpus $corpus, array $lexicalMatches, ?array $vectorMatches): D\CandidateList
+    {
+        if ($this->fusionPolicy === null) {
+            $rankings = $vectorMatches === null ? [$lexicalMatches] : [$lexicalMatches, $vectorMatches];
+
+            return $this->fusion->fuse($corpus, $rankings);
+        }
+
+        $weighted = [new D\WeightedRanking($lexicalMatches, $this->fusionPolicy->lexicalWeightBps)];
+        if ($vectorMatches !== null) {
+            $weighted[] = new D\WeightedRanking($vectorMatches, $this->fusionPolicy->vectorWeightBps);
+        }
+
+        return $this->fusion->fuseWeighted($corpus, $weighted, $this->fusionPolicy->rrfK);
+    }
+
+    private function applyDiversifier(
+        D\SearchCorpus $corpus,
+        D\CandidateList $candidates,
+        D\QueryBinding $query,
+    ): D\CandidateList {
+        $diversified = $this->diversifier?->diversify($corpus, $candidates, $query) ?? $candidates;
+        if (!$diversified->scope->equals($candidates->scope)) {
+            throw new D\DomainFailure(D\Outcome::Incompatible, 'adapter_contract_violation');
+        }
+        $subset = new D\CandidateSubset($candidates, $diversified->candidates);
+
+        return new D\CandidateList($candidates->scope, $subset->candidates);
     }
 
     /** @return list<D\Candidate> */
