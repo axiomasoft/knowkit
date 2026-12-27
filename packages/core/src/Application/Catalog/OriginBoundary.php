@@ -23,10 +23,23 @@ final class OriginBoundary
         if ($resolvedAddresses === []) {
             throw new DomainFailure(Outcome::Denied, 'unsafe_origin');
         }
-        $host = strtolower(trim($p['host'], '[]'));
+        $rawHost = strtolower((string) $p['host']);
+        $isBracketed = str_starts_with($rawHost, '[') && str_ends_with($rawHost, ']');
+        $host = $isBracketed ? substr($rawHost, 1, -1) : $rawHost;
+        // Reject trailing/leading dots (e.g. localhost., svc.local., 0177.0.0.1.),
+        // IPv6 zone identifiers ([fe80::1%25eth0]), and malformed brackets/labels.
+        if ($host === '' || str_contains($host, '%') || str_contains($host, '[') || str_contains($host, ']')
+            || str_starts_with($host, '.') || str_ends_with($host, '.') || str_contains($host, '..')) {
+            throw new DomainFailure(Outcome::Denied, 'unsafe_origin');
+        }
         // glibc inet_aton accepts hex, octal, short, and decimal forms that filter_var misses.
         // Those hosts must not pass just because a caller also supplied an unrelated public address.
-        if (filter_var($host, FILTER_VALIDATE_IP) !== false) {
+        if ($isBracketed) {
+            if (filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV6) === false) {
+                throw new DomainFailure(Outcome::Denied, 'unsafe_origin');
+            }
+            $resolvedAddresses[] = $host;
+        } elseif (filter_var($host, FILTER_VALIDATE_IP) !== false) {
             $resolvedAddresses[] = $host;
         } elseif (self::alternateAddress($host) || self::localName($host)) {
             throw new DomainFailure(Outcome::Denied, 'unsafe_origin');

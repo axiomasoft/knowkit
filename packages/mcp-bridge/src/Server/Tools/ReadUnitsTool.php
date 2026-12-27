@@ -5,22 +5,23 @@ namespace KnowKit\Bridge\Mcp\Server\Tools;
 
 use KnowKit\Bridge\Mcp\Server\AuthenticatedMcpContext;
 use KnowKit\Bridge\Mcp\Server\McpBackend;
+use KnowKit\Bridge\Mcp\Server\McpPolicyGuard;
+use KnowKit\Bridge\Mcp\Server\McpSchemaPatterns;
 use KnowKit\Bridge\Mcp\Server\McpTool;
-use KnowKit\Domain\DocumentRevisionId;
-use KnowKit\Domain\DomainFailure;
 use KnowKit\Domain\Operation;
-use KnowKit\Domain\Outcome;
-use KnowKit\Domain\ResourceRef;
 use KnowKit\Port\AccessPolicy;
+use KnowKit\Port\Clock;
 
 final readonly class ReadUnitsTool implements McpTool
 {
-    private const ULID_PATTERN = '^[0-7][0-9A-HJKMNP-TV-Z]{25}$';
+    private McpPolicyGuard $policy;
 
     public function __construct(
         private McpBackend $backend,
-        private ?AccessPolicy $accessPolicy = null,
+        ?AccessPolicy $accessPolicy = null,
+        ?Clock $clock = null,
     ) {
+        $this->policy = new McpPolicyGuard($accessPolicy, $clock);
     }
 
     public function name(): string
@@ -42,7 +43,7 @@ final readonly class ReadUnitsTool implements McpTool
             'properties' => [
                 'revisionId' => [
                     'type' => 'string',
-                    'pattern' => self::ULID_PATTERN,
+                    'pattern' => McpSchemaPatterns::ULID,
                 ],
                 'unitIds' => [
                     'type' => 'array',
@@ -60,25 +61,13 @@ final readonly class ReadUnitsTool implements McpTool
 
     public function execute(AuthenticatedMcpContext $context, array $arguments): array
     {
-        if (!$context->disclosureMode->allowsDirectRead()) {
-            throw new DomainFailure(Outcome::Denied, 'verbatim_disclosure_forbidden');
-        }
+        $this->policy->assertDirectRead($context);
 
         $revisionId = (string) $arguments['revisionId'];
         /** @var list<string> $unitIds */
         $unitIds = array_values(array_map('strval', (array) $arguments['unitIds']));
 
-        if ($this->accessPolicy === null) {
-            throw new DomainFailure(Outcome::Denied, 'policy_denied');
-        }
-        $resource = new ResourceRef($context->scope->tenantId, 'document_revision', new DocumentRevisionId($revisionId));
-        $receipt = $this->accessPolicy->decide(
-            $context->scope,
-            $resource,
-            Operation::Disclose,
-        );
-        $receipt->requireAuthorized($context->scope, Operation::Disclose, $resource);
-        $receipt->requireDirectRead();
+        $this->policy->authorizeRevision($context, $revisionId, Operation::Disclose, requireDirectRead: true);
 
         return $this->backend->readUnits($context, $revisionId, $unitIds);
     }

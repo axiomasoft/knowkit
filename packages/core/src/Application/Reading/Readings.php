@@ -22,7 +22,7 @@ final readonly class Readings
         private Clock $clock,
     ) {}
 
-    /** @return D\Result<R\ReadResponse>|D\Result<D\DisclosureReplay> */
+    /** @return D\Result<R\ReadResponse|D\DisclosureReplay> */
     public function read(AccessContext $context, R\ReadRequest $request): D\Result
     {
         try {
@@ -43,7 +43,7 @@ final readonly class Readings
         }
     }
 
-    /** @return D\Result<R\ReadResponse>|D\Result<D\DisclosureReplay> */
+    /** @return D\Result<R\ReadResponse|D\DisclosureReplay> */
     private function fresh(AccessContext $context, R\ReadRequest $request): D\Result
     {
         $scope = $context->scope();

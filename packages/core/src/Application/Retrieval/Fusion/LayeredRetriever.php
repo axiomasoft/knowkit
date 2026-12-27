@@ -5,14 +5,15 @@ declare(strict_types=1);
 namespace KnowKit\Application\Retrieval\Fusion;
 
 use KnowKit\Application\Access\AccessContext;
+use KnowKit\Application\Retrieval\Rerank\ConstrainedRerank;
 use KnowKit\Domain as D;
 use KnowKit\Domain\Layers\{DeliveryMode, DenySelectorMatcher, LayerNode, ResolvedLayerStack};
-use KnowKit\Port\{LexicalIndex, RankFuser, VectorIndex};
+use KnowKit\Port\{EvidenceDiversifier, LexicalIndex, MultiCorpusRankFuser, RankFuser, VectorIndex};
 
 /**
  * Layer-aware retrieval across hybrid_retrievable layers (snapshot and catalog_mount).
  * Enforces stack effectiveDenySelectors on AuthorizedSearchScope BEFORE backend queries,
- * then fuses per-layer rankings using each layer's budget.weightBps via fuseWeighted().
+ * then fuses per-layer rankings using each layer's budget.weightBps via MultiCorpusRankFuser / RankFuser.
  */
 final readonly class LayeredRetriever
 {
@@ -25,6 +26,9 @@ final readonly class LayeredRetriever
         private \Closure $corpusResolver,
         private ?VectorIndex $vector = null,
         private ?D\EmbeddingSpace $vectorSpace = null,
+        private ?D\FusionPolicy $fusionPolicy = null,
+        private ?ConstrainedRerank $rerank = null,
+        private ?EvidenceDiversifier $diversifier = null,
     ) {}
 
     /** @return D\Result<D\CandidateList> */
@@ -33,6 +37,8 @@ final readonly class LayeredRetriever
         ResolvedLayerStack $stack,
         D\QueryBinding $query,
         int $topK = 64,
+        ?D\RerankProfile $rerankProfile = null,
+        ?\Closure $currentBinding = null,
     ): D\Result {
         try {
             $context->assertCurrent();
@@ -43,8 +49,12 @@ final readonly class LayeredRetriever
                 throw new D\DomainFailure(D\Outcome::Denied, 'scope_mismatch');
             }
 
+            $fusionPolicy = $this->fusionPolicy ?? new D\FusionPolicy();
             $denyLookup = DenySelectorMatcher::buildLookup($stack->effectiveDenySelectors);
+            /** @var list<array{corpus: D\SearchCorpus, ranking: D\WeightedRanking}> $weightedRankings */
             $weightedRankings = [];
+            /** @var array<string, D\SearchCorpus> $corporaByChunkId */
+            $corporaByChunkId = [];
             $primaryCorpus = null;
             $multiCorpus = false;
 
@@ -62,7 +72,7 @@ final readonly class LayeredRetriever
                 }
 
                 $corpus->assertBinding($context->scope());
-                $this->assertScopeExcludesDenied($corpus->scope, $denyLookup);
+                $this->assertScopeExcludesDenied($corpus, $denyLookup);
                 if ($primaryCorpus === null) {
                     $primaryCorpus = $corpus;
                 } elseif (!$primaryCorpus->scope->equals($corpus->scope)) {
@@ -73,7 +83,11 @@ final readonly class LayeredRetriever
                 $corpus->assertList($lexicalHits, $topK);
                 $lexicalMatches = $this->filterCandidates($lexicalHits->candidates, $denyLookup);
                 if ($lexicalMatches !== []) {
-                    $weightedRankings[] = ['corpus' => $corpus, 'ranking' => new D\WeightedRanking($lexicalMatches, $node->budget->weightBps)];
+                    $lexicalWeight = max(1, intdiv($node->budget->weightBps * $fusionPolicy->lexicalWeightBps, 10000));
+                    $weightedRankings[] = ['corpus' => $corpus, 'ranking' => new D\WeightedRanking($lexicalMatches, $lexicalWeight)];
+                    foreach ($lexicalMatches as $match) {
+                        $corporaByChunkId[$match->ref->chunkId->value] = $corpus;
+                    }
                 }
 
                 if ($this->vector !== null && $this->vectorSpace !== null) {
@@ -81,7 +95,11 @@ final readonly class LayeredRetriever
                     $corpus->assertList($vectorHits, $topK);
                     $vectorMatches = $this->filterCandidates($vectorHits->candidates, $denyLookup);
                     if ($vectorMatches !== []) {
-                        $weightedRankings[] = ['corpus' => $corpus, 'ranking' => new D\WeightedRanking($vectorMatches, $node->budget->weightBps)];
+                        $vectorWeight = max(1, intdiv($node->budget->weightBps * $fusionPolicy->vectorWeightBps, 10000));
+                        $weightedRankings[] = ['corpus' => $corpus, 'ranking' => new D\WeightedRanking($vectorMatches, $vectorWeight)];
+                        foreach ($vectorMatches as $match) {
+                            $corporaByChunkId[$match->ref->chunkId->value] = $corpus;
+                        }
                     }
                 }
             }
@@ -91,9 +109,40 @@ final readonly class LayeredRetriever
                 return D\Result::empty('layered-v1');
             }
 
-            $fused = $multiCorpus
-                ? $this->fuseAcrossCorpora($primaryCorpus, $weightedRankings)
-                : $this->fusion->fuseWeighted($primaryCorpus, array_column($weightedRankings, 'ranking'));
+            if ($multiCorpus) {
+                $fuser = $this->fusion instanceof MultiCorpusRankFuser
+                    ? $this->fusion
+                    : new ReciprocalRankFusion($fusionPolicy->rrfK);
+                $fused = $fuser->fuseAcrossCorpora($primaryCorpus, $weightedRankings, $fusionPolicy->rrfK);
+                $this->assertFusedIntegrity($primaryCorpus, $weightedRankings, $fused);
+            } else {
+                $fused = $this->fusion->fuseWeighted(
+                    $primaryCorpus,
+                    array_column($weightedRankings, 'ranking'),
+                    $fusionPolicy->rrfK,
+                );
+                $this->assertFusedIntegrity($primaryCorpus, $weightedRankings, $fused);
+            }
+
+            if ($rerankProfile !== null && $fused->candidates !== []) {
+                $rerank = $this->rerank ?? throw new D\DomainFailure(D\Outcome::Unavailable, 'rerank_unavailable');
+                if ($currentBinding === null) {
+                    throw new D\DomainFailure(D\Outcome::Incompatible, 'policy_binding_required');
+                }
+                $fused = $multiCorpus
+                    ? $rerank->applyMultiCorpus($context, $corporaByChunkId, $fused, $query, $rerankProfile, $currentBinding)
+                    : $rerank->apply($context, $primaryCorpus, $fused, $query, $rerankProfile, $currentBinding);
+            }
+
+            if ($this->diversifier !== null && $fused->candidates !== []) {
+                $diversified = $this->diversifier->diversify($primaryCorpus, $fused, $query);
+                if (!$diversified->scope->equals($fused->scope)) {
+                    throw new D\DomainFailure(D\Outcome::Incompatible, 'adapter_contract_violation');
+                }
+                $subset = new D\CandidateSubset($fused, $diversified->candidates);
+                $fused = new D\CandidateList($fused->scope, $subset->candidates);
+            }
+
             if ($fused->candidates === []) {
                 return D\Result::empty('layered-v1');
             }
@@ -107,94 +156,82 @@ final readonly class LayeredRetriever
     }
 
     /**
-     * Validate each ranking against its owning layer SearchCorpus before weighted RRF fusion,
-     * avoiding false scope/manifest rejections across mounted or multi-snapshot layers.
+     * Enforce ARCH-RETRIEVAL-INTEGRITY after calling any pluggable RankFuser / MultiCorpusRankFuser.
      *
      * @param list<array{corpus: D\SearchCorpus, ranking: D\WeightedRanking}> $entries
      */
-    private function fuseAcrossCorpora(D\SearchCorpus $primaryCorpus, array $entries, int $k = 60): D\CandidateList
-    {
-        if (count($entries) > 256) {
-            throw new \InvalidArgumentException('Too many layer rankings');
+    private function assertFusedIntegrity(
+        D\SearchCorpus $primaryCorpus,
+        array $entries,
+        D\CandidateList $fused,
+    ): void {
+        $scopes = array_map(static fn (array $entry): D\AuthorizedSearchScope => $entry['corpus']->scope, $entries);
+        $expectedScope = count($scopes) > 1
+            ? $primaryCorpus->scope->withMergedAllowedVersions($scopes)
+            : $primaryCorpus->scope;
+        if (!$fused->scope->equals($expectedScope)) {
+            throw new D\DomainFailure(D\Outcome::Incompatible, 'adapter_contract_violation');
         }
-        /** @var array<string, list<array{int, int}>> $contributions */
-        $contributions = [];
-        /** @var array<string, D\ChunkRef> $refs */
-        $refs = [];
-        /** @var array<string, D\SelectionUnit> $units */
-        $units = [];
-        /** @var list<D\AuthorizedSearchScope> $scopes */
-        $scopes = [];
 
+        $allowed = [];
         foreach ($entries as $entry) {
-            $corpus = $entry['corpus'];
-            $weighted = $entry['ranking'];
-            $scopes[] = $corpus->scope;
-            D\ValueGuard::objects($weighted->candidates, D\Candidate::class, 512);
-            $unique = [];
-            foreach ($weighted->candidates as $candidate) {
-                $corpus->scope->assertCandidate($candidate->ref);
-                $corpus->inventory->manifest->assertCandidate($candidate->ref);
+            foreach ($entry['ranking']->candidates as $candidate) {
                 $id = $candidate->ref->chunkId->value;
-                if (isset($refs[$id]) && !$refs[$id]->equals($candidate->ref)) {
+                if (isset($allowed[$id]) && !$allowed[$id]->equals($candidate->ref)) {
                     throw new D\DomainFailure(D\Outcome::Incompatible, 'candidate_not_in_manifest');
                 }
-                if (!isset($unique[$id]) || $candidate->rank < $unique[$id]->rank) {
-                    $unique[$id] = $candidate;
-                }
-            }
-            foreach ($unique as $id => $candidate) {
-                $contributions[$id][] = [$weighted->weightBps, $candidate->rank];
-                $refs[$id] = $candidate->ref;
-                $units[$id] ??= $corpus->inventory->unit($candidate->ref);
+                $allowed[$id] = $candidate->ref;
             }
         }
 
-        $scaledScores = [];
-        $displayScores = [];
-        foreach ($contributions as $id => $items) {
-            usort($items, static fn (array $a, array $b): int => ($a[1] <=> $b[1]) ?: ($a[0] <=> $b[0]));
-            $scaled = 0;
-            $display = 0.0;
-            foreach ($items as [$weightBps, $rank]) {
-                $scaled += intdiv($weightBps * 1_000_000_000, $k + $rank);
-                $display += ($weightBps / 10000.0) / ($k + $rank);
+        $seen = [];
+        foreach ($fused->candidates as $candidate) {
+            $id = $candidate->ref->chunkId->value;
+            if (isset($seen[$id]) || !isset($allowed[$id]) || !$allowed[$id]->equals($candidate->ref)) {
+                throw new D\DomainFailure(D\Outcome::Incompatible, 'adapter_contract_violation');
             }
-            $scaledScores[$id] = $scaled;
-            $displayScores[$id] = $display;
+            $seen[$id] = true;
         }
-
-        $ids = array_keys($scaledScores);
-        usort($ids, static fn (string $a, string $b): int => ($scaledScores[$b] <=> $scaledScores[$a]) ?: strcmp($a, $b));
-
-        $selectedUnits = [];
-        $result = [];
-        foreach ($ids as $id) {
-            $unit = $units[$id];
-            foreach ($selectedUnits as $selected) {
-                if ($unit->overlaps($selected)) {
-                    continue 2;
-                }
-            }
-            $selectedUnits[] = $unit;
-            $result[] = new D\Candidate($refs[$id], count($result) + 1, $displayScores[$id]);
-        }
-
-        return new D\CandidateList($primaryCorpus->scope->withMergedAllowedVersions($scopes), $result);
     }
 
     /** @param array<string, true> $denyLookup */
-    private function assertScopeExcludesDenied(D\AuthorizedSearchScope $scope, array $denyLookup): void
+    private function assertScopeExcludesDenied(D\SearchCorpus $corpus, array $denyLookup): void
     {
         if ($denyLookup === []) {
             return;
         }
-        foreach ($scope->allowedSourceVersionIds as $versionId) {
+        /** @var array<string, true> $allowedVersions */
+        $allowedVersions = [];
+        foreach ($corpus->scope->allowedSourceVersionIds as $versionId) {
             if (
                 isset($denyLookup[$versionId->value])
                 || isset($denyLookup['source_version:' . $versionId->value])
                 || isset($denyLookup['version:' . $versionId->value])
             ) {
+                throw new D\DomainFailure(D\Outcome::Denied, 'scope_mismatch');
+            }
+            $allowedVersions[$versionId->value] = true;
+        }
+
+        $members = $corpus->inventory->manifest->manifest->toWire()->get('members');
+        if (!is_array($members)) {
+            return;
+        }
+        foreach ($members as $member) {
+            if (!$member instanceof D\Contract\JsonObject) {
+                continue;
+            }
+            $sourceVersionId = (string) $member->get('sourceVersionId');
+            if (!isset($allowedVersions[$sourceVersionId])) {
+                continue;
+            }
+            if (DenySelectorMatcher::isMemberDenied(
+                (string) $member->get('sourceId'),
+                $sourceVersionId,
+                (string) $member->get('documentRevisionId'),
+                (string) $member->get('chunkSetId'),
+                $denyLookup,
+            )) {
                 throw new D\DomainFailure(D\Outcome::Denied, 'scope_mismatch');
             }
         }

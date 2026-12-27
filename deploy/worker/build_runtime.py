@@ -52,6 +52,44 @@ def distributions(requirements: tuple[str, ...] = ("knowkit-worker",)) -> list[m
     return [metadata.distribution(name) for name in sorted(names - {"knowkit-worker"})]
 
 
+_SCMP_ACT_ALLOW = 0x7FFF0000
+_SCMP_ACT_ERRNO_BASE = 0x00050000
+_SCMP_CMP_MASKED_EQ = 7
+# Individual CLONE_NEW* namespace creation bits (0x7E020000 | CLONE_NEWTIME 0x00000080).
+# Each bit gets its own SCMP_CMP_MASKED_EQ rule on clone arg 0 so any namespace flag
+# returns EPERM while ordinary pthread clone flags remain permitted.
+_CLONE_NEW_FLAGS = (
+    0x00000080,  # CLONE_NEWTIME
+    0x00020000,  # CLONE_NEWNS
+    0x02000000,  # CLONE_NEWCGROUP
+    0x04000000,  # CLONE_NEWUTS
+    0x08000000,  # CLONE_NEWIPC
+    0x10000000,  # CLONE_NEWUSER
+    0x20000000,  # CLONE_NEWPID
+    0x40000000,  # CLONE_NEWNET
+)
+_REQUIRED_DENY_SYSCALLS = (
+    "socket", "socketpair", "connect", "bind", "listen", "accept", "accept4",
+    "mount", "umount2", "unshare", "setns", "ptrace", "bpf", "keyctl",
+    "add_key", "request_key", "userfaultfd", "perf_event_open",
+    "io_uring_setup", "io_uring_enter", "io_uring_register", "clone3",
+    "pivot_root", "chroot", "process_vm_readv", "process_vm_writev",
+    "open_by_handle_at", "name_to_handle_at", "kcmp",
+)
+_OPTIONAL_DENY_SYSCALLS = (
+    "fsopen", "fsconfig", "fsmount", "move_mount", "open_tree", "fspick", "mount_setattr",
+)
+
+
+class _ScmpArgCmp(ctypes.Structure):
+    _fields_ = [
+        ("arg", ctypes.c_uint),
+        ("op", ctypes.c_int),
+        ("datum_a", ctypes.c_uint64),
+        ("datum_b", ctypes.c_uint64),
+    ]
+
+
 def seccomp(destination: Path) -> None:
     library = ctypes.util.find_library("seccomp")
     if library is None:
@@ -60,21 +98,48 @@ def seccomp(destination: Path) -> None:
     lib.seccomp_init.argtypes = [ctypes.c_uint32]
     lib.seccomp_init.restype = ctypes.c_void_p
     lib.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
+    lib.seccomp_syscall_resolve_name.restype = ctypes.c_int
     lib.seccomp_rule_add.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_uint]
+    lib.seccomp_rule_add.restype = ctypes.c_int
+    lib.seccomp_rule_add_array.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_int,
+        ctypes.c_uint,
+        ctypes.POINTER(_ScmpArgCmp),
+    ]
+    lib.seccomp_rule_add_array.restype = ctypes.c_int
     lib.seccomp_export_bpf.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.seccomp_export_bpf.restype = ctypes.c_int
     lib.seccomp_release.argtypes = [ctypes.c_void_p]
-    context = lib.seccomp_init(0x7FFF0000)  # ALLOW; fixed EPERM deny list below.
+    context = lib.seccomp_init(_SCMP_ACT_ALLOW)  # ALLOW; fixed EPERM deny list below.
     if not context:
         raise RuntimeError("sandbox_unavailable: seccomp init")
     try:
-        for name in ("socket", "socketpair", "connect", "bind", "listen", "accept", "accept4",
-                     "mount", "umount2", "unshare", "setns", "ptrace", "bpf", "keyctl",
-                     "add_key", "request_key", "userfaultfd", "perf_event_open",
-                     "io_uring_setup", "io_uring_enter", "io_uring_register", "clone3"):
+        for name in _REQUIRED_DENY_SYSCALLS:
             number = lib.seccomp_syscall_resolve_name(name.encode())
             # glibc retries pthread creation with clone only when clone3 is unavailable.
             error = errno.ENOSYS if name == "clone3" else errno.EPERM
-            if number < 0 or lib.seccomp_rule_add(context, 0x00050000 | error, number, 0) != 0:
+            if number < 0 or lib.seccomp_rule_add(context, _SCMP_ACT_ERRNO_BASE | error, number, 0) != 0:
+                raise RuntimeError("sandbox_unavailable: seccomp rule")
+        for name in _OPTIONAL_DENY_SYSCALLS:
+            number = lib.seccomp_syscall_resolve_name(name.encode())
+            if number < 0:
+                continue
+            if lib.seccomp_rule_add(context, _SCMP_ACT_ERRNO_BASE | errno.EPERM, number, 0) != 0:
+                raise RuntimeError("sandbox_unavailable: seccomp rule")
+        clone_number = lib.seccomp_syscall_resolve_name(b"clone")
+        if clone_number < 0:
+            raise RuntimeError("sandbox_unavailable: seccomp rule")
+        for flag in _CLONE_NEW_FLAGS:
+            cmp_rule = _ScmpArgCmp(0, _SCMP_CMP_MASKED_EQ, flag, flag)
+            if lib.seccomp_rule_add_array(
+                context,
+                _SCMP_ACT_ERRNO_BASE | errno.EPERM,
+                clone_number,
+                1,
+                ctypes.byref(cmp_rule),
+            ) != 0:
                 raise RuntimeError("sandbox_unavailable: seccomp rule")
         with destination.open("wb") as output:
             if lib.seccomp_export_bpf(context, output.fileno()) != 0:
@@ -83,39 +148,50 @@ def seccomp(destination: Path) -> None:
         lib.seccomp_release(context)
 
 
-def _digest(path: Path) -> str:
-    descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
-    try:
-        info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise RuntimeError("non-regular or linked runtime entry")
-        digest = hashlib.sha256()
-        while chunk := os.read(descriptor, 1024 * 1024):
-            digest.update(chunk)
-        return digest.hexdigest()
-    finally:
-        os.close(descriptor)
+def _load_integrity():
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[1] / "_integrity.py"
+    spec = importlib.util.spec_from_file_location("deploy_integrity", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load deploy integrity helper from {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
-def write_bom(root: Path, repo: Path) -> None:
+_integrity = _load_integrity()
+
+
+def write_bom(
+    root: Path,
+    repo: Path,
+    *,
+    models: list[object] | None = None,
+    qualified_parser_profiles: list[str] | None = None,
+) -> None:
     if not stat.S_ISDIR(root.lstat().st_mode):
         raise RuntimeError("invalid runtime root")
-    files = {}
-    for path in sorted(root.rglob("*")):
-        info = path.lstat()
-        if stat.S_ISDIR(info.st_mode):
-            continue
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise RuntimeError("non-regular or linked runtime entry")
-        if path != root / "bom.json":
-            files[path.relative_to(root).as_posix()] = _digest(path)
+    files = _integrity.collect_inventory(
+        root,
+        exclude={"bom.json"},
+        error_cls=RuntimeError,
+        error_message="non-regular or linked runtime entry",
+    )
+    build_inputs = (
+        "deploy/_integrity.py",
+        "deploy/worker/build_runtime.py",
+        "python/knowkit-worker/build_pdf_runtime.py",
+        "python/knowkit-worker/build_ocr_runtime.py",
+    )
     (root / "bom.json").write_text(json.dumps({
-        "schemaVersion": "worker-runtime-bom-1.0", "python": sys.version.split()[0],
+        "schemaVersion": "worker-runtime-bom-1.0",
+        "python": sys.version.split()[0],
         "lockDigest": hashlib.sha256((repo / "python/knowkit-worker/uv.lock").read_bytes()).hexdigest(),
-        "buildInputs": {name: hashlib.sha256((repo / name).read_bytes()).hexdigest() for name in (
-            "deploy/worker/build_runtime.py", "python/knowkit-worker/build_pdf_runtime.py",
-            "python/knowkit-worker/build_ocr_runtime.py")},
-        "models": [], "qualifiedParserProfiles": [], "files": files,
+        "buildInputs": {name: hashlib.sha256((repo / name).read_bytes()).hexdigest() for name in build_inputs},
+        "models": list(models) if models is not None else [],
+        "qualifiedParserProfiles": list(qualified_parser_profiles) if qualified_parser_profiles is not None else [],
+        "files": files,
     }, sort_keys=True, indent=2) + "\n")
 
 
@@ -210,7 +286,13 @@ def ignored_stdlib_entries(stdlib_root: Path, directory: str, names: list[str]) 
     return ignored
 
 
-def build(root: Path, repo: Path, *, requirements: tuple[str, ...] = ("knowkit-worker",)) -> None:
+def build(
+    root: Path,
+    repo: Path,
+    *,
+    requirements: tuple[str, ...] = ("knowkit-worker",),
+    write_manifest: bool = True,
+) -> None:
     if sys.version_info[:2] != (3, 12) or root.exists():
         raise RuntimeError("Python 3.12 and a new destination required")
     root.mkdir(mode=0o700, parents=True)
@@ -276,7 +358,8 @@ def build(root: Path, repo: Path, *, requirements: tuple[str, ...] = ("knowkit-w
                      encoding="utf-8")
     probe.chmod(0o755)
     seccomp(root / "seccomp.bpf")
-    write_bom(root, repo)
+    if write_manifest:
+        write_bom(root, repo)
 
 
 if __name__ == "__main__":

@@ -7,9 +7,10 @@ namespace KnowKit\TrainingExport\Application;
 use KnowKit\Domain\{DomainFailure, Outcome};
 use KnowKit\Domain\Contract\Jcs;
 use KnowKit\TrainingExport\Domain\TrainingTraceRecord;
+use KnowKit\TrainingExport\Port\TraceExporter;
 use KnowKit\TrainingExport\Rewards\InvariantComplianceVerifier;
 
-final readonly class GroundedSftExporter
+final readonly class GroundedSftExporter implements TraceExporter
 {
     public function __construct(
         private InvariantComplianceVerifier $invariants = new InvariantComplianceVerifier(),
@@ -36,22 +37,12 @@ final readonly class GroundedSftExporter
 
         $resolvedCitationIds = [];
         foreach ($trace->citations as $aliasOrId) {
-            $ref = $trace->citationAliasMap->resolve($aliasOrId);
-            if ($ref !== null) {
-                $resolvedCitationIds[] = $ref->id()->value;
-                continue;
-            }
-            $alias = null;
-            foreach ($trace->citationAliasMap->all() as $candidateRef) {
-                if ($candidateRef->id()->value === $aliasOrId) {
-                    $alias = $candidateRef->id()->value;
-                    break;
-                }
-            }
-            if ($alias === null) {
+            $ref = $trace->citationAliasMap->resolve($aliasOrId)
+                ?? $trace->citationAliasMap->resolveById($aliasOrId);
+            if ($ref === null) {
                 throw new DomainFailure(Outcome::Denied, 'invalid_citation');
             }
-            $resolvedCitationIds[] = $alias;
+            $resolvedCitationIds[] = $ref->id()->value;
         }
 
         foreach ($trace->messages as $message) {

@@ -77,6 +77,7 @@ final class PiiGuardTest extends TestCase
                 TrainingTestSupport::allowRightsPolicy(),
                 TrainingTestSupport::allowDependencyStore(),
                 $redactor,
+                TrainingTestSupport::clock(),
             );
             try {
                 $gate->admit($trace);
@@ -95,6 +96,7 @@ final class PiiGuardTest extends TestCase
             TrainingTestSupport::allowRightsPolicy(),
             TrainingTestSupport::allowDependencyStore(),
             new StrictRegexPiiRedactor(),
+            TrainingTestSupport::clock(),
         );
         $this->expectException(\InvalidArgumentException::class);
         new TrainingExportJobHandler($gate, new ProfileId('different-redactor'));
@@ -131,6 +133,7 @@ final class PiiGuardTest extends TestCase
             TrainingTestSupport::allowRightsPolicy(),
             TrainingTestSupport::allowDependencyStore(),
             $leakyRedactor,
+            TrainingTestSupport::clock(),
         );
 
         try {
@@ -175,6 +178,7 @@ final class PiiGuardTest extends TestCase
             TrainingTestSupport::allowRightsPolicy(),
             TrainingTestSupport::allowDependencyStore(),
             $leakyRedactor,
+            TrainingTestSupport::clock(),
         );
 
         $handler = new TrainingExportJobHandler($gate, $leakyRedactor->id());

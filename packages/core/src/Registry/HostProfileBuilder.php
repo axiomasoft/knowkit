@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 namespace KnowKit\Registry;
 
-use KnowKit\Domain\{AdapterId, AdapterKind, Capability, Fingerprint, TokenizerIdentity};
+use KnowKit\Domain\{AdapterId, AdapterKind, Capability, CredentialRef, Fingerprint, Sha256, TokenizerIdentity};
 use KnowKit\Domain\Contract\{ContractValidator, JsonObject};
 
 /** Fluent builder for validated HostProfile instances without hand-authoring JSON documents. */
@@ -31,6 +31,83 @@ final class HostProfileBuilder
         private readonly string $id,
         private readonly string $version = '1',
     ) {
+    }
+
+    public static function fromProfile(HostProfile $profile): self
+    {
+        return $profile->toBuilder();
+    }
+
+    /** @internal */
+    public static function fromDocument(JsonObject $document): self
+    {
+        $builder = new self($document->string('id'), $document->string('version'));
+
+        foreach ($document->object('adapterBindings') as $port => $binding) {
+            if (!$binding instanceof JsonObject) {
+                continue;
+            }
+            $kind = AdapterKind::from((string) $port);
+            $builder->bind(
+                $kind,
+                new AdapterId($binding->string('adapterId')),
+                $binding->object('config')->members(),
+                $binding->stringList('capabilities'),
+                $binding->stringList('featureClaims'),
+            );
+        }
+
+        foreach ($document->object('parserProfiles') as $name => $entry) {
+            if ($entry instanceof JsonObject) {
+                $builder->parserProfile(
+                    (string) $name,
+                    $entry->string('version'),
+                    new Fingerprint($entry->string('signature')),
+                );
+            }
+        }
+
+        foreach ($document->object('searchProfiles') as $name => $entry) {
+            if ($entry instanceof JsonObject) {
+                $builder->searchProfile(
+                    (string) $name,
+                    $entry->string('version'),
+                    new Fingerprint($entry->string('signature')),
+                );
+            }
+        }
+
+        $coverage = $document->object('coveragePolicy');
+        $builder->coveragePolicy($coverage->string('version'), $coverage->string('state'));
+
+        $quotas = $document->object('quotas');
+        $maxTokens = $quotas->get('maxTokens');
+        $builder->quotas(
+            $quotas->int('maxBytes'),
+            $quotas->int('maxFragments'),
+            $quotas->int('maxAssets'),
+            is_int($maxTokens) ? $maxTokens : null,
+        );
+
+        $tokenizer = $document->get('tokenizer');
+        if ($tokenizer instanceof JsonObject) {
+            $builder->tokenizer(new TokenizerIdentity(
+                new AdapterId($tokenizer->string('tokenizerId')),
+                $tokenizer->string('tokenizerVersion'),
+                new Sha256($tokenizer->string('vocabularyDigest')),
+            ));
+        }
+
+        $externalOwner = $document->get('externalOwnerContract');
+        if ($externalOwner instanceof JsonObject) {
+            $builder->externalOwnerContract(
+                $externalOwner->string('id'),
+                $externalOwner->string('version'),
+                $externalOwner->int('maxAgeSeconds'),
+            );
+        }
+
+        return $builder;
     }
 
     /**
@@ -80,6 +157,12 @@ final class HostProfileBuilder
     {
         if ($value === null || is_bool($value) || is_int($value) || is_string($value)) {
             return $value;
+        }
+        if ($value instanceof CredentialRef) {
+            return new JsonObject([
+                'credentialRef' => $value->handle,
+                'present' => $value->present,
+            ]);
         }
         if ($value instanceof JsonObject) {
             return new JsonObject(self::normalizeMap($value->members()));

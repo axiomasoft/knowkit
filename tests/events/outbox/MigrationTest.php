@@ -20,9 +20,9 @@ final class MigrationTest extends TestCase
         (new DatabaseSandbox())->run(function(DatabaseSandbox $sandbox): void {
             $pdo = $sandbox->connection; $directory = Fixture::root().'/packages/core/migrations/postgres';
             $migrate = new Migrate($pdo,$sandbox->schema); $migrate->apply($directory.'/001_metadata.sql');
-            self::assertSame(2,(int)$pdo->query('SELECT count(*) FROM schema_migrations')->fetchColumn());
+            self::assertSame(3,(int)$pdo->query('SELECT count(*) FROM schema_migrations')->fetchColumn());
             $migrate->apply($directory.'/001_metadata.sql');
-            self::assertCount(2,$pdo->query('SELECT id FROM schema_migrations')->fetchAll(\PDO::FETCH_COLUMN));
+            self::assertCount(3,$pdo->query('SELECT id FROM schema_migrations')->fetchAll(\PDO::FETCH_COLUMN));
             $e = Fixture::event(); $w = $e->toWire();
             $pdo->prepare("INSERT INTO tenants(id,name) VALUES (?,'synthetic tenant')")->execute([Fixture::id(1)]);
             $pdo->prepare("INSERT INTO outbox(tenant_id,id,event_json,payload_digest,aggregate_version,delivery_state,delivery_fence,lease_until,attempts)
@@ -34,7 +34,7 @@ final class MigrationTest extends TestCase
             self::assertSame($eventBefore,$pdo->query('SELECT event_json,payload_digest,aggregate_version FROM outbox')->fetch(\PDO::FETCH_ASSOC));
             self::assertSame($inboxBefore,$pdo->query('SELECT tenant_id,id,consumer_id,event_id,payload_digest,applied_at FROM inbox')->fetchAll(\PDO::FETCH_ASSOC));
             self::assertSame('pending',$pdo->query('SELECT delivery_state FROM outbox')->fetchColumn());
-            self::assertCount(2,$pdo->query('SELECT id FROM schema_migrations')->fetchAll(\PDO::FETCH_COLUMN));
+            self::assertCount(3,$pdo->query('SELECT id FROM schema_migrations')->fetchAll(\PDO::FETCH_COLUMN));
             CatalogFixture::sqlReject($pdo,"UPDATE outbox SET delivery_state='leased'",[],['23514']);
             CatalogFixture::sqlReject($pdo,"UPDATE outbox SET lease_until=clock_timestamp()",[],['23514']);
             CatalogFixture::sqlReject($pdo,"UPDATE inbox SET payload_digest=repeat('0',64)",[],['23514']);

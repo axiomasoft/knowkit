@@ -19,6 +19,7 @@ final readonly class CommandFactory
         private Clock $clock,
     ) {}
 
+    /** @param array<string, D\Ulid> $parameters */
     public function create(
         Request $request,
         Route $route,
@@ -74,6 +75,7 @@ final readonly class CommandFactory
         return new D\MutationContext($wire, $this->validator);
     }
 
+    /** @param array<string, D\Ulid> $parameters */
     private function read(Route $route, array $parameters, JsonObject $body, D\Ulid $requestId): ?D\Reading\ReadRequest
     {
         $target = match ($route->operation) {

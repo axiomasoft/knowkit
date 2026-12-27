@@ -5,20 +5,23 @@ namespace KnowKit\Bridge\Mcp\Server\Tools;
 
 use KnowKit\Bridge\Mcp\Server\AuthenticatedMcpContext;
 use KnowKit\Bridge\Mcp\Server\McpBackend;
+use KnowKit\Bridge\Mcp\Server\McpPolicyGuard;
 use KnowKit\Bridge\Mcp\Server\McpTool;
-use KnowKit\Domain\DomainFailure;
 use KnowKit\Domain\Layers\ResolutionTier;
 use KnowKit\Domain\Operation;
-use KnowKit\Domain\Outcome;
-use KnowKit\Domain\ResourceRef;
 use KnowKit\Port\AccessPolicy;
+use KnowKit\Port\Clock;
 
 final readonly class DiscloseEvidenceTool implements McpTool
 {
+    private McpPolicyGuard $policy;
+
     public function __construct(
         private McpBackend $backend,
-        private ?AccessPolicy $accessPolicy = null,
+        ?AccessPolicy $accessPolicy = null,
+        ?Clock $clock = null,
     ) {
+        $this->policy = new McpPolicyGuard($accessPolicy, $clock);
     }
 
     public function name(): string
@@ -63,24 +66,8 @@ final readonly class DiscloseEvidenceTool implements McpTool
         $tier = ResolutionTier::from($tierValue);
         $maxFragments = isset($arguments['maxFragments']) ? (int) $arguments['maxFragments'] : 8;
 
-        if (!$context->disclosureMode->allowsTier($tier)) {
-            throw new DomainFailure(
-                Outcome::Denied,
-                $tier === ResolutionTier::R3Verbatim ? 'verbatim_disclosure_forbidden' : 'disclosure_tier_forbidden',
-            );
-        }
-
-        if ($this->accessPolicy === null) {
-            throw new DomainFailure(Outcome::Denied, 'policy_denied');
-        }
-        $resource = new ResourceRef($context->scope->tenantId, 'knowledge_base', $context->scope->kbId);
-        $receipt = $this->accessPolicy->decide(
-            $context->scope,
-            $resource,
-            Operation::Disclose,
-        );
-        $receipt->requireAuthorized($context->scope, Operation::Disclose, $resource);
-        $receipt->requireTier($tier);
+        $this->policy->assertDisclosureTier($context, $tier);
+        $this->policy->authorizeKb($context, Operation::Disclose, $tier);
 
         return $this->backend->discloseEvidence($context, $selectionToken, $tier, $maxFragments);
     }

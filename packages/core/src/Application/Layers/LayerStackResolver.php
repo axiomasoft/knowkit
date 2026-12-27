@@ -11,6 +11,7 @@ use KnowKit\Domain\Layers\{
     LayerNode,
     MergeStrategy,
     ResolvedLayerStack,
+    TrustTier,
 };
 
 final readonly class LayerStackResolver
@@ -25,6 +26,20 @@ final readonly class LayerStackResolver
             throw new DomainFailure(Outcome::Incompatible, 'empty_layer_stack');
         }
 
+        [$byId, $inDegree, $dependents] = $this->indexAndValidateNodes($nodes);
+        $sorted = $this->topologicalSort($byId, $inDegree, $dependents);
+        [$lockedOwners, $effectiveDeny] = $this->collectLocksAndDenies($sorted);
+        $this->assertInvariantCompatibility($sorted, $lockedOwners);
+
+        return $this->assembleStack($tenantId, $stackId, $sorted, $lockedOwners, $effectiveDeny);
+    }
+
+    /**
+     * @param list<LayerNode> $nodes
+     * @return array{0: array<string, LayerNode>, 1: array<string, int>, 2: array<string, list<string>>}
+     */
+    private function indexAndValidateNodes(array $nodes): array
+    {
         /** @var array<string, LayerNode> $byId */
         $byId = [];
         foreach ($nodes as $node) {
@@ -48,25 +63,31 @@ final readonly class LayerStackResolver
                 }
                 $dependents[$depId->value][] = $id;
             }
-            if (!$node->trustTier->allowsDeliveryMode($node->deliveryMode)) {
+            if (!$node->trustTier->allowsDeliveryMode($node->deliveryMode)
+                || ($node->trustTier !== TrustTier::TrustedDirective
+                    && ($node->mergeStrategy === MergeStrategy::ImmutableSeal || $node->lockedKeys !== []))) {
                 throw new DomainFailure(Outcome::Denied, 'invalid_trust_tier');
             }
         }
 
+        return [$byId, $inDegree, $dependents];
+    }
+
+    /**
+     * @param array<string, LayerNode> $byId
+     * @param array<string, int> $inDegree
+     * @param array<string, list<string>> $dependents
+     * @return list<LayerNode>
+     */
+    private function topologicalSort(array $byId, array $inDegree, array $dependents): array
+    {
         /** @var array<string, string> $utf16Keys */
         $utf16Keys = [];
         foreach ($byId as $id => $node) {
             $utf16Keys[$id] = $node->layerId->utf16BeKey();
         }
 
-        $ready = new class extends \SplHeap {
-            protected function compare(mixed $value1, mixed $value2): int
-            {
-                /** @var array{0: string, 1: string} $value1 */
-                /** @var array{0: string, 1: string} $value2 */
-                return strcmp($value2[0], $value1[0]) ?: strcmp($value2[1], $value1[1]);
-            }
-        };
+        $ready = new Utf16MinHeap();
         foreach ($inDegree as $id => $degree) {
             if ($degree === 0) {
                 $ready->insert([$utf16Keys[$id], $id]);
@@ -76,11 +97,9 @@ final readonly class LayerStackResolver
         /** @var list<LayerNode> $sorted */
         $sorted = [];
         while (!$ready->isEmpty()) {
-            /** @var array{0: string, 1: string} $next */
             $next = $ready->extract();
             $currentId = $next[1];
-            $current = $byId[$currentId];
-            $sorted[] = $current;
+            $sorted[] = $byId[$currentId];
 
             foreach ($dependents[$currentId] as $childId) {
                 $inDegree[$childId]--;
@@ -90,10 +109,22 @@ final readonly class LayerStackResolver
             }
         }
 
-        if (count($sorted) !== count($nodes)) {
+        if (count($sorted) !== count($byId)) {
             throw new DomainFailure(Outcome::Incompatible, 'layer_cycle');
         }
 
+        return $sorted;
+    }
+
+    /**
+     * @param list<LayerNode> $sorted
+     * @return array{
+     *     0: array<string, array{layerId: LayerId, valueDigest: Sha256, canonicalValue: string}>,
+     *     1: array<string, LocalId>,
+     * }
+     */
+    private function collectLocksAndDenies(array $sorted): array
+    {
         /** @var array<string, array{layerId: LayerId, valueDigest: Sha256, canonicalValue: string}> $lockedOwners */
         $lockedOwners = [];
         /** @var array<string, LocalId> $effectiveDeny */
@@ -121,6 +152,15 @@ final readonly class LayerStackResolver
             }
         }
 
+        return [$lockedOwners, $effectiveDeny];
+    }
+
+    /**
+     * @param list<LayerNode> $sorted
+     * @param array<string, array{layerId: LayerId, valueDigest: Sha256, canonicalValue: string}> $lockedOwners
+     */
+    private function assertInvariantCompatibility(array $sorted, array $lockedOwners): void
+    {
         // Index locked keys and their ancestor prefixes for O(1) dot-prefix conflict checks.
         /** @var array<string, true> $lockedAncestors */
         $lockedAncestors = [];
@@ -169,7 +209,20 @@ final readonly class LayerStackResolver
                 }
             }
         }
+    }
 
+    /**
+     * @param list<LayerNode> $sorted
+     * @param array<string, array{layerId: LayerId, valueDigest: Sha256, canonicalValue: string}> $lockedOwners
+     * @param array<string, LocalId> $effectiveDeny
+     */
+    private function assembleStack(
+        TenantId $tenantId,
+        Ulid $stackId,
+        array $sorted,
+        array $lockedOwners,
+        array $effectiveDeny,
+    ): ResolvedLayerStack {
         /** @var array<string, array{layerId: LayerId, valueDigest: Sha256}> $ownersForStack */
         $ownersForStack = [];
         foreach ($lockedOwners as $key => $owner) {

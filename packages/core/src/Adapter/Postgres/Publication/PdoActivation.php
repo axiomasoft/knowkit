@@ -5,45 +5,46 @@ namespace KnowKit\Adapter\Postgres\Publication;
 use KnowKit\Adapter\Postgres\Catalog\{Connection, PdoCatalogTransaction};
 use KnowKit\Adapter\Postgres\Dependencies\PdoDependencyStore;
 use KnowKit\Adapter\Postgres\IndexGenerations\PdoStagingGenerations;
+use KnowKit\Adapter\Postgres\Support\{PdoIdempotencyReceipts, TenantTxRunner};
 use KnowKit\Domain as D;
-use KnowKit\Domain\Contract\{ContractValidator, Jcs, JsonObject, StrictJson};
+use KnowKit\Domain\Contract\{ContractValidator, Jcs, JsonObject};
 use KnowKit\Port\{Clock, IdGenerator, Outbox, SnapshotActivation};
 
 /** Donor transaction/replay/staging patterns adapted to the existing catalog owner; P3.4-reuse.json. */
 final readonly class PdoActivation implements SnapshotActivation
 {
+    private PdoIdempotencyReceipts $receipts;
+
     /** @param \Closure(D\TenantId,string,D\Ulid,D\Decimal,string,JsonObject):D\DomainEvent $createEvent */
     public function __construct(private Connection $db, private PdoCatalogTransaction $tx,
         private PdoStagingGenerations $staging, private Clock $clock, private IdGenerator $ids,
         private ContractValidator $validator, private \Closure $createEvent, private Outbox $outbox)
-    { if ($db !== $tx->db) { throw new \InvalidArgumentException('Shared catalog transaction required'); } }
+    {
+        if ($db !== $tx->db) { throw new \InvalidArgumentException('Shared catalog transaction required'); }
+        $this->receipts = new PdoIdempotencyReceipts($db);
+    }
 
     public function replay(D\ActivationRequest $request): ?D\PublishReceipt
     {
-        return $this->tx->run(function() use ($request): ?D\PublishReceipt {
-            $this->tx->lockTenant($request->lease->scope->tenantId, D\LockMode::Update);
-            return $this->receipt($request);
-        });
+        return (new TenantTxRunner($this->tx, $request->lease->scope->tenantId))
+            ->write(fn (): ?D\PublishReceipt => $this->receipt($request));
     }
 
     private function receipt(D\ActivationRequest $r): ?D\PublishReceipt
     {
-        $s = $r->lease->scope; $this->tx->requireTenant($s->tenantId, true);
-        $row = $this->db->row('SELECT operation,request_fingerprint,response_blob FROM '.$this->db->table('idempotency_receipts').
-            ' WHERE tenant_id=? AND key=?', [$s->tenantId->value,$r->key->value]);
-        if ($row === null) { return null; }
-        if ($row['operation'] !== D\Operation::Publish->value || !hash_equals((string) $row['request_fingerprint'], $r->fingerprint()->value)) {
-            throw new D\DomainFailure(D\Outcome::Incompatible, 'idempotency_conflict');
-        }
-        return new D\PublishReceipt(StrictJson::decode($row['response_blob']), $this->validator);
+        $s = $r->lease->scope;
+        $this->tx->requireTenant($s->tenantId, true);
+        $wire = $this->receipts->replayObject($s->tenantId, $r->key->value, D\Operation::Publish->value, $r->fingerprint()->value);
+        return $wire === null ? null : new D\PublishReceipt($wire, $this->validator);
     }
 
     public function activate(D\ActivationRequest $request): D\PublishReceipt
     {
-        return $this->tx->run(function() use ($request): D\PublishReceipt {
-            $s = $request->lease->scope; $w = $request->candidate->manifest->toWire();
-            $this->tx->lockTenant($s->tenantId, D\LockMode::Update);
-            $replay = $this->receipt($request); if ($replay !== null) { return $replay; }
+        $s = $request->lease->scope;
+        return (new TenantTxRunner($this->tx, $s->tenantId))->write(function () use ($request, $s): D\PublishReceipt {
+            $w = $request->candidate->manifest->toWire();
+            $replay = $this->receipt($request);
+            if ($replay !== null) { return $replay; }
             $affectedGenerations = $this->staging->checkPublication($request,$this->tx);
             $refs = [];
             foreach ($w->get('members') as $m) { $refs[$m->get('documentRevisionId')] = new D\ResourceRef($s->tenantId, 'document_revision', new D\DocumentRevisionId($m->get('documentRevisionId'))); }
@@ -94,14 +95,20 @@ final readonly class PdoActivation implements SnapshotActivation
             }
             // Retired means absent from the pointer, while authorized pinned history stays available.
             $this->db->execute('UPDATE '.$this->db->table('index_generations')." SET state=CASE WHEN id=? THEN 'active' ELSE 'retired' END
-                WHERE tenant_id=? AND kb_id=? AND id IN (".implode(',',array_fill(0,count($affectedGenerations),'?')).')',
-                [$w->get('generationId'),$s->tenantId->value,$s->kbId->value,...$affectedGenerations]);
+                WHERE tenant_id=? AND kb_id=? AND id IN (SELECT value::text FROM jsonb_array_elements_text(?::jsonb))",
+                [$w->get('generationId'),$s->tenantId->value,$s->kbId->value,json_encode($affectedGenerations, JSON_THROW_ON_ERROR)]);
             $this->outbox->append($event);
             $receipt = new D\PublishReceipt(new JsonObject(['snapshotId'=>$snapshot->value,'manifestDigest'=>$digest->value,
                 'pointerVersion'=>$version->value,'eventId'=>$event->toWire()->get('eventId')]), $this->validator);
-            $this->db->execute('INSERT INTO '.$this->db->table('idempotency_receipts').
-                ' (tenant_id,id,key,operation,request_fingerprint,response_blob,accepted_at) VALUES (?,?,?,?,?,?,?)',
-                [$s->tenantId->value,$this->ids->next()->value,$request->key->value,D\Operation::Publish->value,$request->fingerprint()->value,$receipt->canonical(),$this->clock->now()->value]);
+            $this->receipts->accept(
+                $s->tenantId,
+                $this->ids->next()->value,
+                $request->key->value,
+                D\Operation::Publish->value,
+                $request->fingerprint()->value,
+                $receipt->canonical(),
+                $this->clock->now(),
+            );
             return $receipt;
         });
     }

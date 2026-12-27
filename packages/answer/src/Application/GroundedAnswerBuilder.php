@@ -4,12 +4,16 @@ declare(strict_types=1);
 
 namespace KnowKit\Answer\Application;
 
+use KnowKit\Answer\Domain\PromptTemplate;
 use KnowKit\Answer\Port\AnswerBudget;
+use KnowKit\Answer\Port\ContextEnvelopeProvider;
 use KnowKit\Answer\Port\InvocationAuthorization;
 use KnowKit\Answer\Port\InvocationLedger;
 use KnowKit\Answer\Port\InvocationPayloads;
 use KnowKit\Answer\Port\ModelBindingResolver;
 use KnowKit\Answer\Port\ModelTransport;
+use KnowKit\Answer\Port\OutputVerifier;
+use KnowKit\Answer\Port\WireRequestEncoder;
 use KnowKit\Answer\Profile\ProfileMode;
 use KnowKit\Domain\Contract\ContractValidator;
 use KnowKit\Port\Clock;
@@ -29,8 +33,13 @@ final class GroundedAnswerBuilder
     private ?ContractValidator $validator = null;
     private ?Clock $clock = null;
     private ?Tokenizer $tokenizer = null;
+    private ?PromptTemplate $promptTemplate = null;
+    private ?WireRequestEncoder $requestEncoder = null;
+    private ?ContextEnvelopeProvider $envelopeProvider = null;
+    private ?OutputVerifier $outputVerifier = null;
     private ProfileMode $mode = ProfileMode::Production;
     private int $retentionSeconds = 86400;
+    private int $egressLeadSeconds = 5;
 
     public static function create(): self
     {
@@ -103,6 +112,39 @@ final class GroundedAnswerBuilder
         return $this;
     }
 
+    public function withPromptTemplate(?PromptTemplate $promptTemplate): self
+    {
+        $this->promptTemplate = $promptTemplate;
+        return $this;
+    }
+
+    public function withRequestEncoder(?WireRequestEncoder $encoder): self
+    {
+        $this->requestEncoder = $encoder;
+        return $this;
+    }
+
+    public function withContextEnvelopeProvider(?ContextEnvelopeProvider $provider): self
+    {
+        $this->envelopeProvider = $provider;
+        return $this;
+    }
+
+    public function withOutputVerifier(?OutputVerifier $verifier): self
+    {
+        $this->outputVerifier = $verifier;
+        return $this;
+    }
+
+    public function withEgressLeadSeconds(int $seconds): self
+    {
+        if ($seconds < 1 || $seconds > 300) {
+            throw new \InvalidArgumentException('egressLeadSeconds must be between 1 and 300');
+        }
+        $this->egressLeadSeconds = $seconds;
+        return $this;
+    }
+
     public function withMode(ProfileMode $mode): self
     {
         $this->mode = $mode;
@@ -136,15 +178,17 @@ final class GroundedAnswerBuilder
             $ledger,
             new InvocationReplay($ledger, $payloads, $authorization, $validator),
             $evidence,
-            new GroundingPromptComposer($this->tokenizer),
+            new GroundingPromptComposer($this->tokenizer, $this->promptTemplate, $this->requestEncoder),
             $authorization,
             $egress,
             $budget,
             $transport,
-            new AnswerOutcomeMapper(new CitationValidator($validator), $this->tokenizer),
+            new AnswerOutcomeMapper(new CitationValidator($validator), $this->tokenizer, $this->outputVerifier),
             new AnswerSettlement($payloads, $budget, $clock, $this->retentionSeconds),
             $clock,
             $this->mode,
+            $this->envelopeProvider,
+            $this->egressLeadSeconds,
         );
     }
 }

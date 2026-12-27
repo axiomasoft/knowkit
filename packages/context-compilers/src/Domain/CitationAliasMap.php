@@ -70,6 +70,13 @@ final readonly class CitationAliasMap
         return $this->byAlias[$alias] ?? null;
     }
 
+    public function resolveById(string $citationId): ?CitationRef
+    {
+        $alias = $this->aliasByCitationId[$citationId] ?? null;
+
+        return $alias === null ? null : $this->byAlias[$alias];
+    }
+
     /** @return array<string, CitationRef> */
     public function all(): array
     {

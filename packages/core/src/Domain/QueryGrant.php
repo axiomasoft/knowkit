@@ -15,6 +15,12 @@ final readonly class QueryGrant extends SchemaValue
         if (!in_array($revision->sourceRef->sourceVersionId->value, $wire->get('allowedSourceVersionIds'), true)) {
             throw new DomainFailure(Outcome::Denied, 'source_not_in_scope');
         }
+        $this->requireFresh($scope, $now);
+    }
+
+    public function requireFresh(Scope $scope, UtcInstant $now): void
+    {
+        $wire = $this->toWire();
         if ($wire->get('grantEpoch') !== $scope->policyEpoch->value
             || $this->expiresAt()->compare($now) <= 0) {
             throw new DomainFailure(Outcome::Denied, 'POLICY_CHANGED');

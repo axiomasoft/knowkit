@@ -437,4 +437,47 @@ final class DistillContractsTest extends TestCase
             self::assertSame('limit_exceeded', $e->errorCode);
         }
     }
+
+    public function testAtomMaskingCodecAndGatedGatewayMapMalformedJsonToDomainFailure(): void
+    {
+        [$validator, $policy, $context, $binding, $revision, $ir, $profile] = $this->fixture();
+
+        $atoms = (new \KnowKit\Application\Artifacts\AtomicSpanGuard())->extractRequiredAtoms($ir);
+        $extracted = DistillationOrchestrator::extractIrBlocks($ir);
+        $masked = \KnowKit\Distill\Application\AtomMaskingCodec::maskBlocks($revision, $atoms, $extracted);
+        self::assertSame(count($extracted['blocks']), count($masked['maskedBlocks']));
+        self::assertSame(count($atoms), count($masked['indexedAtoms']));
+
+        $malformed = [
+            ['distiller' => 'r0', 'code' => 'invalid_r0_outline_output', 'payload' => '{malformed'],
+            ['distiller' => 'r0', 'code' => 'invalid_r0_outline_output', 'payload' => '[1,2,3]'],
+            ['distiller' => 'r1', 'code' => 'invalid_r1_digest_output', 'payload' => '{malformed'],
+            ['distiller' => 'r1', 'code' => 'invalid_r1_digest_output', 'payload' => '{"a":1.5}'],
+            ['distiller' => 'r2', 'code' => 'invalid_r2_propositions_output', 'payload' => '{malformed'],
+            ['distiller' => 'r2', 'code' => 'invalid_r2_propositions_output', 'payload' => '"not-an-object"'],
+        ];
+
+        foreach ($malformed as $case) {
+            $transport = new ScriptedDistillTransport($profile, [
+                new DistillOutput(true, $case['payload'], 10, 5),
+            ]);
+            try {
+                match ($case['distiller']) {
+                    'r0' => (new R0OutlineDistiller($policy, $validator, $transport))->distill(
+                        $context, $ir, $revision, $profile, static fn (): JsonObject => $binding,
+                    ),
+                    'r1' => (new R1DigestDistiller($policy, $validator, $transport))->distill(
+                        $context, $ir, $revision, $profile, static fn (): JsonObject => $binding,
+                    ),
+                    'r2' => (new R2PropositionDistiller($policy, $validator, $transport))->distill(
+                        $context, $ir, $revision, $profile, static fn (): JsonObject => $binding,
+                    ),
+                };
+                self::fail('Expected DomainFailure for malformed output on ' . $case['distiller']);
+            } catch (DomainFailure $e) {
+                self::assertSame(Outcome::Incompatible, $e->outcome);
+                self::assertSame($case['code'], $e->errorCode);
+            }
+        }
+    }
 }

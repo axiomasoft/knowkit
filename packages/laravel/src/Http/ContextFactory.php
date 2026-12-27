@@ -16,13 +16,26 @@ use KnowKit\Domain\Outcome;
 
 final readonly class ContextFactory
 {
+    public const MAX_BODY_BYTES = StrictJson::DEFAULT_MAX_BYTES;
+
     public function __construct(
         private HttpIdentity $identity,
-    ) {}
+        private int $maxBodyBytes = self::MAX_BODY_BYTES,
+        private ?string $guard = null,
+    ) {
+        if ($maxBodyBytes < 1) {
+            throw new \InvalidArgumentException('maxBodyBytes must be >= 1');
+        }
+        if ($guard !== null && trim($guard) === '') {
+            throw new \InvalidArgumentException('guard must be non-empty when specified');
+        }
+    }
 
     public function fromRequest(Request $request): AccessContext
     {
-        $user = $request->user();
+        $routeGuard = $request->route()?->defaults['knowkit_guard'] ?? null;
+        $effectiveGuard = is_string($routeGuard) && $routeGuard !== '' ? $routeGuard : $this->guard;
+        $user = $request->user($effectiveGuard);
         if (!$user instanceof Authenticatable) {
             throw new DomainFailure(outcome: Outcome::Denied, errorCode: 'unauthenticated');
         }
@@ -43,6 +56,7 @@ final readonly class ContextFactory
         } catch (\Throwable) {
             throw new DomainFailure(outcome: Outcome::Unavailable, errorCode: 'identity_unavailable');
         }
+        $this->assertQueryClean($request);
         $body = $this->body($request);
         $context = (new RequestBoundary($host))->context($body);
         $context->assertCurrent();
@@ -50,8 +64,39 @@ final readonly class ContextFactory
         return $context;
     }
 
+    private function assertQueryClean(Request $request): void
+    {
+        $query = $request->query->all();
+        if ($query === []) {
+            return;
+        }
+
+        try {
+            $raw = json_encode((object) $query, JSON_THROW_ON_ERROR);
+            if (strlen($raw) > $this->maxBodyBytes) {
+                throw new DomainFailure(outcome: Outcome::Incompatible, errorCode: 'input_limit');
+            }
+            $decoded = StrictJson::decode($raw, $this->maxBodyBytes);
+        } catch (DomainFailure $failure) {
+            throw $failure;
+        } catch (\Throwable) {
+            throw new DomainFailure(outcome: Outcome::Denied, errorCode: 'untrusted_context');
+        }
+
+        if (!$decoded instanceof JsonObject) {
+            throw new DomainFailure(outcome: Outcome::Denied, errorCode: 'untrusted_context');
+        }
+
+        RequestBoundary::assertUntrustedPayload($decoded);
+    }
+
     private function body(Request $request): JsonObject
     {
+        $contentLength = $request->headers->get('Content-Length');
+        if (is_string($contentLength) && ctype_digit(trim($contentLength)) && (int) trim($contentLength) > $this->maxBodyBytes) {
+            throw new DomainFailure(outcome: Outcome::Incompatible, errorCode: 'input_limit');
+        }
+
         try {
             $contentType = strtolower(trim((string) $request->headers->get('Content-Type', '')));
             $isForm = str_starts_with($contentType, 'multipart/form-data')
@@ -72,7 +117,12 @@ final readonly class ContextFactory
                     $raw = json_encode((object) $parameters, JSON_THROW_ON_ERROR);
                 }
             }
-            $decoded = StrictJson::decode($raw);
+            if (strlen($raw) > $this->maxBodyBytes) {
+                throw new DomainFailure(outcome: Outcome::Incompatible, errorCode: 'input_limit');
+            }
+            $decoded = StrictJson::decode($raw, $this->maxBodyBytes);
+        } catch (DomainFailure $failure) {
+            throw $failure;
         } catch (\Throwable) {
             throw new DomainFailure(outcome: Outcome::Denied, errorCode: 'untrusted_context');
         }

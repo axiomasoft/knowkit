@@ -3,11 +3,15 @@ declare(strict_types=1);
 
 namespace KnowKit\ContextCompilers\Compiler;
 
+use KnowKit\ContextCompilers\Codec\CodecRegistry;
+use KnowKit\ContextCompilers\Codec\ContextFormatCodec;
 use KnowKit\ContextCompilers\Compiler\Strategy\CompactNoCacheStrategy;
 use KnowKit\ContextCompilers\Compiler\Strategy\ExplicitBreakpointsStrategy;
 use KnowKit\ContextCompilers\Compiler\Strategy\ExplicitServerObjectStrategy;
 use KnowKit\ContextCompilers\Compiler\Strategy\ImplicitPrefixStrategy;
 use KnowKit\ContextCompilers\Compiler\Strategy\LocalRadixPrefixStrategy;
+use KnowKit\ContextCompilers\Contracts\CacheCompilationStrategy;
+use KnowKit\ContextCompilers\Contracts\HistorySanitizer;
 use KnowKit\ContextCompilers\Contracts\PromptCacheCompilerInterface;
 use KnowKit\ContextCompilers\Domain\CacheProfile;
 use KnowKit\ContextCompilers\Domain\CacheSemantics;
@@ -16,22 +20,51 @@ use KnowKit\ContextCompilers\Domain\CompiledBlock;
 use KnowKit\ContextCompilers\Domain\CompiledContextEnvelope;
 use KnowKit\ContextCompilers\Sanitizer\ThinkingBlockStripper;
 use KnowKit\Domain\Contract\Jcs;
+use KnowKit\Domain\Contract\JsonObject;
+use KnowKit\Domain\DomainFailure;
 use KnowKit\Domain\EvidenceSet;
 use KnowKit\Domain\Layers\DeliveryMode;
 use KnowKit\Domain\Layers\LayerNode;
 use KnowKit\Domain\Layers\ResolvedLayerStack;
 use KnowKit\Domain\Layers\TrustTier;
+use KnowKit\Domain\Outcome;
 use KnowKit\Domain\Scope;
 use KnowKit\Domain\Sha256;
+use KnowKit\Domain\TenantId;
 
 final readonly class PromptCacheCompiler implements PromptCacheCompilerInterface
 {
     private const DYNAMIC_PATTERN = '/[0-7][0-9A-HJKMNP-TV-Z]{25}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/';
 
+    private HistorySanitizer $sanitizer;
+
+    /** @var array<string, CacheCompilationStrategy> */
+    private array $strategies;
+
+    /**
+     * @param array<string, CacheCompilationStrategy> $strategies Optional strategy overrides keyed by CacheSemantics->value.
+     */
     public function __construct(
-        private ThinkingBlockStripper $stripper = new ThinkingBlockStripper(),
+        ?HistorySanitizer $stripper = null,
         private CompactNoCacheStrategy $compact = new CompactNoCacheStrategy(),
+        array $strategies = [],
+        private ?CodecRegistry $codecs = null,
     ) {
+        $this->sanitizer = $stripper ?? new ThinkingBlockStripper();
+        $resolved = [
+            CacheSemantics::ExplicitServerObject->value => new ExplicitServerObjectStrategy(),
+            CacheSemantics::ExplicitBreakpoints->value => new ExplicitBreakpointsStrategy(),
+            CacheSemantics::ImplicitPrefix->value => new ImplicitPrefixStrategy(),
+            CacheSemantics::LocalRadixPrefix->value => new LocalRadixPrefixStrategy(),
+            CacheSemantics::CompactNoCache->value => $this->compact,
+        ];
+        foreach ($strategies as $key => $strategy) {
+            if (!array_key_exists($key, $resolved)) {
+                throw new \InvalidArgumentException('Unknown CacheSemantics strategy key: ' . $key);
+            }
+            $resolved[$key] = $strategy;
+        }
+        $this->strategies = $resolved;
     }
 
     public function compile(
@@ -45,28 +78,37 @@ final readonly class PromptCacheCompiler implements PromptCacheCompilerInterface
         ?string $previousPrefixHash = null,
     ): CompiledContextEnvelope {
         $scope->assertTenant($stack->tenantId);
+        $evidenceWire = $evidence->toWire();
+        self::assertWireTenant($scope, $evidenceWire->get('tenantId'));
+        $snapshotRef = $evidenceWire->get('snapshotRef');
+        if ($snapshotRef instanceof JsonObject && $snapshotRef->has('tenantId')) {
+            self::assertWireTenant($scope, $snapshotRef->get('tenantId'));
+        }
         if ($expectedCohortCallsPerHour < 0) {
             throw new \InvalidArgumentException('expectedCohortCallsPerHour must be >= 0');
         }
+
+        $codec = $this->codecs?->resolve($profile->preferredCodec);
 
         $system = [];
         $static = [];
         $volatile = [];
         foreach ($stack->nodes as $node) {
-            $this->route($node, $system, $static, $volatile);
+            $this->route($node, $system, $static, $volatile, $codec);
         }
         $aliasMap = CitationAliasMap::fromEvidenceSet($evidence);
         $evidenceLines = [];
-        $fragments = $evidence->toWire()->get('fragments');
+        $fragments = $evidenceWire->get('fragments');
         if (is_array($fragments)) {
             foreach ($fragments as $fragment) {
-                if (!$fragment instanceof \KnowKit\Domain\Contract\JsonObject) {
+                if (!$fragment instanceof JsonObject) {
                     continue;
                 }
                 $citationWire = $fragment->get('citation');
-                if (!$citationWire instanceof \KnowKit\Domain\Contract\JsonObject) {
+                if (!$citationWire instanceof JsonObject) {
                     continue;
                 }
+                self::assertWireTenant($scope, $citationWire->get('tenantId'));
                 $alias = $aliasMap->aliasFor(new \KnowKit\Domain\Ulid((string) $citationWire->get('citationId')));
                 if ($alias === null) {
                     throw new \InvalidArgumentException('Missing citation alias for evidence fragment');
@@ -78,9 +120,9 @@ final readonly class PromptCacheCompiler implements PromptCacheCompilerInterface
             $volatile[] = self::block('user', TrustTier::UntrustedEvidence, implode("\n\n", $evidenceLines));
         }
 
-        $canonicalTools = self::canonicalTools($tools);
+        [$canonicalTools, $canonicalToolsJson] = self::canonicalToolsWithJson($tools);
         $historyBlocks = [];
-        foreach ($this->stripper->strip($history, $profile->stripPriorThinkingBlocks) as $message) {
+        foreach ($this->sanitizer->sanitize($history, $profile->stripPriorThinkingBlocks) as $message) {
             $role = $message['role'] ?? 'user';
             $content = $message['content'] ?? '';
             $text = is_string($content) ? $content : Jcs::canonicalize($content);
@@ -91,11 +133,15 @@ final readonly class PromptCacheCompiler implements PromptCacheCompilerInterface
             );
         }
 
-        $prefixHash = new Sha256(hash('sha256', Jcs::canonicalize([
-            'tools' => $canonicalTools,
-            'system' => array_map(static fn(CompiledBlock $b): string => $b->contentDigest->value, $system),
-            'static' => array_map(static fn(CompiledBlock $b): string => $b->contentDigest->value, $static),
-        ])));
+        // RFC 8785 key order for ASCII keys: "static" < "system" < "tools".
+        $prefixPayload = '{"static":'
+            . Jcs::canonicalize(array_map(static fn(CompiledBlock $b): string => $b->contentDigest->value, $static))
+            . ',"system":'
+            . Jcs::canonicalize(array_map(static fn(CompiledBlock $b): string => $b->contentDigest->value, $system))
+            . ',"tools":'
+            . $canonicalToolsJson
+            . '}';
+        $prefixHash = new Sha256(hash('sha256', $prefixPayload));
 
         $base = new CompiledContextEnvelope(
             new Sha256(hash('sha256', Jcs::canonicalize([
@@ -121,31 +167,28 @@ final readonly class PromptCacheCompiler implements PromptCacheCompilerInterface
             0,
             0,
             false,
+            $canonicalToolsJson,
         );
         self::assertDynamicFreePrefix($base);
 
-        $envelope = match ($profile->semantics) {
-            CacheSemantics::ExplicitServerObject => (new ExplicitServerObjectStrategy())
-                ->apply($base, $profile, $stack, $expectedCohortCallsPerHour),
-            CacheSemantics::ExplicitBreakpoints => (new ExplicitBreakpointsStrategy())
-                ->apply($base, $profile, $stack, $expectedCohortCallsPerHour),
-            CacheSemantics::ImplicitPrefix => (new ImplicitPrefixStrategy())
-                ->apply($base, $profile, $stack, $expectedCohortCallsPerHour),
-            CacheSemantics::LocalRadixPrefix => (new LocalRadixPrefixStrategy())
-                ->apply($base, $profile, $stack, $expectedCohortCallsPerHour),
-            CacheSemantics::CompactNoCache => $this->compact
-                ->apply($base, $profile, $stack, $expectedCohortCallsPerHour),
-        };
+        $strategy = $this->strategyFor($profile->semantics);
+        $envelope = $strategy->apply($base, $profile, $stack, $expectedCohortCallsPerHour);
 
         if ($previousPrefixHash !== null) {
             $hints = $envelope->routingHints;
             $hints['prefix_drift_detected'] = hash_equals($previousPrefixHash, $prefixHash->value) ? 'false' : 'true';
-            $envelope = self::replace($envelope, ['routingHints' => $hints]);
+            $envelope = $envelope->with(routingHints: $hints);
         }
 
+        self::assertDynamicFreePrefix($envelope);
         self::assertTrustBoundary($envelope);
 
         return $envelope;
+    }
+
+    private function strategyFor(CacheSemantics $semantics): CacheCompilationStrategy
+    {
+        return $this->strategies[$semantics->value];
     }
 
     /** ARCH-UNTRUSTED invariant, enforced on every strategy output. */
@@ -175,37 +218,29 @@ final readonly class PromptCacheCompiler implements PromptCacheCompilerInterface
 
     public static function assertDynamicFreePrefix(CompiledContextEnvelope $e): void
     {
-        foreach ([...$e->systemBlocks, ...$e->staticDataPrefixBlocks] as $b) {
+        foreach ($e->systemBlocks as $b) {
             if (preg_match(self::DYNAMIC_PATTERN, $b->content) === 1) {
                 throw new \LogicException('Dynamic value (date/UUID/ULID) above VolatileSuffix breaks prefix stability');
             }
         }
-        if (preg_match(self::DYNAMIC_PATTERN, Jcs::canonicalize($e->canonicalTools)) === 1) {
+        foreach ($e->staticDataPrefixBlocks as $b) {
+            if (preg_match(self::DYNAMIC_PATTERN, $b->content) === 1) {
+                throw new \LogicException('Dynamic value (date/UUID/ULID) above VolatileSuffix breaks prefix stability');
+            }
+        }
+        if (preg_match(self::DYNAMIC_PATTERN, $e->canonicalToolsJson()) === 1) {
             throw new \LogicException('Dynamic value (date/UUID/ULID) in tools breaks prefix stability');
         }
     }
 
     public static function prefixTokens(CompiledContextEnvelope $e): int
     {
-        $sum = intdiv(strlen(Jcs::canonicalize($e->canonicalTools)) + 3, 4);
-        if ($e->canonicalTools === []) {
-            $sum = 0;
-        }
-        foreach ([...$e->systemBlocks, ...$e->staticDataPrefixBlocks] as $b) {
-            $sum += $b->tokenEstimate;
-        }
-
-        return $sum;
+        return $e->prefixTokens();
     }
 
     public static function totalTokens(CompiledContextEnvelope $e): int
     {
-        $sum = self::prefixTokens($e);
-        foreach ([...$e->historyBlocks, ...$e->volatileSuffixBlocks] as $b) {
-            $sum += $b->tokenEstimate;
-        }
-
-        return $sum;
+        return $e->totalTokens();
     }
 
     /**
@@ -222,20 +257,18 @@ final readonly class PromptCacheCompiler implements PromptCacheCompilerInterface
      */
     public static function replace(CompiledContextEnvelope $e, array $o): CompiledContextEnvelope
     {
-        return new CompiledContextEnvelope(
-            $e->targetProfileDigest,
-            array_key_exists('externalCacheKey', $o) ? $o['externalCacheKey'] : $e->externalCacheKey,
-            $e->expectedPrefixHash,
-            $e->canonicalTools,
-            $o['systemBlocks'] ?? $e->systemBlocks,
-            $o['staticDataPrefixBlocks'] ?? $e->staticDataPrefixBlocks,
-            $o['historyBlocks'] ?? $e->historyBlocks,
-            $e->volatileSuffixBlocks,
-            $o['routingHints'] ?? $e->routingHints,
-            $e->citationAliasMap,
-            $o['estimatedCachedTokens'] ?? $e->estimatedCachedTokens,
-            $o['estimatedUncachedTokens'] ?? $e->estimatedUncachedTokens,
-            $o['compactionRecommended'] ?? $e->compactionRecommended,
+        $hasCacheKey = array_key_exists('externalCacheKey', $o);
+
+        return $e->with(
+            externalCacheKey: $hasCacheKey ? $o['externalCacheKey'] : null,
+            clearExternalCacheKey: $hasCacheKey && $o['externalCacheKey'] === null,
+            routingHints: $o['routingHints'] ?? null,
+            systemBlocks: $o['systemBlocks'] ?? null,
+            staticDataPrefixBlocks: $o['staticDataPrefixBlocks'] ?? null,
+            historyBlocks: $o['historyBlocks'] ?? null,
+            estimatedCachedTokens: $o['estimatedCachedTokens'] ?? null,
+            estimatedUncachedTokens: $o['estimatedUncachedTokens'] ?? null,
+            compactionRecommended: $o['compactionRecommended'] ?? null,
         );
     }
 
@@ -244,9 +277,14 @@ final readonly class PromptCacheCompiler implements PromptCacheCompilerInterface
      * @param list<CompiledBlock> $static
      * @param list<CompiledBlock> $volatile
      */
-    private function route(LayerNode $node, array &$system, array &$static, array &$volatile): void
-    {
-        $content = Jcs::canonicalize($node->ruleValues);
+    private function route(
+        LayerNode $node,
+        array &$system,
+        array &$static,
+        array &$volatile,
+        ?ContextFormatCodec $codec = null,
+    ): void {
+        $content = $codec !== null ? $codec->encode($node->ruleValues) : Jcs::canonicalize($node->ruleValues);
         $pinned = $node->deliveryMode === DeliveryMode::PinnedPrefix || $node->deliveryMode === DeliveryMode::SessionPinned;
         switch ($node->trustTier) {
             case TrustTier::TrustedDirective:
@@ -283,16 +321,31 @@ final readonly class PromptCacheCompiler implements PromptCacheCompilerInterface
 
     /**
      * @param list<array<string, mixed>> $tools
-     * @return list<array<string, mixed>>
+     * @return array{0: list<array<string, mixed>>, 1: string}
      */
-    private static function canonicalTools(array $tools): array
+    private static function canonicalToolsWithJson(array $tools): array
     {
+        if ($tools === []) {
+            return [[], '[]'];
+        }
         $keyed = [];
         foreach ($tools as $tool) {
             $keyed[Jcs::canonicalize($tool)] = $tool;
         }
         ksort($keyed, SORT_STRING);
 
-        return array_values($keyed);
+        return [array_values($keyed), '[' . implode(',', array_keys($keyed)) . ']'];
+    }
+
+    private static function assertWireTenant(Scope $scope, mixed $tenantId): void
+    {
+        if (!is_string($tenantId)) {
+            throw new DomainFailure(Outcome::Denied, 'scope_mismatch');
+        }
+        try {
+            $scope->assertTenant(new TenantId($tenantId));
+        } catch (\InvalidArgumentException) {
+            throw new DomainFailure(Outcome::Denied, 'scope_mismatch');
+        }
     }
 }

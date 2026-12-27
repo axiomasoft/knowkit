@@ -31,8 +31,12 @@ final readonly class DecisionReceipt extends SchemaValue
         }
     }
 
-    public function requireAuthorized(Scope $scope, Operation $operation, ?ResourceRef $resource = null): void
-    {
+    public function requireAuthorized(
+        Scope $scope,
+        Operation $operation,
+        ?ResourceRef $resource = null,
+        ?UtcInstant $now = null,
+    ): void {
         if ($resource !== null) {
             $scope->assertTenant($resource->tenantId);
         }
@@ -41,6 +45,21 @@ final readonly class DecisionReceipt extends SchemaValue
             || $value->get('operation') !== $operation->value
             || ($resource !== null && !in_array($resource->toWire(), $value->get('resourceRefs'), false))) {
             throw new DomainFailure(Outcome::Denied, 'scope_mismatch');
+        }
+        $binding = $value->get('binding');
+        $checkedAt = new UtcInstant((string) $value->get('checkedAt'));
+        $expiresAt = new UtcInstant((string) $value->get('expiresAt'));
+        if (!$binding instanceof \KnowKit\Domain\Contract\JsonObject
+            || $binding->get('kbPolicyEpoch') !== $scope->policyEpoch->value
+            || $expiresAt->compare($checkedAt) <= 0) {
+            throw new DomainFailure(Outcome::Denied, 'POLICY_CHANGED');
+        }
+        if ($now !== null && (
+            $checkedAt->compare($now) > 0
+            || $checkedAt->plusSeconds(5)->compare($now) <= 0
+            || $expiresAt->compare($now) <= 0
+        )) {
+            throw new DomainFailure(Outcome::Denied, 'POLICY_CHANGED');
         }
         $this->assertAllowedDecision();
     }

@@ -6,18 +6,32 @@ namespace KnowKit\Application\Retrieval\Cache;
 
 use KnowKit\Application\Access\AccessContext;
 use KnowKit\Domain as D;
+use KnowKit\Domain\Access\PolicyContext;
+use KnowKit\Port\CandidateRetriever;
 use KnowKit\Port\Clock;
 use KnowKit\Port\LexicalIndex;
 use KnowKit\Port\ReferenceCache;
 
 /** A hit only replaces backend ranking. Call after fresh QueryGrant and exact catalog load. */
-final readonly class ReferenceSearch
+final readonly class ReferenceSearch implements CandidateRetriever
 {
     public function __construct(
         private LexicalIndex $index,
         private Clock $clock,
         private ?ReferenceCache $cache = null,
     ) {}
+
+    public function retrieve(
+        PolicyContext $policy,
+        D\AuthorizedSearchScope $scope,
+        D\SelectionInventory $inventory,
+        D\QueryBinding $query,
+        int $topK,
+    ): D\CandidateList {
+        $entry = $this->candidatesForPolicy($policy, $scope, $inventory, $query, $topK);
+
+        return new D\CandidateList($scope, $entry->candidates);
+    }
 
     public function candidates(
         AccessContext $context,
@@ -26,8 +40,18 @@ final readonly class ReferenceSearch
         D\QueryBinding $query,
         int $topK,
     ): D\ReferenceCacheEntry {
-        $key = D\ReferenceCacheKey::bind($context->policy, $scope, $inventory->snapshot, $query, $topK);
-        $entry = $this->cache?->get($context->scope(), $key);
+        return $this->candidatesForPolicy($context->policy, $scope, $inventory, $query, $topK);
+    }
+
+    private function candidatesForPolicy(
+        PolicyContext $policy,
+        D\AuthorizedSearchScope $scope,
+        D\SelectionInventory $inventory,
+        D\QueryBinding $query,
+        int $topK,
+    ): D\ReferenceCacheEntry {
+        $key = D\ReferenceCacheKey::bind($policy, $scope, $inventory->snapshot, $query, $topK);
+        $entry = $this->cache?->get($policy->scope, $key);
         if ($entry !== null) {
             $entry->requireBinding($key, $this->clock->now());
             if (count($entry->candidates) > $topK) {

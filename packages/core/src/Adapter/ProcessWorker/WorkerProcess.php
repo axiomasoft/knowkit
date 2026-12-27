@@ -79,6 +79,11 @@ final class WorkerProcess
         }
     }
 
+    private const SELECT_TIMEOUT_US = 50_000;
+    private const EXIT_WAIT_TIMEOUT_US = 10_000;
+    private const CANCEL_CHECK_INTERVAL_NS = 100_000_000;
+    private const INVENTORY_CHECK_INTERVAL_NS = 200_000_000;
+
     /**
      * @param resource $process
      * @param array<int, resource> $pipes
@@ -92,18 +97,33 @@ final class WorkerProcess
         float $seconds,
         ?\Closure $cancel,
     ): int {
-        $deadline = hrtime(true) + (int) ($seconds * 1_000_000_000);
+        $now = hrtime(true);
+        $deadline = $now + (int) ($seconds * 1_000_000_000);
+        $nextCancelCheck = $now;
+        $nextInventoryCheck = $now;
         $count = [1 => 0, 2 => 0];
         $exit = null;
         while (true) {
             foreach ($pipes as $index => $pipe) {
+                if (feof($pipe)) {
+                    continue;
+                }
                 $chunk = stream_get_contents($pipe, 65537);
                 $count[$index] += is_string($chunk) ? strlen($chunk) : 0;
                 if ($count[$index] > 65536) {
                     throw new DomainFailure(Outcome::Incompatible, 'output_limit');
                 }
             }
-            self::assertBudget($group, $limits, $output, $deadline, $cancel);
+            $now = hrtime(true);
+            $checkCancel = $now >= $nextCancelCheck;
+            $checkInventory = $now >= $nextInventoryCheck;
+            self::assertBudget($group, $limits, $output, $deadline, $cancel, $now, $checkCancel, $checkInventory);
+            if ($checkCancel) {
+                $nextCancelCheck = $now + self::CANCEL_CHECK_INTERVAL_NS;
+            }
+            if ($checkInventory) {
+                $nextInventoryCheck = $now + self::INVENTORY_CHECK_INTERVAL_NS;
+            }
             if ($exit === null) {
                 $state = proc_get_status($process);
                 if (!$state['running']) {
@@ -114,10 +134,36 @@ final class WorkerProcess
                 if (!feof($pipes[1]) || !feof($pipes[2])) {
                     continue;
                 }
+                self::assertBudget($group, $limits, $output, $deadline, $cancel, hrtime(true), true, true);
                 return $exit;
             }
-            usleep(10000);
+            self::waitReadable($pipes, $deadline, $exit !== null);
         }
+    }
+
+    /** @param array<int, resource> $pipes */
+    private static function waitReadable(array $pipes, int $deadline, bool $exited): void
+    {
+        $remainingUs = (int) (($deadline - hrtime(true)) / 1000);
+        if ($remainingUs <= 0) {
+            return;
+        }
+        $waitUs = min($exited ? self::EXIT_WAIT_TIMEOUT_US : self::SELECT_TIMEOUT_US, $remainingUs);
+        $read = [];
+        foreach ($pipes as $pipe) {
+            if (!feof($pipe)) {
+                $read[] = $pipe;
+            }
+        }
+        if ($read === []) {
+            usleep($waitUs);
+            return;
+        }
+        $write = null;
+        $except = null;
+        $seconds = intdiv($waitUs, 1_000_000);
+        $microseconds = $waitUs % 1_000_000;
+        @stream_select($read, $write, $except, $seconds, $microseconds);
     }
 
     private static function assertBudget(
@@ -126,19 +172,24 @@ final class WorkerProcess
         string $output,
         int $deadline,
         ?\Closure $cancel,
+        int $now,
+        bool $checkCancel,
+        bool $checkInventory,
     ): void {
-        if ($cancel !== null && $cancel()) {
+        if ($checkCancel && $cancel !== null && $cancel()) {
             throw new DomainFailure(Outcome::Denied, 'cancelled');
         }
         if ($group->value('memory.events', 'oom_kill') > 0) {
             throw new DomainFailure(Outcome::Unavailable, 'worker_oom');
         }
-        if (hrtime(true) >= $deadline || $group->value('cpu.stat', 'usage_usec') > $limits->cpuSeconds * 1_000_000) {
+        if ($now >= $deadline || $group->value('cpu.stat', 'usage_usec') > $limits->cpuSeconds * 1_000_000) {
             throw new DomainFailure(Outcome::Unavailable, 'worker_timeout');
         }
-        $files = WorkerFiles::inventory($output, $limits->maxOutputBytes);
-        if (count($files) > $limits->maxAssets + 2) {
-            throw new DomainFailure(Outcome::Incompatible, 'output_limit');
+        if ($checkInventory) {
+            $files = WorkerFiles::inventory($output, $limits->maxOutputBytes);
+            if (count($files) > $limits->maxAssets + 2) {
+                throw new DomainFailure(Outcome::Incompatible, 'output_limit');
+            }
         }
     }
 }

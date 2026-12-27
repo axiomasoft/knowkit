@@ -76,6 +76,11 @@ final readonly class ManifestCandidate
         }
         return 0;
     }
+    public function chunkCount(): int
+    {
+        return count($this->chunkRefs);
+    }
+
     /** Backend identities must match every immutable coordinate; text is never accepted here. */
     public function assertCandidate(D\ChunkRef $ref): void
     {

@@ -17,7 +17,7 @@ final readonly class Response
         public array $headers,
     ) {}
 
-    public static function reply(Reply $reply, Route $route, D\Ulid $requestId): self
+    public static function reply(Reply $reply, Route $route, D\Ulid $requestId, int $retryAfterSeconds = 60): self
     {
         $result = $reply->result;
         $status = match ($result->outcome) {
@@ -39,9 +39,11 @@ final readonly class Response
             status: $status,
             envelope: Envelope::result(result: $result, data: $reply->data())->envelope,
             requestId: $requestId,
+            retryAfterSeconds: $retryAfterSeconds,
         );
     }
 
+    /** @param D\Result<object> $result */
     private static function deniedStatus(D\Result $result, Route $route): int
     {
         if ($result->errorCode === 'unauthenticated') {
@@ -56,23 +58,24 @@ final readonly class Response
         return 403;
     }
 
-    public static function error(int $status, string $code, D\Ulid $requestId): self
+    public static function error(int $status, string $code, D\Ulid $requestId, int $retryAfterSeconds = 60): self
     {
         return self::make(
             status: $status,
             envelope: Envelope::error(code: $code, exit: 70)->envelope,
             requestId: $requestId,
+            retryAfterSeconds: $retryAfterSeconds,
         );
     }
 
-    private static function make(int $status, JsonObject $envelope, D\Ulid $requestId): self
+    private static function make(int $status, JsonObject $envelope, D\Ulid $requestId, int $retryAfterSeconds = 60): self
     {
         return new self(
             status: $status,
             body: (new Envelope(envelope: $envelope, exit: 0))->json(),
             headers: ['Content-Type' => 'application/json', 'Request-ID' => $requestId->value,
                 'KnowKit-Schema-Version' => '1.0',
-                ...($status === 429 ? ['Retry-After' => '60'] : []),
+                ...($status === 429 ? ['Retry-After' => (string) $retryAfterSeconds] : []),
                 'Cache-Control' => 'no-store', 'X-Content-Type-Options' => 'nosniff'],
         );
     }

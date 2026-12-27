@@ -19,13 +19,16 @@ final class MigrationTest extends TestCase
     {
         CatalogFixture::run(function (CatalogFixture $c): void {
             $before = $c->db->execute('SELECT id,checksum FROM schema_migrations ORDER BY id')->fetchAll(\PDO::FETCH_KEY_PAIR);
-            self::assertCount(14, $before);
+            self::assertCount(3, $before);
             foreach ($before as $id => $checksum) {
                 self::assertSame(hash_file('sha256', Report::root() . '/packages/core/migrations/postgres/' . $id . '.sql'), $checksum);
             }
             $indexes = $c->db->execute('SELECT indexname FROM pg_indexes WHERE schemaname=?', [$c->db->schema])->fetchAll(\PDO::FETCH_COLUMN);
             self::assertContains('blocks_document_locator', $indexes);
             self::assertContains('index_memberships_source_locator', $indexes);
+            self::assertContains('idx_lifecycle_events_tenant_source', $indexes);
+            self::assertContains('idx_usage_refs_tenant_node', $indexes);
+            self::assertContains('idx_dependency_nodes_tenant_source', $indexes);
             $role = $c->db->execute('SELECT current_user')->fetchColumn();
             $c->db->pdo->exec('RESET ROLE');
             try {

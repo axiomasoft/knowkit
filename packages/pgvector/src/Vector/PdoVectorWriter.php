@@ -17,6 +17,8 @@ use KnowKit\Port\IdGenerator;
 /** Caller owns the catalog transaction and tenant update guard. All provider I/O is already complete. */
 final readonly class PdoVectorWriter
 {
+    private const WRITE_BATCH_SIZE = 256;
+
     public function __construct(
         private Connection $db,
         private PdoCatalogTransaction $tx,
@@ -44,9 +46,7 @@ final readonly class PdoVectorWriter
         $payloads = $this->documents->forSet($set, $space);
         (new ResourceInventory($this->db))->assertExact($view->candidate);
         $this->stageSpace($view, $space);
-        foreach ($set->chunks as $chunk) {
-            $this->write($view, $chunk, $payloads[$chunk->ref->chunkId->value], $space);
-        }
+        $this->writeBatch($view, $set->chunks, $payloads, $space);
         $this->db->execute('UPDATE ' . $this->db->table('index_generations') . ' g SET chunk_count=(SELECT count(*) FROM '
             . $this->db->table('index_memberships') . ' i WHERE i.tenant_id=g.tenant_id AND i.generation_id=g.id)
             WHERE g.tenant_id=? AND g.id=?', [$view->tenant->value, $view->generation->value]);
@@ -65,53 +65,147 @@ final readonly class PdoVectorWriter
         $this->backend->assertSpaceReceipt($view);
     }
 
-    private function write(ManifestView $view, D\Chunk $chunk, VectorPayload $payload, D\EmbeddingSpace $space): void
+    /**
+     * @param list<D\Chunk> $chunks
+     * @param array<string, VectorPayload> $payloads
+     */
+    private function writeBatch(ManifestView $view, array $chunks, array $payloads, D\EmbeddingSpace $space): void
     {
-        $ref = $chunk->ref;
-        $keys = [$view->tenant->value, $view->generation->value, $ref->chunkId->value];
-        $identity = [$ref->chunkDigest->value, $ref->revisionRef->sourceRef->sourceVersionId->value,
-            $ref->revisionRef->documentRevisionId->value, $ref->chunkSetId->value];
-        $members = $this->db->table('index_memberships');
-        $insertedMember = $this->db->execute("INSERT INTO $members (id,tenant_id,generation_id,chunk_id,chunk_digest,source_version_id,revision_id,chunk_set_id)
-            VALUES (?,?,?,?,?,?,?,?) ON CONFLICT (tenant_id,generation_id,chunk_id) DO NOTHING",
-            [$this->ids->next()->value, ...$keys, ...$identity]);
-        if ($insertedMember->rowCount() !== 1) {
-            $match = $this->db->row("SELECT id FROM $members WHERE tenant_id=? AND generation_id=? AND chunk_id=?
-                AND chunk_digest=? AND source_version_id=? AND revision_id=? AND chunk_set_id=?", [...$keys, ...$identity]);
-            if ($match === null) {
-                self::conflict();
-            }
+        if ($chunks === []) {
+            return;
         }
         $format = VectorStorageFormat::fromString($space->storageFormat);
-        $vectors = $format->table($this->db);
-        if ($format === VectorStorageFormat::Halfvec) {
-            $inserted = $this->db->execute("INSERT INTO $vectors (tenant_id,generation_id,chunk_id,space_digest,vector_digest,embedding)
-                VALUES (?,?,?,?,?,CAST(? AS public.halfvec)) ON CONFLICT (tenant_id,generation_id,chunk_id) DO NOTHING",
-                [...$keys, $view->fingerprint->value, $payload->digest, $payload->literal]);
-            if ($inserted->rowCount() !== 1 && $this->db->row("SELECT vector_digest FROM $vectors WHERE tenant_id=? AND generation_id=? AND chunk_id=?
-                AND space_digest=? AND vector_digest=? AND embedding OPERATOR(public.=) CAST(? AS public.halfvec)",
-                [...$keys, $view->fingerprint->value, $payload->digest, $payload->literal]) === null) {
-                self::conflict();
+        $membersTable = $this->db->table('index_memberships');
+        $vectorsTable = $format->table($this->db);
+        $tenantId = $view->tenant->value;
+        $generationId = $view->generation->value;
+        $spaceDigest = $view->fingerprint->value;
+
+        foreach (array_chunk($chunks, self::WRITE_BATCH_SIZE) as $batch) {
+            $memberRows = [];
+            $vectorRows = [];
+            foreach ($batch as $chunk) {
+                $ref = $chunk->ref;
+                $chunkId = $ref->chunkId->value;
+                $payload = $payloads[$chunkId];
+                $memberRows[] = [
+                    'id' => $this->ids->next()->value,
+                    'chunk_id' => $chunkId,
+                    'chunk_digest' => $ref->chunkDigest->value,
+                    'source_version_id' => $ref->revisionRef->sourceRef->sourceVersionId->value,
+                    'revision_id' => $ref->revisionRef->documentRevisionId->value,
+                    'chunk_set_id' => $ref->chunkSetId->value,
+                ];
+                if ($format === VectorStorageFormat::BinaryQuantized) {
+                    $vectorRows[] = [
+                        'chunk_id' => $chunkId,
+                        'vector_digest' => $payload->digest,
+                        'bits' => VectorStorageFormat::bitString($payload->values),
+                        'literal' => $payload->literal,
+                    ];
+                } else {
+                    $vectorRows[] = [
+                        'chunk_id' => $chunkId,
+                        'vector_digest' => $payload->digest,
+                        'literal' => $payload->literal,
+                    ];
+                }
             }
-        } elseif ($format === VectorStorageFormat::BinaryQuantized) {
-            $bits = VectorStorageFormat::bitString($payload->values);
-            $inserted = $this->db->execute("INSERT INTO $vectors (tenant_id,generation_id,chunk_id,space_digest,vector_digest,quantized,rescore_halfvec)
-                VALUES (?,?,?,?,?,CAST(? AS bit varying),CAST(? AS public.halfvec)) ON CONFLICT (tenant_id,generation_id,chunk_id) DO NOTHING",
-                [...$keys, $view->fingerprint->value, $payload->digest, $bits, $payload->literal]);
-            if ($inserted->rowCount() !== 1 && $this->db->row("SELECT vector_digest FROM $vectors WHERE tenant_id=? AND generation_id=? AND chunk_id=?
-                AND space_digest=? AND vector_digest=? AND quantized = CAST(? AS bit varying)
-                AND rescore_halfvec OPERATOR(public.=) CAST(? AS public.halfvec)",
-                [...$keys, $view->fingerprint->value, $payload->digest, $bits, $payload->literal]) === null) {
-                self::conflict();
+
+            $memberJson = json_encode($memberRows, JSON_THROW_ON_ERROR);
+            $insertedMembers = $this->db->execute(
+                "INSERT INTO $membersTable (id,tenant_id,generation_id,chunk_id,chunk_digest,source_version_id,revision_id,chunk_set_id)
+                 SELECT r.id,?,?,r.chunk_id,r.chunk_digest,r.source_version_id,r.revision_id,r.chunk_set_id
+                 FROM jsonb_to_recordset(?::jsonb) AS r(
+                     id text, chunk_id text, chunk_digest text, source_version_id text, revision_id text, chunk_set_id text
+                 )
+                 ON CONFLICT (tenant_id,generation_id,chunk_id) DO NOTHING
+                 RETURNING chunk_id",
+                [$tenantId, $generationId, $memberJson],
+            )->fetchAll(\PDO::FETCH_COLUMN);
+            if (count($insertedMembers) < count($memberRows)) {
+                $matched = (int) $this->db->execute(
+                    "SELECT count(*) FROM $membersTable m
+                     JOIN jsonb_to_recordset(?::jsonb) AS r(
+                         id text, chunk_id text, chunk_digest text, source_version_id text, revision_id text, chunk_set_id text
+                     ) ON m.tenant_id=? AND m.generation_id=? AND m.chunk_id=r.chunk_id
+                         AND m.chunk_digest=r.chunk_digest AND m.source_version_id=r.source_version_id
+                         AND m.revision_id=r.revision_id AND m.chunk_set_id=r.chunk_set_id",
+                    [$memberJson, $tenantId, $generationId],
+                )->fetchColumn();
+                if ($matched !== count($memberRows)) {
+                    self::conflict();
+                }
             }
-        } else {
-            $inserted = $this->db->execute("INSERT INTO $vectors (tenant_id,generation_id,chunk_id,space_digest,vector_digest,embedding)
-                VALUES (?,?,?,?,?,CAST(? AS public.vector)) ON CONFLICT (tenant_id,generation_id,chunk_id) DO NOTHING",
-                [...$keys, $view->fingerprint->value, $payload->digest, $payload->literal]);
-            if ($inserted->rowCount() !== 1 && $this->db->row("SELECT vector_digest FROM $vectors WHERE tenant_id=? AND generation_id=? AND chunk_id=?
-                AND space_digest=? AND vector_digest=? AND embedding OPERATOR(public.=) CAST(? AS public.vector)",
-                [...$keys, $view->fingerprint->value, $payload->digest, $payload->literal]) === null) {
-                self::conflict();
+
+            $vectorJson = json_encode($vectorRows, JSON_THROW_ON_ERROR);
+            if ($format === VectorStorageFormat::Halfvec) {
+                $inserted = $this->db->execute(
+                    "INSERT INTO $vectorsTable (tenant_id,generation_id,chunk_id,space_digest,vector_digest,embedding)
+                     SELECT ?,?,r.chunk_id,?,r.vector_digest,CAST(r.literal AS public.halfvec)
+                     FROM jsonb_to_recordset(?::jsonb) AS r(chunk_id text, vector_digest text, literal text)
+                     ON CONFLICT (tenant_id,generation_id,chunk_id) DO NOTHING
+                     RETURNING chunk_id",
+                    [$tenantId, $generationId, $spaceDigest, $vectorJson],
+                )->fetchAll(\PDO::FETCH_COLUMN);
+                if (count($inserted) < count($vectorRows)) {
+                    $matched = (int) $this->db->execute(
+                        "SELECT count(*) FROM $vectorsTable v
+                         JOIN jsonb_to_recordset(?::jsonb) AS r(chunk_id text, vector_digest text, literal text)
+                           ON v.tenant_id=? AND v.generation_id=? AND v.chunk_id=r.chunk_id
+                              AND v.space_digest=? AND v.vector_digest=r.vector_digest
+                              AND v.embedding OPERATOR(public.=) CAST(r.literal AS public.halfvec)",
+                        [$vectorJson, $tenantId, $generationId, $spaceDigest],
+                    )->fetchColumn();
+                    if ($matched !== count($vectorRows)) {
+                        self::conflict();
+                    }
+                }
+            } elseif ($format === VectorStorageFormat::BinaryQuantized) {
+                $inserted = $this->db->execute(
+                    "INSERT INTO $vectorsTable (tenant_id,generation_id,chunk_id,space_digest,vector_digest,quantized,rescore_halfvec)
+                     SELECT ?,?,r.chunk_id,?,r.vector_digest,CAST(r.bits AS bit varying),CAST(r.literal AS public.halfvec)
+                     FROM jsonb_to_recordset(?::jsonb) AS r(chunk_id text, vector_digest text, bits text, literal text)
+                     ON CONFLICT (tenant_id,generation_id,chunk_id) DO NOTHING
+                     RETURNING chunk_id",
+                    [$tenantId, $generationId, $spaceDigest, $vectorJson],
+                )->fetchAll(\PDO::FETCH_COLUMN);
+                if (count($inserted) < count($vectorRows)) {
+                    $matched = (int) $this->db->execute(
+                        "SELECT count(*) FROM $vectorsTable v
+                         JOIN jsonb_to_recordset(?::jsonb) AS r(chunk_id text, vector_digest text, bits text, literal text)
+                           ON v.tenant_id=? AND v.generation_id=? AND v.chunk_id=r.chunk_id
+                              AND v.space_digest=? AND v.vector_digest=r.vector_digest
+                              AND v.quantized = CAST(r.bits AS bit varying)
+                              AND v.rescore_halfvec OPERATOR(public.=) CAST(r.literal AS public.halfvec)",
+                        [$vectorJson, $tenantId, $generationId, $spaceDigest],
+                    )->fetchColumn();
+                    if ($matched !== count($vectorRows)) {
+                        self::conflict();
+                    }
+                }
+            } else {
+                $inserted = $this->db->execute(
+                    "INSERT INTO $vectorsTable (tenant_id,generation_id,chunk_id,space_digest,vector_digest,embedding)
+                     SELECT ?,?,r.chunk_id,?,r.vector_digest,CAST(r.literal AS public.vector)
+                     FROM jsonb_to_recordset(?::jsonb) AS r(chunk_id text, vector_digest text, literal text)
+                     ON CONFLICT (tenant_id,generation_id,chunk_id) DO NOTHING
+                     RETURNING chunk_id",
+                    [$tenantId, $generationId, $spaceDigest, $vectorJson],
+                )->fetchAll(\PDO::FETCH_COLUMN);
+                if (count($inserted) < count($vectorRows)) {
+                    $matched = (int) $this->db->execute(
+                        "SELECT count(*) FROM $vectorsTable v
+                         JOIN jsonb_to_recordset(?::jsonb) AS r(chunk_id text, vector_digest text, literal text)
+                           ON v.tenant_id=? AND v.generation_id=? AND v.chunk_id=r.chunk_id
+                              AND v.space_digest=? AND v.vector_digest=r.vector_digest
+                              AND v.embedding OPERATOR(public.=) CAST(r.literal AS public.vector)",
+                        [$vectorJson, $tenantId, $generationId, $spaceDigest],
+                    )->fetchColumn();
+                    if ($matched !== count($vectorRows)) {
+                        self::conflict();
+                    }
+                }
             }
         }
     }

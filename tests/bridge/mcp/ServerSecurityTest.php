@@ -5,6 +5,7 @@ namespace KnowKit\Tests\Bridge\Mcp;
 
 use KnowKit\Application\Access\DenyAll;
 use KnowKit\Application\Access\ReceiptFactory;
+use KnowKit\Application\Access\ScopedAllowPolicy;
 use KnowKit\Bridge\Mcp\Server\AuthenticatedMcpContext;
 use KnowKit\Bridge\Mcp\Server\CanonicalToolRegistry;
 use KnowKit\Bridge\Mcp\Server\DirectivePromptHandler;
@@ -14,6 +15,7 @@ use KnowKit\Bridge\Mcp\Server\ResourceTemplateHandler;
 use KnowKit\Bridge\Mcp\Server\StatelessMcpServer;
 use KnowKit\Conformance\SchemaLoader;
 use KnowKit\Domain\ActorId;
+use KnowKit\Domain\Contract\HashDomain;
 use KnowKit\Domain\Contract\JsonObject;
 use KnowKit\Domain\Decimal;
 use KnowKit\Domain\DecisionReceipt;
@@ -180,14 +182,9 @@ final class ServerSecurityTest extends TestCase
     public function testDenyAllPolicyReceiptsRejectAllToolsAndResourceRead(): void
     {
         $validator = SchemaLoader::load(dirname(__DIR__, 3) . '/schemas');
-        $clock = new class() implements Clock {
-            public function now(): UtcInstant
-            {
-                return new UtcInstant('2026-11-27T12:00:00Z');
-            }
-        };
+        $clock = $this->fixedClock('2026-11-27T12:00:00Z');
         $denyAll = new DenyAll(new ReceiptFactory($validator, $clock));
-        $server = $this->createServer(DisclosureMode::VerbatimAllowed, policy: $denyAll);
+        $server = $this->createServer(DisclosureMode::VerbatimAllowed, policy: $denyAll, clock: $clock);
         $this->assertAllCallsDenied($server);
     }
 
@@ -240,6 +237,12 @@ final class ServerSecurityTest extends TestCase
                     'arguments' => ['query' => 'salaries'],
                 ],
             ],
+            'resources/list' => [
+                'jsonrpc' => '2.0',
+                'id' => 'deny-resource-list',
+                'method' => 'resources/list',
+                'params' => [],
+            ],
             'resources/read' => [
                 'jsonrpc' => '2.0',
                 'id' => 'deny-resource-read',
@@ -247,6 +250,18 @@ final class ServerSecurityTest extends TestCase
                 'params' => [
                     'uri' => 'knowkit://support_faq/' . self::KB_ID . '/outline/' . self::REVISION_ID,
                 ],
+            ],
+            'prompts/list' => [
+                'jsonrpc' => '2.0',
+                'id' => 'deny-prompts-list',
+                'method' => 'prompts/list',
+                'params' => [],
+            ],
+            'prompts/get' => [
+                'jsonrpc' => '2.0',
+                'id' => 'deny-prompts-get',
+                'method' => 'prompts/get',
+                'params' => ['name' => 'knowkit.directive.' . self::DIRECTIVE_ID . '.v1'],
             ],
         ];
 
@@ -260,7 +275,9 @@ final class ServerSecurityTest extends TestCase
 
     public function testRejectsCrossInstanceResourceReadAndCrossTenantPrompt(): void
     {
-        $server = $this->createServer(DisclosureMode::VerbatimAllowed);
+        $clock = $this->fixedClock('2026-11-27T12:00:00Z');
+        $policy = $this->allowPolicy(DisclosureMode::VerbatimAllowed, $clock);
+        $server = $this->createServer(DisclosureMode::VerbatimAllowed, policy: $policy, clock: $clock);
         $headers = ['authorization' => 'Bearer valid'];
 
         $crossInstance = $server->handle([
@@ -284,10 +301,210 @@ final class ServerSecurityTest extends TestCase
         self::assertSame('prompt_not_found', $crossTenantPrompt['error']['message']);
     }
 
+    public function testStaleOrExpiredQueryGrantAndReceiptFailClosedInMcpHandlers(): void
+    {
+        $issueClock = $this->fixedClock('2026-11-27T12:00:00Z');
+        $staleClock = $this->fixedClock('2026-11-27T12:00:10Z');
+        $expiredClock = $this->fixedClock('2026-11-27T12:10:00Z');
+        $allowAtIssue = $this->allowPolicy(DisclosureMode::VerbatimAllowed, $issueClock);
+        $headers = ['authorization' => 'Bearer valid'];
+
+        // Stale receipt (> 5s after checkedAt) rejects search, resources/list, and prompts/list.
+        $staleServer = $this->createServer(DisclosureMode::VerbatimAllowed, policy: $allowAtIssue, clock: $staleClock);
+        foreach ([
+            ['method' => 'tools/call', 'params' => ['name' => 'knowkit.search_layered', 'arguments' => ['query' => 'refunds']]],
+            ['method' => 'resources/list', 'params' => []],
+            ['method' => 'prompts/list', 'params' => []],
+        ] as $call) {
+            $resp = $staleServer->handle(['jsonrpc' => '2.0', 'id' => 'stale', ...$call], $headers);
+            self::assertSame(-32003, $resp['error']['code']);
+            self::assertSame('POLICY_CHANGED', $resp['error']['message']);
+        }
+
+        // Stale grantEpoch and expired QueryGrant (even with fresh receipt) fail closed in knowkit.search_layered.
+        $validator = SchemaLoader::load(dirname(__DIR__, 3) . '/schemas');
+        foreach ([
+            ['grantEpoch' => '999', 'expiresAt' => '2026-11-27T12:05:00Z'],
+            ['grantEpoch' => '1', 'expiresAt' => '2026-11-27T11:59:59Z'],
+        ] as $badGrantSpec) {
+            $badGrantPolicy = new class($allowAtIssue, $validator, $badGrantSpec['grantEpoch'], $badGrantSpec['expiresAt']) implements AccessPolicy {
+                public function __construct(
+                    private readonly AccessPolicy $inner,
+                    private readonly \KnowKit\Domain\Contract\ContractValidator $validator,
+                    private readonly string $grantEpoch,
+                    private readonly string $expiresAt,
+                ) {}
+
+                public function authorizeQuery(Scope $scope): QueryGrant
+                {
+                    return new QueryGrant(new JsonObject([
+                        'allowedCollectionIds' => [],
+                        'allowedSourceVersionIds' => [],
+                        'grantEpoch' => $this->grantEpoch,
+                        'policyBindingDigest' => str_repeat('a', 64),
+                        'expiresAt' => $this->expiresAt,
+                    ]), $this->validator);
+                }
+
+                public function decide(Scope $scope, ResourceRef $resource, Operation $operation): DecisionReceipt
+                {
+                    return $this->inner->decide($scope, $resource, $operation);
+                }
+            };
+            $badGrantServer = $this->createServer(DisclosureMode::VerbatimAllowed, policy: $badGrantPolicy, clock: $issueClock);
+            $resp = $badGrantServer->handle([
+                'jsonrpc' => '2.0',
+                'id' => 'grant-check',
+                'method' => 'tools/call',
+                'params' => ['name' => 'knowkit.search_layered', 'arguments' => ['query' => 'refunds']],
+            ], $headers);
+            self::assertSame(-32003, $resp['error']['code']);
+            self::assertSame('POLICY_CHANGED', $resp['error']['message']);
+        }
+
+        // Expired clock also fails closed with POLICY_CHANGED.
+        $expiredServer = $this->createServer(DisclosureMode::VerbatimAllowed, policy: $allowAtIssue, clock: $expiredClock);
+        $expiredResp = $expiredServer->handle([
+            'jsonrpc' => '2.0',
+            'id' => 'expired',
+            'method' => 'tools/call',
+            'params' => ['name' => 'knowkit.search_layered', 'arguments' => ['query' => 'refunds']],
+        ], $headers);
+        self::assertSame(-32003, $expiredResp['error']['code']);
+        self::assertSame('POLICY_CHANGED', $expiredResp['error']['message']);
+    }
+
+    public function testCitationResourceRejectsInvalidIdsAndAuthorizesSpecificCitation(): void
+    {
+        $clock = $this->fixedClock('2026-11-27T12:00:00Z');
+        $inner = $this->allowPolicy(DisclosureMode::VerbatimAllowed, $clock);
+        $seen = [];
+        $recordingPolicy = new class($inner, $seen) implements AccessPolicy {
+            /** @param list<ResourceRef> $seen */
+            public function __construct(
+                private readonly AccessPolicy $inner,
+                public array &$seen,
+            ) {}
+
+            public function authorizeQuery(Scope $scope): QueryGrant
+            {
+                return $this->inner->authorizeQuery($scope);
+            }
+
+            public function decide(Scope $scope, ResourceRef $resource, Operation $operation): DecisionReceipt
+            {
+                $this->seen[] = $resource;
+
+                return $this->inner->decide($scope, $resource, $operation);
+            }
+        };
+
+        $server = $this->createServer(DisclosureMode::VerbatimAllowed, policy: $recordingPolicy, clock: $clock);
+        $headers = ['authorization' => 'Bearer valid'];
+
+        foreach ([
+            'knowkit://support_faq/' . self::KB_ID . '/citation/../secret',
+            'knowkit://support_faq/' . self::KB_ID . '/citation/not-a-ulid',
+            'knowkit://support_faq/' . self::KB_ID . "/citation/bad\nid",
+        ] as $badUri) {
+            $resp = $server->handle([
+                'jsonrpc' => '2.0',
+                'id' => 'bad-cit',
+                'method' => 'resources/read',
+                'params' => ['uri' => $badUri],
+            ], $headers);
+            self::assertSame(-32602, $resp['error']['code'], $badUri);
+            self::assertSame('invalid_resource_uri', $resp['error']['message'], $badUri);
+        }
+        self::assertSame([], $seen);
+
+        $okResp = $server->handle([
+            'jsonrpc' => '2.0',
+            'id' => 'ok-cit',
+            'method' => 'resources/read',
+            'params' => ['uri' => 'knowkit://support_faq/' . self::KB_ID . '/citation/' . self::CITATION_ID],
+        ], $headers);
+        self::assertArrayHasKey('result', $okResp);
+        self::assertCount(1, $seen);
+        self::assertSame('resource', $seen[0]->kind);
+        self::assertSame(self::CITATION_ID, $seen[0]->id->value);
+    }
+
+    public function testUncaughtBackendThrowableReturnsSanitizedInternalError(): void
+    {
+        $clock = $this->fixedClock('2026-11-27T12:00:00Z');
+        $policy = $this->allowPolicy(DisclosureMode::VerbatimAllowed, $clock);
+        $throwingBackend = new class() implements McpBackend {
+            public function navigateOutline(AuthenticatedMcpContext $context, string $revisionId, int $maxDepth, int $limit): array
+            {
+                throw new \RuntimeException('DB_PASSWORD=super_secret_leak_value');
+            }
+
+            public function searchLayered(AuthenticatedMcpContext $context, string $query, ?string $stackId, int $topK): array
+            {
+                throw new \RuntimeException('DB_PASSWORD=super_secret_leak_value');
+            }
+
+            public function discloseEvidence(AuthenticatedMcpContext $context, string $selectionToken, ResolutionTier $tier, int $maxFragments): array { return []; }
+            public function readUnits(AuthenticatedMcpContext $context, string $revisionId, array $unitIds): array { return []; }
+            public function verifyGrounding(AuthenticatedMcpContext $context, string $selectionToken, string $responseText, array $citations): array { return []; }
+            public function listResources(AuthenticatedMcpContext $context): array { return []; }
+            public function readOutlineResource(AuthenticatedMcpContext $context, string $kb, string $revision): array { return []; }
+            public function readDigestResource(AuthenticatedMcpContext $context, string $kb, string $artifactId): array { return []; }
+            public function readCitationResource(AuthenticatedMcpContext $context, string $kb, string $citationId): array { return []; }
+        };
+
+        $server = $this->createServer(DisclosureMode::VerbatimAllowed, policy: $policy, clock: $clock, backend: $throwingBackend);
+        $headers = ['authorization' => 'Bearer valid'];
+        $req = [
+            'jsonrpc' => '2.0',
+            'id' => 'boom-1',
+            'method' => 'tools/call',
+            'params' => ['name' => 'knowkit.search_layered', 'arguments' => ['query' => 'refunds']],
+        ];
+
+        $resp = $server->handle($req, $headers);
+        self::assertSame(-32603, $resp['error']['code']);
+        self::assertSame('internal_error', $resp['error']['message']);
+        self::assertSame(['knowkitCode' => 'internal_error'], $resp['error']['data']);
+        self::assertStringNotContainsString('super_secret_leak_value', json_encode($resp, JSON_THROW_ON_ERROR));
+
+        $raw = $server->handleJson(json_encode($req, JSON_THROW_ON_ERROR), $headers);
+        self::assertStringContainsString('"internal_error"', $raw);
+        self::assertStringNotContainsString('super_secret_leak_value', $raw);
+    }
+
+    private function fixedClock(string $iso): Clock
+    {
+        return new class($iso) implements Clock {
+            public function __construct(private readonly string $iso) {}
+
+            public function now(): UtcInstant
+            {
+                return new UtcInstant($this->iso);
+            }
+        };
+    }
+
+    private function allowPolicy(DisclosureMode $mode, Clock $clock): AccessPolicy
+    {
+        return new ScopedAllowPolicy(
+            InstanceId::fromString('support_faq'),
+            new TenantId(self::TENANT_ID),
+            new Ulid(self::KB_ID),
+            new Sha256(str_repeat('a', 64)),
+            $clock,
+            SchemaLoader::load(dirname(__DIR__, 3) . '/schemas'),
+            $mode,
+        );
+    }
+
     private function createServer(
         DisclosureMode $mode,
         bool $failAuth = false,
         ?AccessPolicy $policy = null,
+        ?Clock $clock = null,
+        ?McpBackend $backend = null,
     ): StatelessMcpServer {
         $scope = new Scope(
             new TenantId(self::TENANT_ID),
@@ -334,13 +551,13 @@ final class ServerSecurityTest extends TestCase
             approvalDigest: new Sha256(str_repeat('b', 64)),
         );
 
-        $backend = $this->dummyBackend();
+        $backend ??= $this->dummyBackend();
 
         return new StatelessMcpServer(
             $auth,
-            CanonicalToolRegistry::withDefaultTools($backend, $policy),
-            new ResourceTemplateHandler($backend, $policy),
-            new DirectivePromptHandler([$foreignDirective]),
+            CanonicalToolRegistry::withDefaultTools($backend, $policy, $clock),
+            new ResourceTemplateHandler($backend, $policy, $clock),
+            new DirectivePromptHandler([$foreignDirective], $policy, $clock),
         );
     }
 

@@ -5,7 +5,8 @@ declare(strict_types=1);
 namespace KnowKit\Adapter\Postgres\Graph;
 
 use KnowKit\Adapter\Postgres\Catalog\{Connection, PdoCatalogTransaction};
-use KnowKit\Domain\{ChunkId, ConceptEdge, LockMode, TenantId, Ulid, ValueGuard};
+use KnowKit\Adapter\Postgres\Support\TenantTxRunner;
+use KnowKit\Domain\{ChunkId, ConceptEdge, TenantId, Ulid, ValueGuard};
 use KnowKit\Port\ConceptEdgeIndex;
 
 /** PostgreSQL 17 adapter for snapshot-scoped concept_edges. */
@@ -31,29 +32,30 @@ final readonly class PdoConceptEdgeIndex implements ConceptEdgeIndex
         }
 
         $tenant = $tenantId instanceof TenantId ? $tenantId : new TenantId($tenantId->value);
-        $this->tx->run(function () use ($tenant, $kbId, $snapshotId, $edges): void {
-            $this->tx->lockTenant($tenant, LockMode::Update);
-            $table = $this->db->table('concept_edges');
+        (new TenantTxRunner($this->tx, $tenant))->write(function () use ($tenant, $kbId, $snapshotId, $edges): void {
+            $sql = 'INSERT INTO ' . $this->db->table('concept_edges')
+                . ' (tenant_id, kb_id, snapshot_id, from_chunk_id, to_chunk_id, relation, weight_bps, origin)'
+                . ' SELECT ?, ?, ?, r.from_chunk_id, r.to_chunk_id, r.relation, r.weight_bps, r.origin'
+                . ' FROM jsonb_to_recordset(?::jsonb) AS r('
+                . 'from_chunk_id text, to_chunk_id text, relation text, weight_bps integer, origin text)'
+                . ' ON CONFLICT (tenant_id, kb_id, snapshot_id, from_chunk_id, relation, to_chunk_id) DO NOTHING';
             foreach (array_chunk($edges, self::INSERT_BATCH) as $batch) {
-                $placeholders = implode(', ', array_fill(0, count($batch), '(?, ?, ?, ?, ?, ?, ?, ?)'));
-                $params = [];
+                $records = [];
                 foreach ($batch as $edge) {
-                    $params[] = $tenant->value;
-                    $params[] = $kbId->value;
-                    $params[] = $snapshotId->value;
-                    $params[] = $edge->fromChunkId->value;
-                    $params[] = $edge->toChunkId->value;
-                    $params[] = $edge->relation;
-                    $params[] = $edge->weightBps;
-                    $params[] = $edge->origin;
+                    $records[] = [
+                        'from_chunk_id' => $edge->fromChunkId->value,
+                        'to_chunk_id' => $edge->toChunkId->value,
+                        'relation' => $edge->relation,
+                        'weight_bps' => $edge->weightBps,
+                        'origin' => $edge->origin,
+                    ];
                 }
-                $this->db->execute(
-                    'INSERT INTO ' . $table .
-                    ' (tenant_id, kb_id, snapshot_id, from_chunk_id, to_chunk_id, relation, weight_bps, origin)' .
-                    ' VALUES ' . $placeholders .
-                    ' ON CONFLICT (tenant_id, kb_id, snapshot_id, from_chunk_id, relation, to_chunk_id) DO NOTHING',
-                    $params,
-                );
+                $this->db->execute($sql, [
+                    $tenant->value,
+                    $kbId->value,
+                    $snapshotId->value,
+                    json_encode($records, JSON_THROW_ON_ERROR),
+                ]);
             }
         });
     }
@@ -80,26 +82,24 @@ final readonly class PdoConceptEdgeIndex implements ConceptEdgeIndex
             return [];
         }
 
-        $fromPlaceholders = implode(', ', array_fill(0, count($fromChunkIds), '?'));
-        $relPlaceholders = implode(', ', array_fill(0, count($allowedRelations), '?'));
         $sql = 'SELECT from_chunk_id, to_chunk_id, relation, weight_bps, origin'
             . ' FROM ' . $this->db->table('concept_edges')
             . ' WHERE tenant_id = ? AND kb_id = ? AND snapshot_id = ?'
-            . ' AND from_chunk_id IN (' . $fromPlaceholders . ')'
-            . ' AND relation IN (' . $relPlaceholders . ')'
+            . ' AND from_chunk_id IN (SELECT value::text FROM jsonb_array_elements_text(?::jsonb))'
+            . ' AND relation IN (SELECT value::text FROM jsonb_array_elements_text(?::jsonb))'
             . ' ORDER BY weight_bps DESC, from_chunk_id ASC, relation ASC, to_chunk_id ASC'
             . ' LIMIT ?';
 
-        $params = [
+        $stmt = $this->db->execute($sql, [
             $tenantId->value,
             $kbId->value,
             $snapshotId->value,
-            ...array_map(static fn (Ulid $id): string => $id->value, $fromChunkIds),
-            ...$allowedRelations,
+            json_encode(array_map(static fn (Ulid $id): string => $id->value, $fromChunkIds), JSON_THROW_ON_ERROR),
+            json_encode($allowedRelations, JSON_THROW_ON_ERROR),
             $limit,
-        ];
-
-        $rows = $this->db->execute($sql, $params)->fetchAll(\PDO::FETCH_ASSOC);
+        ]);
+        $rows = $stmt->fetchAll(\PDO::FETCH_ASSOC);
+        $stmt->closeCursor();
         $result = [];
         foreach ($rows as $row) {
             $result[] = new ConceptEdge(

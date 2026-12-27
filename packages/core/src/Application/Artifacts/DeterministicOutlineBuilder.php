@@ -3,13 +3,15 @@ declare(strict_types=1);
 
 namespace KnowKit\Application\Artifacts;
 
+use KnowKit\Application\Validation\IndexedIrDocument;
 use KnowKit\Domain\{DocumentRevisionRef, IrDocument, LocalId};
 use KnowKit\Domain\Artifacts\{NavigationTreeArtifact, NavigationTreeNode};
 use KnowKit\Domain\Contract\JsonObject;
 
 final readonly class DeterministicOutlineBuilder
 {
-    private const STOPWORDS = [
+    /** @var array<string, true> */
+    public const DEFAULT_STOPWORDS = [
         'the' => true, 'and' => true, 'for' => true, 'that' => true, 'with' => true,
         'this' => true, 'from' => true, 'are' => true, 'was' => true, 'were' => true,
         'have' => true, 'has' => true, 'had' => true, 'not' => true, 'but' => true,
@@ -21,64 +23,48 @@ final readonly class DeterministicOutlineBuilder
         'под' => true, 'над' => true, 'между' => true, 'через' => true, 'после' => true,
     ];
 
+    /** @var array<string, true> */
+    private array $stopwords;
+
+    /** @param list<string>|null $stopwords Optional custom stopwords (null uses built-in EN/RU defaults). */
+    public function __construct(
+        ?array $stopwords = null,
+        private int $maxTitleBytes = 96,
+    ) {
+        if ($maxTitleBytes < 8 || $maxTitleBytes > 512) {
+            throw new \InvalidArgumentException('maxTitleBytes must be between 8 and 512');
+        }
+        if ($stopwords === null) {
+            $this->stopwords = self::DEFAULT_STOPWORDS;
+        } else {
+            $map = [];
+            foreach ($stopwords as $word) {
+                /** @var mixed $word */
+                if (!is_string($word) || trim($word) === '') {
+                    throw new \InvalidArgumentException('Non-empty string stopword required');
+                }
+                $map[mb_strtolower(trim($word), 'UTF-8')] = true;
+            }
+            $this->stopwords = $map;
+        }
+    }
+
     public function build(IrDocument $ir, DocumentRevisionRef $revision): NavigationTreeArtifact
     {
-        $wire = $ir->toWire();
-        $pageTexts = [];
-        $pageLabels = [];
-        $sourceBytes = 0;
+        $index = IndexedIrDocument::fromDocument($ir);
+        $sourceBytes = $index->totalTextBytes();
+        $blocks = $index->orderedBlocks();
 
-        foreach ($wire->get('pages') as $page) {
-            if (!$page instanceof JsonObject) {
-                continue;
-            }
-            $pageId = (string) $page->get('pageId');
-            $text = (string) $page->get('text');
-            $pageTexts[$pageId] = $text;
-            $printed = $page->get('printedLabel');
-            $pageLabels[$pageId] = is_string($printed) && $printed !== ''
-                ? $printed
-                : ('p.' . (string) $page->get('physicalNo'));
-            $sourceBytes += strlen($text);
-        }
-
-        $segmentTexts = [];
-        foreach ($wire->get('segments') as $segment) {
-            if (!$segment instanceof JsonObject) {
-                continue;
-            }
-            $segmentId = (string) $segment->get('segmentId');
-            $text = (string) $segment->get('text');
-            $segmentTexts[$segmentId] = $text;
-            $sourceBytes += strlen($text);
-        }
-
-        /** @var list<JsonObject> $blocks */
-        $blocks = [];
-        foreach ($wire->get('blocks') as $block) {
-            if ($block instanceof JsonObject) {
-                $blocks[] = $block;
-            }
-        }
-        usort($blocks, static function (JsonObject $a, JsonObject $b): int {
-            $cmp = (int) $a->get('order') <=> (int) $b->get('order');
-            return $cmp !== 0 ? $cmp : strcmp((string) $a->get('blockId'), (string) $b->get('blockId'));
-        });
-
-        /** @var array<string, JsonObject> $blockMap */
-        $blockMap = [];
         /** @var array<string, bool> $headingIds */
         $headingIds = [];
         foreach ($blocks as $block) {
-            $id = (string) $block->get('blockId');
-            $blockMap[$id] = $block;
             if ((string) $block->get('kind') === 'heading') {
-                $headingIds[$id] = true;
+                $headingIds[(string) $block->get('blockId')] = true;
             }
         }
 
         if ($headingIds === []) {
-            return $this->buildFallbackOutline($blocks, $pageTexts, $segmentTexts, $pageLabels, $revision, $sourceBytes);
+            return $this->buildFallbackOutline($index, $blocks, $revision, $sourceBytes);
         }
 
         /** @var array<string, array{parentId: ?string, title: string, depth: int, firstUnit: ?string, lastUnit: ?string, formulaCount: int, codeCount: int, tableCount: int, terms: array<string, int>}> $sections */
@@ -90,11 +76,11 @@ final readonly class DeterministicOutlineBuilder
         foreach ($blocks as $block) {
             $blockId = (string) $block->get('blockId');
             $kind = (string) $block->get('kind');
-            $text = $this->extractBlockText($block, $pageTexts, $segmentTexts);
-            [$firstUnit, $lastUnit] = $this->extractUnitEndpoints($block, $pageLabels);
+            $text = trim($index->sliceBlockText($block, ' '));
+            [$firstUnit, $lastUnit] = $this->extractUnitEndpoints($index, $block);
 
             if ($kind === 'heading') {
-                $parentHeadingId = $this->resolveParentHeading($block, $blockMap, $headingIds);
+                $parentHeadingId = $this->resolveParentHeading($block, $index->blocks, $headingIds);
                 $depth = $parentHeadingId !== null && isset($sections[$parentHeadingId])
                     ? min(32, $sections[$parentHeadingId]['depth'] + 1)
                     : 0;
@@ -117,7 +103,7 @@ final readonly class DeterministicOutlineBuilder
                 continue;
             }
 
-            $ownerId = $this->resolveParentHeading($block, $blockMap, $headingIds) ?? $currentHeadingId;
+            $ownerId = $this->resolveParentHeading($block, $index->blocks, $headingIds) ?? $currentHeadingId;
             if ($ownerId === null || !isset($sections[$ownerId])) {
                 continue;
             }
@@ -167,15 +153,10 @@ final readonly class DeterministicOutlineBuilder
 
     /**
      * @param list<JsonObject> $blocks
-     * @param array<string, string> $pageTexts
-     * @param array<string, string> $segmentTexts
-     * @param array<string, string> $pageLabels
      */
     private function buildFallbackOutline(
+        IndexedIrDocument $index,
         array $blocks,
-        array $pageTexts,
-        array $segmentTexts,
-        array $pageLabels,
         DocumentRevisionRef $revision,
         int $sourceBytes,
     ): NavigationTreeArtifact {
@@ -200,12 +181,12 @@ final readonly class DeterministicOutlineBuilder
             } elseif ($kind === 'table') {
                 $tableCount++;
             }
-            [$u1, $u2] = $this->extractUnitEndpoints($block, $pageLabels);
+            [$u1, $u2] = $this->extractUnitEndpoints($index, $block);
             if ($u1 !== null) {
                 $firstUnit ??= $u1;
                 $lastUnit = $u2 ?? $u1;
             }
-            $this->accumulateTerms($terms, $this->extractBlockText($block, $pageTexts, $segmentTexts));
+            $this->accumulateTerms($terms, trim($index->sliceBlockText($block, ' ')));
         }
 
         $unitRange = [];
@@ -232,34 +213,9 @@ final readonly class DeterministicOutlineBuilder
     }
 
     /**
-     * @param array<string, string> $pageTexts
-     * @param array<string, string> $segmentTexts
-     */
-    private function extractBlockText(JsonObject $block, array $pageTexts, array $segmentTexts): string
-    {
-        $parts = [];
-        foreach ($block->get('spans') as $span) {
-            if (!$span instanceof JsonObject) {
-                continue;
-            }
-            $kind = (string) $span->get('kind');
-            $start = (int) $span->get('byteStart');
-            $end = (int) $span->get('byteEnd');
-            $unitText = $kind === 'page'
-                ? ($pageTexts[(string) $span->get('pageId')] ?? '')
-                : ($segmentTexts[(string) $span->get('segmentId')] ?? '');
-            if ($unitText !== '' && $end > $start && $end <= strlen($unitText)) {
-                $parts[] = substr($unitText, $start, $end - $start);
-            }
-        }
-        return trim(implode(' ', $parts));
-    }
-
-    /**
-     * @param array<string, string> $pageLabels
      * @return array{0: ?string, 1: ?string}
      */
-    private function extractUnitEndpoints(JsonObject $block, array $pageLabels): array
+    private function extractUnitEndpoints(IndexedIrDocument $index, JsonObject $block): array
     {
         $first = null;
         $last = null;
@@ -268,7 +224,7 @@ final readonly class DeterministicOutlineBuilder
                 continue;
             }
             $unit = (string) $span->get('kind') === 'page'
-                ? ($pageLabels[(string) $span->get('pageId')] ?? (string) $span->get('pageId'))
+                ? $index->pageLabel((string) $span->get('pageId'))
                 : (string) $span->get('segmentId');
             $first ??= $unit;
             $last = $unit;
@@ -301,10 +257,10 @@ final readonly class DeterministicOutlineBuilder
         if ($normalized === '') {
             return 'Untitled';
         }
-        if (strlen($normalized) <= 96) {
+        if (strlen($normalized) <= $this->maxTitleBytes) {
             return $normalized;
         }
-        $cut = mb_strcut($normalized, 0, 93, 'UTF-8');
+        $cut = mb_strcut($normalized, 0, $this->maxTitleBytes - 3, 'UTF-8');
         return rtrim($cut) . '...';
     }
 
@@ -321,7 +277,7 @@ final readonly class DeterministicOutlineBuilder
             : strtolower($text);
         if (preg_match_all('/\p{L}[\p{L}\p{N}_-]{2,31}/u', $lower, $matches) !== false) {
             foreach ($matches[0] as $term) {
-                if (isset(self::STOPWORDS[$term])) {
+                if (isset($this->stopwords[$term])) {
                     continue;
                 }
                 $counts[$term] = ($counts[$term] ?? 0) + 1;

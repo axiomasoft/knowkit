@@ -8,13 +8,13 @@ use Closure;
 use KnowKit\Adapter\Postgres\Catalog\Connection;
 use KnowKit\Adapter\Postgres\Catalog\PdoCatalogTransaction;
 use KnowKit\Adapter\Postgres\Dependencies\PdoDependencyStore;
+use KnowKit\Adapter\Postgres\Support\{PdoIdempotencyReceipts, PgTime};
 use KnowKit\Adapter\Postgres\Usages\PdoUsages;
 use KnowKit\Domain as D;
 use KnowKit\Domain\Contract\ContractValidator;
 use KnowKit\Domain\Contract\HashDomain;
 use KnowKit\Domain\Contract\Jcs;
 use KnowKit\Domain\Contract\JsonObject;
-use KnowKit\Domain\Contract\StrictJson;
 use KnowKit\Domain\Reading as R;
 use KnowKit\Port\IdGenerator;
 use KnowKit\Port\ReadingStore;
@@ -22,12 +22,6 @@ use KnowKit\Port\ReadingStore;
 /** Reuses bounded disclosure's ordered SQL guards, Usage lineage and confirmed-COMMIT boundary. */
 final readonly class PdoReadingStore implements ReadingStore
 {
-    private const REPLAY_SQL = <<<'SQL'
-        SELECT u.*,i.response_blob FROM %s u LEFT JOIN %s i
-            ON i.tenant_id=u.tenant_id AND i.key='reading:' || u.disclosure_attempt_id::text
-        WHERE u.tenant_id=? AND u.disclosure_attempt_id=?
-        SQL;
-
     private const SOURCE_SQL = <<<'SQL'
         SELECT b.*,v.media_type FROM %s v JOIN %s b
             ON b.tenant_id=v.tenant_id AND b.source_id=v.source_id AND b.id=v.blob_resource_id
@@ -41,6 +35,8 @@ final readonly class PdoReadingStore implements ReadingStore
         ORDER BY a.id LIMIT 2
         SQL;
 
+    private PdoIdempotencyReceipts $receipts;
+
     public function __construct(
         private Connection $db,
         private PdoCatalogTransaction $tx,
@@ -52,6 +48,7 @@ final readonly class PdoReadingStore implements ReadingStore
         if ($db !== $tx->db) {
             throw new \InvalidArgumentException('Shared transaction required');
         }
+        $this->receipts = new PdoIdempotencyReceipts($db);
     }
 
     public function citation(D\Scope $scope, D\Ulid $id): R\CitationRecord
@@ -61,8 +58,10 @@ final readonly class PdoReadingStore implements ReadingStore
 
     public function replay(D\Scope $scope, R\ReadRequest $request): ?D\DisclosureReplay
     {
-        $row = $this->db->row(sprintf(self::REPLAY_SQL, $this->db->table('evidence_usages'),
-            $this->db->table('idempotency_receipts')), [$scope->tenantId->value, $request->attemptId->value]);
+        $row = $this->db->row(
+            'SELECT * FROM ' . $this->db->table('evidence_usages') . ' WHERE tenant_id=? AND disclosure_attempt_id=?',
+            [$scope->tenantId->value, $request->attemptId->value],
+        );
         if ($row === null) {
             return null;
         }
@@ -72,12 +71,20 @@ final readonly class PdoReadingStore implements ReadingStore
                 throw new D\DomainFailure(D\Outcome::Denied, 'scope_mismatch');
             }
         }
-        if ($row['response_blob'] === null || StrictJson::decode($row['response_blob'])->get('requestDigest') !== $request->digest()->value) {
+        $audit = $this->receipts->replayObject(
+            $scope->tenantId,
+            'reading:' . $request->attemptId->value,
+            'citation_read',
+            $request->digest()->value,
+            'attempt_conflict',
+            D\Outcome::Denied,
+        );
+        if ($audit === null || !hash_equals($request->digest()->value, (string) $audit->get('requestDigest'))) {
             throw new D\DomainFailure(D\Outcome::Denied, 'attempt_conflict');
         }
 
         return new D\DisclosureReplay(new D\UsageId($row['id']), $request->attemptId,
-            self::instant($row['prepared_at']), new D\Sha256($row['evidence_digest']));
+            PgTime::instant((string) $row['prepared_at']), new D\Sha256($row['evidence_digest']));
     }
 
     public function plan(D\Scope $scope, R\CitationRecord $record): D\DisclosurePlan
@@ -115,7 +122,7 @@ final readonly class PdoReadingStore implements ReadingStore
         D\DisclosurePlan $plan, R\ReadBody $body, ?R\BlobObject $object, Closure $authorize): D\Result
     {
         return $this->tx->run(
-            /** @return D\Result<R\ReadResponse>|D\Result<D\DisclosureReplay> */
+            /** @return D\Result<R\ReadResponse|D\DisclosureReplay> */
             function () use ($scope, $record, $request, $plan, $body, $object, $authorize): D\Result {
                 $this->tx->lockTenant($scope->tenantId, D\LockMode::Share);
                 $this->tx->lockKb($scope->kbId, D\LockMode::Share);
@@ -149,9 +156,7 @@ final readonly class PdoReadingStore implements ReadingStore
                 $request->requireFresh($finalNow);
                 $deadline->requireFresh($finalNow);
 
-                return $response instanceof D\DisclosureReplay
-                    ? D\Result::success($response)
-                    : D\Result::success($response);
+                return D\Result::success($response);
             }
         );
     }
@@ -169,9 +174,15 @@ final readonly class PdoReadingStore implements ReadingStore
             return $this->replay($scope, $request) ?? throw new D\DomainFailure(D\Outcome::Unknown, 'commit_unknown');
         }
         $this->dependencies->recordUsage($usage);
-        $this->db->execute('INSERT INTO ' . $this->db->table('idempotency_receipts') . ' VALUES (?,?,?,?,?,?::jsonb,?)',
-            [$scope->tenantId->value, $usage->id()->value, 'reading:' . $request->attemptId->value, 'citation_read',
-                $request->digest()->value, Jcs::canonicalize($audit), $now->value]);
+        $this->receipts->accept(
+            $scope->tenantId,
+            $usage->id()->value,
+            'reading:' . $request->attemptId->value,
+            'citation_read',
+            $request->digest()->value,
+            Jcs::canonicalize($audit),
+            $now,
+        );
         $this->event($usage);
 
         return new R\ReadResponse($record->citation, $body, $usage->id(), $now, $request->limits->profile);
@@ -311,11 +322,6 @@ final readonly class PdoReadingStore implements ReadingStore
 
     private function now(): D\UtcInstant
     {
-        return self::instant((string) $this->db->execute('SELECT clock_timestamp()')->fetchColumn());
-    }
-
-    private static function instant(string $value): D\UtcInstant
-    {
-        return new D\UtcInstant((new \DateTimeImmutable($value))->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d\TH:i:s.u\Z'));
+        return PgTime::dbNow($this->db);
     }
 }

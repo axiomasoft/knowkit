@@ -163,6 +163,58 @@ final class LayeredRetrieverTest extends TestCase
         self::assertSame(0, $lexical->calls);
     }
 
+    public function testFailsClosedWhenResolverLeavesDeniedSourceRevisionOrChunkSetInScope(): void
+    {
+        $f = new Fixture();
+        $hitRef = $f->hit('allowed', 1)->ref;
+        $selectors = [
+            'bare_source' => $hitRef->revisionRef->sourceRef->sourceId->value,
+            'prefixed_source' => 'source:' . $hitRef->revisionRef->sourceRef->sourceId->value,
+            'bare_revision' => $hitRef->revisionRef->documentRevisionId->value,
+            'prefixed_revision' => 'revision:' . $hitRef->revisionRef->documentRevisionId->value,
+            'bare_chunkset' => $hitRef->chunkSetId->value,
+            'prefixed_chunk_set' => 'chunk_set:' . $hitRef->chunkSetId->value,
+            'prefixed_chunkset' => 'chunkset:' . $hitRef->chunkSetId->value,
+        ];
+
+        foreach ($selectors as $label => $selector) {
+            $lexical = new class implements LexicalIndex {
+                public int $calls = 0;
+
+                public function index(D\GenerationId $generationId, D\ChunkSet $chunkSet): D\IndexReceipt
+                {
+                    throw new \LogicException('Unused');
+                }
+
+                public function search(D\AuthorizedSearchScope $scope, D\Query $query, int $k): D\CandidateList
+                {
+                    $this->calls++;
+                    return new D\CandidateList($scope, []);
+                }
+            };
+
+            $stack = $this->makeStack(
+                $f->lexical->scope->tenantId,
+                $f->lexical->scope->kbId,
+                $f->lexical->scope->snapshotId,
+                $f->lexical->inventory->manifest->digest,
+                [new D\LocalId($selector)],
+            );
+
+            $retriever = new LayeredRetriever(
+                $lexical,
+                new ReciprocalRankFusion(),
+                static fn (LayerNode $node, array $denySelectors): D\SearchCorpus => $f->lexical,
+            );
+
+            $result = $retriever->search($f->host->context(), $stack, $f->query(new D\SearchProfile()), 16);
+
+            self::assertSame(D\Outcome::Denied, $result->outcome, $label);
+            self::assertSame('scope_mismatch', $result->errorCode, $label);
+            self::assertSame(0, $lexical->calls, $label);
+        }
+    }
+
     /** @param list<D\LocalId> $effectiveDenySelectors */
     private function makeStack(
         D\TenantId $tenantId,

@@ -23,6 +23,30 @@ final class DenySelectorMatcher
     }
 
     /** @param array<string, true> $denyLookup */
+    public static function isMemberDenied(
+        string $sourceId,
+        string $sourceVersionId,
+        string $documentRevisionId,
+        string $chunkSetId,
+        array $denyLookup,
+    ): bool {
+        if ($denyLookup === []) {
+            return false;
+        }
+
+        return isset($denyLookup[$chunkSetId])
+            || isset($denyLookup[$documentRevisionId])
+            || isset($denyLookup[$sourceVersionId])
+            || isset($denyLookup[$sourceId])
+            || isset($denyLookup['source:' . $sourceId])
+            || isset($denyLookup['source_version:' . $sourceVersionId])
+            || isset($denyLookup['version:' . $sourceVersionId])
+            || isset($denyLookup['revision:' . $documentRevisionId])
+            || isset($denyLookup['chunk_set:' . $chunkSetId])
+            || isset($denyLookup['chunkset:' . $chunkSetId]);
+    }
+
+    /** @param array<string, true> $denyLookup */
     public static function isDenied(ChunkRef $ref, array $denyLookup): bool
     {
         if ($denyLookup === []) {
@@ -30,16 +54,13 @@ final class DenySelectorMatcher
         }
 
         return isset($denyLookup[$ref->chunkId->value])
-            || isset($denyLookup[$ref->chunkSetId->value])
-            || isset($denyLookup[$ref->revisionRef->documentRevisionId->value])
-            || isset($denyLookup[$ref->revisionRef->sourceRef->sourceVersionId->value])
-            || isset($denyLookup[$ref->revisionRef->sourceRef->sourceId->value])
             || isset($denyLookup['chunk:' . $ref->chunkId->value])
-            || isset($denyLookup['source:' . $ref->revisionRef->sourceRef->sourceId->value])
-            || isset($denyLookup['source_version:' . $ref->revisionRef->sourceRef->sourceVersionId->value])
-            || isset($denyLookup['version:' . $ref->revisionRef->sourceRef->sourceVersionId->value])
-            || isset($denyLookup['revision:' . $ref->revisionRef->documentRevisionId->value])
-            || isset($denyLookup['chunk_set:' . $ref->chunkSetId->value])
-            || isset($denyLookup['chunkset:' . $ref->chunkSetId->value]);
+            || self::isMemberDenied(
+                $ref->revisionRef->sourceRef->sourceId->value,
+                $ref->revisionRef->sourceRef->sourceVersionId->value,
+                $ref->revisionRef->documentRevisionId->value,
+                $ref->chunkSetId->value,
+                $denyLookup,
+            );
     }
 }

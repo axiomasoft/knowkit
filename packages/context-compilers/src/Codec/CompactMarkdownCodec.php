@@ -21,9 +21,7 @@ final readonly class CompactMarkdownCodec implements ContextFormatCodec
             return $this->formatScalar($data);
         }
         if ($data instanceof JsonObject) {
-            /** @var array<string, mixed> $arr */
-            $arr = iterator_to_array($data->getIterator());
-            return $this->encodeNode($arr, 0);
+            return $this->encodeNode($data->members(), 0);
         }
         if (is_array($data)) {
             return $this->encodeNode($data, 0);
@@ -67,9 +65,7 @@ final readonly class CompactMarkdownCodec implements ContextFormatCodec
         if (array_is_list($node)) {
             foreach ($node as $item) {
                 if ($item instanceof JsonObject) {
-                    /** @var array<string, mixed> $arr */
-                    $arr = iterator_to_array($item->getIterator());
-                    $item = $arr;
+                    $item = $item->members();
                 }
                 if (is_array($item)) {
                     $label = $item['title'] ?? $item['id'] ?? null;
@@ -97,9 +93,7 @@ final readonly class CompactMarkdownCodec implements ContextFormatCodec
 
         foreach ($node as $key => $value) {
             if ($value instanceof JsonObject) {
-                /** @var array<string, mixed> $arr */
-                $arr = iterator_to_array($value->getIterator());
-                $value = $arr;
+                $value = $value->members();
             }
             if (is_array($value)) {
                 $lines[] = $indent . '- **' . (string) $key . '**:';

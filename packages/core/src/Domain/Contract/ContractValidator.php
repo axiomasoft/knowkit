@@ -43,6 +43,31 @@ final class ContractValidator
         return $errors;
     }
 
+    /** Decode strictly within schema byte limits and require a JSON object, without running schema validation yet. */
+    public function decodeObject(string $bytes, string $schemaId): JsonObject
+    {
+        $schema = $this->schemas->root($schemaId);
+        $limit = $schema->get('x-knowkit-maxDocumentBytes');
+        try {
+            $document = StrictJson::decode($bytes, is_int($limit) ? $limit : StrictJson::DEFAULT_MAX_BYTES);
+        } catch (ContractViolation $violation) {
+            throw new ContractViolation($violation->errorCode, '');
+        }
+        if (!$document instanceof JsonObject) {
+            throw new ContractViolation('type', '');
+        }
+        return $document;
+    }
+
+    /** Assert an already-decoded JsonObject satisfies schema and semantic rules; throws first sorted violation. */
+    public function assertValid(JsonObject $document, string $schemaId): void
+    {
+        $errors = $this->validateValue($document, $schemaId);
+        if ($errors !== []) {
+            throw new ContractViolation($errors[0]['code'], $errors[0]['path']);
+        }
+    }
+
     /** Decode and require validity; the first sorted error becomes the typed violation. */
     public function decodeValid(string $bytes, string $schemaId): JsonObject
     {

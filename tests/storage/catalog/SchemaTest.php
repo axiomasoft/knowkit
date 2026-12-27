@@ -32,7 +32,7 @@ final class SchemaTest extends TestCase
                 if ($r['relname']==='tombstones') { self::assertStringNotContainsString('REFERENCES sources',$r['definition']); }
             }
             $indexes=$f->db->execute('SELECT indexname FROM pg_indexes WHERE schemaname=?',[$f->sandbox->schema])->fetchAll(\PDO::FETCH_COLUMN);
-            foreach (['lexical_scope','lexical_full_text','lexical_exact_tokens','jobs_available','jobs_expired','outbox_pending','resource_staging_identity','idx_catalog_mounts_tenant_state','idx_resolution_artifacts_rev_tier','idx_concept_edges_from','idx_concept_edges_to'] as $index) { self::assertContains($index,$indexes); }
+            foreach (['lexical_scope','lexical_full_text','lexical_exact_tokens','jobs_available','jobs_expired','outbox_pending','resource_staging_identity','idx_catalog_mounts_tenant_state','idx_resolution_artifacts_rev_tier','idx_concept_edges_from','idx_concept_edges_to','idx_lifecycle_events_tenant_source','idx_deletion_tasks_tenant_source_done','idx_assets_tenant_revision','idx_collection_closure_descendant','idx_usage_refs_tenant_node','idx_dependency_nodes_tenant_source','idx_jobs_tenant_source','idx_jobs_tenant_source_version','idx_resource_writers_open_job','idx_outbox_tenant_type_aggregate'] as $index) { self::assertContains($index,$indexes); }
             self::assertSame(['C','C'],$f->db->execute("SELECT c.collname FROM pg_type t JOIN pg_collation c ON c.oid=t.typcollation JOIN pg_namespace n ON n.oid=t.typnamespace WHERE n.nspname=? AND t.typname IN ('kk_ulid','kk_digest') ORDER BY t.typname",[$f->sandbox->schema])->fetchAll(\PDO::FETCH_COLUMN));
             $fns=$f->db->execute("SELECT p.proname, p.proconfig::text AS cfg FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace WHERE n.nspname=? AND left(p.proname,3)='kk_'",[$f->sandbox->schema])->fetchAll(\PDO::FETCH_ASSOC);
             self::assertNotEmpty($fns);
@@ -40,7 +40,7 @@ final class SchemaTest extends TestCase
                 self::assertIsString($fn['cfg'],$fn['proname'].' missing search_path');
                 self::assertStringContainsString('search_path=pg_catalog, '.$f->sandbox->schema.', pg_temp',$fn['cfg'],$fn['proname']);
             }
-            self::assertSame(2,$f->count('schema_migrations'));
+            self::assertSame(3,$f->count('schema_migrations'));
         });
     }
     public function testMigrationReplayAndChecksumMismatch(): void
@@ -50,7 +50,7 @@ final class SchemaTest extends TestCase
             $migrator=new Migrate($pdo,$f->sandbox->schema);
             $baseline=CatalogFixture::root().'/packages/core/migrations/postgres/001_metadata.sql';
             $history=$pdo->query('SELECT * FROM schema_migrations ORDER BY id')->fetchAll(\PDO::FETCH_ASSOC);
-            self::assertCount(2,$history);
+            self::assertCount(3,$history);
             $migrator->apply($baseline);
             self::assertSame($history,$pdo->query('SELECT * FROM schema_migrations ORDER BY id')->fetchAll(\PDO::FETCH_ASSOC));
             foreach ($history as $row) {
@@ -249,7 +249,7 @@ final class SchemaTest extends TestCase
             };
             self::assertSame([0,"001_metadata applied\n002_metadata_uint32 applied\n003_jobs applied\n",''],$run());
             self::assertSame([0,"001_metadata applied\n002_metadata_uint32 applied\n003_jobs applied\n",''],$run());
-            self::assertSame(2,(int)$p->query('SELECT count(*) FROM '.$schema.'.schema_migrations')->fetchColumn());
+            self::assertSame(3,(int)$p->query('SELECT count(*) FROM '.$schema.'.schema_migrations')->fetchColumn());
             $p->exec("UPDATE ".$schema.".schema_migrations SET checksum=repeat('0',64)");
             self::assertSame([1,'',"Migration failed; verify schema, connection and checksum\n"],$run());
         });

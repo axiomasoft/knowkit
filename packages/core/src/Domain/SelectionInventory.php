@@ -10,15 +10,30 @@ final readonly class SelectionInventory
     /** @var array<string, SelectionUnit> */
     private array $units;
 
-    /** @param list<SelectionUnit> $units */
+    /** @var (\Closure(ChunkRef): SelectionUnit)|null */
+    private ?\Closure $resolver;
+
+    /**
+     * @param list<SelectionUnit> $units
+     * @param (\Closure(ChunkRef): SelectionUnit)|null $resolver
+     */
     public function __construct(
         public SnapshotRef $snapshot,
         public ManifestCandidate $manifest,
         array $units,
+        ?\Closure $resolver = null,
     ) {
         $wire = $manifest->manifest->toWire();
         if ($wire->get('tenantId') !== $snapshot->tenantId->value || $wire->get('kbId') !== $snapshot->kbId->value) {
             throw new DomainFailure(Outcome::Denied, 'scope_mismatch');
+        }
+        if ($resolver !== null) {
+            if ($manifest->chunkCount() !== $wire->get('counts')->get('chunks')) {
+                throw new DomainFailure(Outcome::Incompatible, 'manifest_mismatch');
+            }
+            $this->units = [];
+            $this->resolver = $resolver;
+            return;
         }
         $byId = [];
         foreach ($units as $unit) {
@@ -33,6 +48,13 @@ final readonly class SelectionInventory
             throw new DomainFailure(Outcome::Incompatible, 'manifest_mismatch');
         }
         $this->units = $byId;
+        $this->resolver = null;
+    }
+
+    /** @param \Closure(ChunkRef): SelectionUnit $resolver */
+    public static function lazy(SnapshotRef $snapshot, ManifestCandidate $manifest, \Closure $resolver): self
+    {
+        return new self($snapshot, $manifest, [], $resolver);
     }
 
     public function generationId(): GenerationId
@@ -43,6 +65,14 @@ final readonly class SelectionInventory
     public function unit(ChunkRef $ref): SelectionUnit
     {
         $this->manifest->assertCandidate($ref);
+        if ($this->resolver !== null) {
+            $unit = ($this->resolver)($ref);
+            if (!$unit->chunk->ref->equals($ref)) {
+                throw new DomainFailure(Outcome::Incompatible, 'manifest_mismatch');
+            }
+
+            return $unit;
+        }
 
         return $this->units[$ref->chunkId->value];
     }

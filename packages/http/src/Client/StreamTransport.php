@@ -31,14 +31,18 @@ final readonly class StreamTransport implements Transport
      */
     public const MAX_RESPONSE_BYTES = 11184812 + 262144 + 262144 + 65536;
 
+    /** @var array<string, string> */
+    private array $authenticationHeaders;
+
     /**
      * Host-owned authentication headers only; operation headers belong to Client.
      *
-     * @param array<string, string> $authenticationHeaders
+     * @param array<string, mixed> $authenticationHeaders
      */
     public function __construct(
         private string $baseUrl,
-        private array $authenticationHeaders = [],
+        #[\SensitiveParameter] array $authenticationHeaders = [],
+        bool $allowInsecureLoopbackAuth = false,
     ) {
         $parts = parse_url($baseUrl);
         if ($parts === false || !in_array($parts['scheme'] ?? '', ['http', 'https'], true)
@@ -47,29 +51,55 @@ final readonly class StreamTransport implements Transport
             || preg_match('/[\x00-\x20\x7f]/', $baseUrl) || str_ends_with($baseUrl, '/')) {
             throw new \InvalidArgumentException('HTTP base URL required without credentials or trailing slash');
         }
+        $validated = [];
         foreach ($authenticationHeaders as $name => $value) {
             if (!in_array(strtolower($name), ['authorization', 'cookie'], true)
                 || !is_string($value) || preg_match('/[\x00-\x1f\x7f]/', $value)) {
                 throw new \InvalidArgumentException('Host authentication headers required');
             }
+            $validated[$name] = $value;
         }
+        if ($validated !== [] && $parts['scheme'] !== 'https') {
+            $host = strtolower(trim($parts['host'], '[]'));
+            $isLoopback = $host === 'localhost'
+                || $host === '::1'
+                || (filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_IPV4) !== false && str_starts_with($host, '127.'));
+            if (!$allowInsecureLoopbackAuth || !$isLoopback) {
+                throw new \InvalidArgumentException('Authentication headers require HTTPS transport');
+            }
+        }
+        $this->authenticationHeaders = $validated;
     }
 
     public function send(Request $request, int $timeoutMs): Response
     {
         if ($timeoutMs < 1 || preg_match('/^[A-Z]+$/D', $request->method) !== 1
             || strlen($request->target) > 2048
-            || preg_match('~^/v1/[a-zA-Z0-9/._-]+$~D', $request->target) !== 1) {
+            || preg_match('~^/v1/[a-zA-Z0-9/._-]+$~D', $request->target) !== 1
+            || self::hasUnsafePathSegment($request->target)) {
             throw new \InvalidArgumentException('Bounded versioned request required');
         }
         $headers = $this->headers($request);
         $deadline = hrtime(true) + $timeoutMs * 1000000;
-        $context = stream_context_create(['http' => [
-            'method' => $request->method, 'header' => implode("\r\n", $headers),
-            'content' => $request->read(1403000), 'timeout' => $timeoutMs / 1000,
-            'ignore_errors' => true, 'follow_location' => 0, 'max_redirects' => 0,
-            'protocol_version' => 1.1,
-        ]]);
+        $context = stream_context_create([
+            'http' => [
+                'method' => $request->method,
+                'header' => implode("\r\n", $headers),
+                'content' => $request->read(1403000),
+                'timeout' => $timeoutMs / 1000,
+                'ignore_errors' => true,
+                'follow_location' => 0,
+                'max_redirects' => 0,
+                'protocol_version' => 1.1,
+            ],
+            'ssl' => [
+                'verify_peer' => true,
+                'verify_peer_name' => true,
+                'allow_self_signed' => false,
+                'crypto_method' => STREAM_CRYPTO_METHOD_TLSv1_2_CLIENT | STREAM_CRYPTO_METHOD_TLSv1_3_CLIENT,
+                'disable_compression' => true,
+            ],
+        ]);
         $stream = @fopen($this->baseUrl . $request->target, 'rb', false, $context);
         if ($stream === false) {
             throw new TransportFailure(timedOut: hrtime(true) >= $deadline);
@@ -83,6 +113,17 @@ final readonly class StreamTransport implements Transport
         } finally {
             fclose($stream);
         }
+    }
+
+    private static function hasUnsafePathSegment(string $target): bool
+    {
+        foreach (explode('/', ltrim($target, '/')) as $segment) {
+            if ($segment === '' || $segment === '.' || $segment === '..') {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     /** @return list<string> */
@@ -107,14 +148,19 @@ final readonly class StreamTransport implements Transport
     private function body(mixed $stream, int $deadline): string
     {
         $body = '';
+        $nextTimeoutUpdate = 0;
         while (!feof($stream)) {
-            $remaining = $deadline - hrtime(true);
+            $now = hrtime(true);
+            $remaining = $deadline - $now;
             if ($remaining <= 0) {
                 throw new TransportFailure(timedOut: true);
             }
-            $microseconds = max(1, (int) ceil($remaining / 1000));
-            stream_set_timeout($stream, intdiv($microseconds, 1000000), $microseconds % 1000000);
-            $part = @fread($stream, max(1, min(8192, self::MAX_RESPONSE_BYTES + 1 - strlen($body))));
+            if ($now >= $nextTimeoutUpdate || $remaining < 250_000_000) {
+                $microseconds = max(1, (int) ceil($remaining / 1000));
+                stream_set_timeout($stream, intdiv($microseconds, 1000000), $microseconds % 1000000);
+                $nextTimeoutUpdate = $now + 100_000_000;
+            }
+            $part = @fread($stream, max(1, min(65536, self::MAX_RESPONSE_BYTES + 1 - strlen($body))));
             $metadata = stream_get_meta_data($stream);
             if ($metadata['timed_out']) {
                 throw new TransportFailure(timedOut: true);
@@ -173,5 +219,11 @@ final readonly class StreamTransport implements Transport
     public function __debugInfo(): array
     {
         return ['transport' => 'http'];
+    }
+
+    /** @return array<string, mixed> */
+    public function __serialize(): array
+    {
+        throw new \LogicException('StreamTransport cannot be serialized');
     }
 }

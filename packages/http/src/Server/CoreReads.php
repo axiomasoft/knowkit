@@ -45,6 +45,7 @@ final readonly class CoreReads implements HostApplication
         return $this->commands->execute(command: $command, context: $context);
     }
 
+    /** @param D\Result<object> $result */
     public static function committed(D\Result $result): Reply
     {
         if ($result->outcome !== D\Outcome::Success) {

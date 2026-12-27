@@ -6,6 +6,7 @@ namespace KnowKit\Application\Retrieval\Disclosure;
 
 use KnowKit\Application\Chunking\CanonicalMap;
 use KnowKit\Application\Resources\BoundedStreamReader;
+use KnowKit\Application\Retrieval\CitationWireBuilder;
 use KnowKit\Application\Retrieval\Pruning\SubspanProjector;
 use KnowKit\Domain as D;
 use KnowKit\Domain\Artifacts\DerivedArtifactRef;
@@ -26,10 +27,8 @@ use KnowKit\Port\Tokenizer;
 /** Fresh object reads and span checks happen before BEGIN; no backend snippets are accepted. */
 final readonly class CanonicalBuffer
 {
-    private const MAX_PRELOAD_BYTES = 8388608;
-    private const MAX_DERIVED_ARTIFACT_BYTES = 262144;
-
     private DisclosureBudgetGuard $budget;
+    private D\DisclosureBufferConfig $config;
 
     public function __construct(
         private SelectionCatalog $catalog,
@@ -40,8 +39,10 @@ final readonly class CanonicalBuffer
         private ?BlobStore $blobs = null,
         private ?ContextPruner $pruner = null,
         private ?SubspanProjector $projector = null,
+        ?D\DisclosureBufferConfig $config = null,
     ) {
         $this->budget = new DisclosureBudgetGuard($tokenizer);
+        $this->config = $config ?? new D\DisclosureBufferConfig();
     }
 
     public function preload(
@@ -65,7 +66,7 @@ final readonly class CanonicalBuffer
         }
 
         $documents = $maps = [];
-        $remaining = self::MAX_PRELOAD_BYTES;
+        $remaining = $this->config->maxPreloadBytes;
         $bytes = 0;
         $units = [];
         $sets = $this->sets($inventory);
@@ -167,8 +168,8 @@ final readonly class CanonicalBuffer
                 $atomMap[$index],
                 $selection,
                 $map,
-                ' … ',
-                false,
+                $this->config->prunedJoiner,
+                $this->config->strictAtomRejection,
                 $policy->maxKeptBytes,
                 $meta->get('joiner'),
                 $meta,
@@ -216,7 +217,7 @@ final readonly class CanonicalBuffer
         }
 
         $sets = $this->sets($inventory);
-        $remaining = self::MAX_PRELOAD_BYTES;
+        $remaining = $this->config->maxPreloadBytes;
         $bytes = 0;
         $fragments = [];
         $units = [];
@@ -239,7 +240,7 @@ final readonly class CanonicalBuffer
                 if ($artifact->tier !== $tier) {
                     throw new D\DomainFailure(D\Outcome::Incompatible, 'immutable_conflict');
                 }
-                if ($artifact->byteLength < 1 || $artifact->byteLength > $remaining || $artifact->byteLength > self::MAX_DERIVED_ARTIFACT_BYTES) {
+                if ($artifact->byteLength < 1 || $artifact->byteLength > $remaining || $artifact->byteLength > $this->config->maxDerivedArtifactBytes) {
                     throw new D\DomainFailure(D\Outcome::Incompatible, 'canonical_preload_limit');
                 }
                 $blobBytes = $this->readVerifiedArtifact($artifact, $tenantId, $revisionRef->sourceRef->sourceId);
@@ -303,7 +304,6 @@ final readonly class CanonicalBuffer
         $result = $sets[$ref->chunkSetId->value]
             ?? throw new D\DomainFailure(D\Outcome::Incompatible, 'candidate_not_in_manifest');
         $meta = $result->metadata($ref->chunkId->value);
-        $source = $ref->revisionRef->sourceRef;
 
         $spans = [];
         foreach (array_slice($chunk->spans, 0, 64) as $span) {
@@ -330,30 +330,17 @@ final readonly class CanonicalBuffer
         }
         $supportingList = array_slice(array_keys($supportingRefs), 0, 256);
 
-        $citation = new JsonObject([
-            'citationId' => $this->ids->next()->value,
-            'tenantId' => $source->tenantId->value,
-            'sourceId' => $source->sourceId->value,
-            'sourceVersionId' => $source->sourceVersionId->value,
-            'sourceDigest' => $source->sourceDigest->value,
-            'documentRevisionId' => $ref->revisionRef->documentRevisionId->value,
-            'documentId' => $chunk->documentId->value,
-            'irDigest' => $ref->revisionRef->irDigest->value,
-            'contentDigest' => $artifact->blobDigest->value,
-            'origin' => $artifact->origin,
-            'spans' => $spans,
-        ]);
-        if ($supportingList !== []) {
-            $citation = $citation->with('supportingRefs', $supportingList);
-        }
-
-        return new JsonObject([
-            'citation' => $citation,
-            'text' => $text,
-            'joiner' => null,
-            'fragmentDigest' => $artifact->blobDigest->value,
-            'provenanceKind' => $artifact->provenanceKind,
-        ]);
+        return CitationWireBuilder::fragment(
+            $this->ids->next(),
+            $chunk,
+            $text,
+            null,
+            $artifact->blobDigest->value,
+            $artifact->origin,
+            $spans,
+            $artifact->provenanceKind,
+            $supportingList,
+        );
     }
 
     /**
@@ -365,29 +352,21 @@ final readonly class CanonicalBuffer
         $ref = $chunk->ref;
         $result = $sets[$ref->chunkSetId->value] ?? throw new D\DomainFailure(D\Outcome::Incompatible, 'candidate_not_in_manifest');
         $meta = $result->metadata($ref->chunkId->value);
-        $source = $ref->revisionRef->sourceRef;
         $map = $this->canonicalMap($chunk, $document, $maps);
         $map->assembler->assertChunk($chunk, $meta->get('joiner'));
-        $citation = new JsonObject([
-            'citationId' => $this->ids->next()->value,
-            'tenantId' => $source->tenantId->value,
-            'sourceId' => $source->sourceId->value,
-            'sourceVersionId' => $source->sourceVersionId->value,
-            'sourceDigest' => $source->sourceDigest->value,
-            'documentRevisionId' => $ref->revisionRef->documentRevisionId->value,
-            'documentId' => $chunk->documentId->value,
-            'irDigest' => $ref->revisionRef->irDigest->value,
-            'contentDigest' => $ref->chunkDigest->value,
-            'origin' => $meta->get('origin'),
-            'spans' => $map->wire($chunk->spans),
-        ]);
-        if ($meta->get('supportingRefs') !== []) {
-            $citation = $citation->with('supportingRefs', $meta->get('supportingRefs'));
-        }
+        $supportingRefs = $meta->get('supportingRefs');
 
-        return new JsonObject(['citation' => $citation, 'text' => $chunk->text(),
-            'joiner' => $meta->get('joiner'), 'fragmentDigest' => $ref->chunkDigest->value,
-            'provenanceKind' => $meta->get('kind')]);
+        return CitationWireBuilder::fragment(
+            $this->ids->next(),
+            $chunk,
+            $chunk->text(),
+            $meta->get('joiner'),
+            $ref->chunkDigest->value,
+            (string) $meta->get('origin'),
+            $map->wire($chunk->spans),
+            (string) $meta->get('kind'),
+            is_array($supportingRefs) ? array_values($supportingRefs) : null,
+        );
     }
 
     /** @return array<string, D\ChunkingResult> */

@@ -7,12 +7,14 @@ namespace KnowKit\Domain;
 /** Immutable exact original bytes. Debug output deliberately contains no bytes. */
 final readonly class SourceBytes
 {
+    public const MAX_BYTES = 67108864;
+
     public function __construct(
         public SourceVersionRef $ref,
         #[\SensitiveParameter] private string $bytes,
         public string $mediaType,
     ) {
-        if (strlen($bytes) > 67108864) {
+        if (strlen($bytes) > self::MAX_BYTES) {
             throw new DomainFailure(Outcome::Incompatible, 'input_limit');
         }
         $ref->assertBytes($bytes);

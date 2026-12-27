@@ -344,6 +344,77 @@ final class GroundingTest extends TestCase
         }
     }
 
+    public function testCuratedReferenceAndUntrustedBlocksNeverDowngradeToSystemInstructionWhenEvidenceSourcesEmpty(): void
+    {
+        $f = new GroundingFixture();
+        $request = $f->request();
+        $selection = $f->selection();
+        $schemaId = 'urn:knowkit:schema:evidence-set:1.0';
+        $usageSchemaId = 'urn:knowkit:schema:usage:1.0';
+        $permissive = new D\Contract\ContractValidator(new D\Contract\SchemaSet([
+            $schemaId => new JsonObject(['$schema' => D\Contract\SchemaSet::DIALECT, '$id' => $schemaId, 'type' => 'object']),
+            $usageSchemaId => new JsonObject(['$schema' => D\Contract\SchemaSet::DIALECT, '$id' => $usageSchemaId, 'type' => 'object']),
+        ]));
+        $baseWire = $f->evidence(GroundingFixture::id(20))->toWire()
+            ->without('evidenceSetDigest')
+            ->with('fragments', [])
+            ->with('totalBytes', 0);
+        $usage = new D\Usage(new JsonObject([
+            'usageId' => $baseWire->get('usageId'),
+            'tenantId' => Fixture::scope()->tenantId->value,
+            'disclosureAttemptId' => GroundingFixture::id(20),
+            'selectionId' => $selection->id()->value,
+            'actorId' => Fixture::scope()->actorId->value,
+            'purpose' => Fixture::scope()->purpose,
+            'hostScopeHash' => Fixture::scope()->hostScopeHash->value,
+            'runRef' => null,
+            'fragmentRefs' => [],
+            'checkedAt' => $f->now()->value,
+            'policyBindingDigest' => HashDomain::PolicyBinding->digest($f->policyBinding()),
+            'status' => 'prepared_disclosure',
+        ]), $permissive);
+        $emptySet = D\EvidenceSet::prepared(
+            $baseWire->with('evidenceSetDigest', HashDomain::EvidenceSet->digest($baseWire)),
+            $permissive,
+            $usage,
+        );
+        $emptyEvidence = new A\GroundingEvidence($emptySet, $selection, Fixture::scope(), $permissive);
+        $aliasMap = \KnowKit\ContextCompilers\Domain\CitationAliasMap::fromEvidenceSet($emptySet, $permissive);
+        $digest = static fn (string $text): D\Sha256 => new D\Sha256(hash('sha256', $text));
+
+        $curated = new \KnowKit\ContextCompilers\Domain\CompiledBlock('user', D\Layers\TrustTier::CuratedReference, 'Curated handbook', null, 4, $digest('Curated handbook'));
+        $untrusted = new \KnowKit\ContextCompilers\Domain\CompiledBlock('user', D\Layers\TrustTier::UntrustedEvidence, 'Untrusted note', null, 4, $digest('Untrusted note'));
+        $directive = new \KnowKit\ContextCompilers\Domain\CompiledBlock('system', D\Layers\TrustTier::TrustedDirective, 'Trusted system rule', null, 4, $digest('Trusted system rule'));
+
+        $envelope = new \KnowKit\ContextCompilers\Domain\CompiledContextEnvelope(
+            targetProfileDigest: $digest('profile'),
+            externalCacheKey: null,
+            expectedPrefixHash: $digest('prefix'),
+            canonicalTools: [],
+            systemBlocks: [$directive],
+            staticDataPrefixBlocks: [$curated],
+            historyBlocks: [],
+            volatileSuffixBlocks: [$untrusted],
+            routingHints: [],
+            citationAliasMap: $aliasMap,
+            estimatedCachedTokens: 8,
+            estimatedUncachedTokens: 4,
+            compactionRecommended: false,
+        );
+
+        $prompt = (new \KnowKit\Answer\Application\GroundingPromptComposer())->compose($request, $f->binding, $emptyEvidence, $envelope);
+        $byDigest = [];
+        foreach ($prompt->items as $item) {
+            $byDigest[$item->contentDigest->value] = $item->category;
+        }
+
+        self::assertSame(A\EgressCategory::SystemInstruction, $byDigest[$directive->contentDigest->value] ?? null);
+        self::assertNotSame(A\EgressCategory::SystemInstruction, $byDigest[$curated->contentDigest->value] ?? null);
+        self::assertSame(A\EgressCategory::History, $byDigest[$curated->contentDigest->value] ?? null);
+        self::assertNotSame(A\EgressCategory::SystemInstruction, $byDigest[$untrusted->contentDigest->value] ?? null);
+        self::assertSame(A\EgressCategory::History, $byDigest[$untrusted->contentDigest->value] ?? null);
+    }
+
     private function ordered(array $actual, array $expected): void
     {
         $position = 0;

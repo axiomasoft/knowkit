@@ -4,6 +4,8 @@ declare(strict_types=1);
 namespace KnowKit\Adapter\Postgres\Layers;
 
 use KnowKit\Adapter\Postgres\Catalog\{Connection, PdoCatalogTransaction};
+use KnowKit\Adapter\Postgres\PdoOutbox;
+use KnowKit\Adapter\Postgres\Support\{PdoPolicyBindingReader, TenantTxRunner};
 use KnowKit\Domain\{
     DecisionReceipt,
     DomainFailure,
@@ -20,13 +22,16 @@ use KnowKit\Domain\{
     TenantId,
     Ulid,
 };
-use KnowKit\Domain\Contract\{HashDomain, Jcs, JsonObject};
+use KnowKit\Domain\Contract\{HashDomain, JsonObject};
 use KnowKit\Domain\Layers\{CatalogMountRef, DisclosureMode};
 use KnowKit\Port\{CatalogMountStore, Clock, IdGenerator};
 
 /** PostgreSQL 17 adapter for unidirectional read-only shared catalog mounts (ARCH-CATALOG-MOUNT). */
 final readonly class PdoCatalogMountStore implements CatalogMountStore
 {
+    private PdoPolicyBindingReader $policyBindings;
+    private PdoOutbox $outbox;
+
     public function __construct(
         private Connection $db,
         private PdoCatalogTransaction $tx,
@@ -36,6 +41,8 @@ final readonly class PdoCatalogMountStore implements CatalogMountStore
         if ($db !== $tx->db) {
             throw new \InvalidArgumentException('Shared transaction required');
         }
+        $this->policyBindings = new PdoPolicyBindingReader($db);
+        $this->outbox = new PdoOutbox($db, $tx);
     }
 
     public function mount(Scope $scope, CatalogMountRef $mount, DecisionReceipt $receipt): void
@@ -66,34 +73,31 @@ final readonly class PdoCatalogMountStore implements CatalogMountStore
             throw new DomainFailure(Outcome::Denied, 'catalog_mount_forbidden');
         }
 
-        $this->tx->run(function () use ($scope, $mount, $binding, $now): void {
-            $this->tx->lockTenant($scope->tenantId, LockMode::Update);
+        (new TenantTxRunner($this->tx, $scope->tenantId))->write(function () use ($scope, $mount, $binding, $now): void {
             $this->tx->lockKb($scope->kbId, LockMode::Share);
 
-            $tenantRow = $this->db->row(
-                'SELECT tenant_policy_epoch, serving_state FROM ' . $this->db->table('tenants') . ' WHERE id = ?',
-                [$scope->tenantId->value],
-            );
-            $kbRow = $this->db->row(
-                'SELECT kb_policy_epoch, removed_at FROM ' . $this->db->table('knowledge_bases') . ' WHERE tenant_id = ? AND id = ?',
-                [$scope->tenantId->value, $scope->kbId->value],
-            );
-            if ($tenantRow === null || $tenantRow['serving_state'] !== 'ready') {
-                throw new DomainFailure(Outcome::Unavailable, 'tenant_blocked');
-            }
-            if ($kbRow === null || $kbRow['removed_at'] !== null) {
-                throw new DomainFailure(Outcome::Denied, 'scope_mismatch');
-            }
+            $tenantRow = $this->policyBindings->requireReadyTenant($scope->tenantId);
+            $kbRow = $this->policyBindings->requireActiveKb($scope->tenantId, $scope->kbId);
             if ((string) $tenantRow['tenant_policy_epoch'] !== (string) $binding->get('tenantPolicyEpoch')
                 || (string) $kbRow['kb_policy_epoch'] !== $scope->policyEpoch->value) {
                 throw new DomainFailure(Outcome::Denied, 'POLICY_CHANGED');
             }
 
             $catalogTenant = $this->db->row(
-                'SELECT isolation_kind FROM ' . $this->db->table('tenants') . ' WHERE id = ?',
+                'SELECT isolation_kind, serving_state FROM ' . $this->db->table('tenants') . ' WHERE id = ?',
                 [$mount->catalogTenantId->value],
             );
-            if ($catalogTenant === null || $catalogTenant['isolation_kind'] !== 'shared_catalog_readonly') {
+            if ($catalogTenant === null
+                || $catalogTenant['isolation_kind'] !== 'shared_catalog_readonly'
+                || $catalogTenant['serving_state'] !== 'ready') {
+                throw new DomainFailure(Outcome::Denied, 'catalog_mount_forbidden');
+            }
+
+            $catalogKb = $this->db->row(
+                'SELECT removed_at FROM ' . $this->db->table('knowledge_bases') . ' WHERE tenant_id = ? AND id = ?',
+                [$mount->catalogTenantId->value, $mount->snapshotRef->kbId->value],
+            );
+            if ($catalogKb === null || $catalogKb['removed_at'] !== null) {
                 throw new DomainFailure(Outcome::Denied, 'catalog_mount_forbidden');
             }
 
@@ -131,13 +135,30 @@ final readonly class PdoCatalogMountStore implements CatalogMountStore
         });
     }
 
-    public function revokeMount(Scope $scope, Ulid $mountId): void
+    public function revokeMount(Scope $scope, Ulid $mountId, ?DecisionReceipt $receipt = null): void
     {
         $now = $this->clock->now();
+        $binding = null;
+        if ($receipt !== null) {
+            $resource = new ResourceRef($scope->tenantId, 'knowledge_base', $scope->kbId);
+            $binding = $receipt->toWire()->get('binding');
+            if (!$binding instanceof JsonObject) {
+                throw new DomainFailure(Outcome::Denied, 'scope_mismatch');
+            }
+            $bindingDigest = new Sha256(HashDomain::PolicyBinding->digest($binding));
+            $receipt->requireAllow($scope, $resource, Operation::CatalogMount, $now, $bindingDigest);
+        }
 
-        $this->tx->run(function () use ($scope, $mountId, $now): void {
-            $this->tx->lockTenant($scope->tenantId, LockMode::Update);
+        (new TenantTxRunner($this->tx, $scope->tenantId))->write(function () use ($scope, $mountId, $now, $binding): void {
             $this->tx->lockKb($scope->kbId, LockMode::Update);
+
+            $tenantRow = $this->policyBindings->requireReadyTenant($scope->tenantId);
+            $kbRow = $this->policyBindings->requireActiveKb($scope->tenantId, $scope->kbId);
+            if ($binding !== null
+                && ((string) $tenantRow['tenant_policy_epoch'] !== (string) $binding->get('tenantPolicyEpoch')
+                    || (string) $kbRow['kb_policy_epoch'] !== $scope->policyEpoch->value)) {
+                throw new DomainFailure(Outcome::Denied, 'POLICY_CHANGED');
+            }
 
             $row = $this->db->row(
                 'SELECT catalog_tenant_id, catalog_kb_id, snapshot_id, state' .
@@ -202,17 +223,7 @@ final readonly class PdoCatalogMountStore implements CatalogMountStore
                 'payloadDigest' => $payloadDigest,
             ]);
 
-            $this->db->execute(
-                'INSERT INTO ' . $this->db->table('outbox') .
-                ' (tenant_id, id, event_json, payload_digest, aggregate_version) VALUES (?, ?, ?::jsonb, ?, ?)',
-                [
-                    $scope->tenantId->value,
-                    $eventId,
-                    Jcs::canonicalize($eventWire),
-                    $payloadDigest,
-                    $nextTenantEpoch,
-                ],
-            );
+            $this->outbox->append($eventWire);
         });
     }
 
@@ -221,16 +232,23 @@ final readonly class PdoCatalogMountStore implements CatalogMountStore
     {
         $tenant = $tenantId instanceof TenantId ? $tenantId : new TenantId($tenantId->value);
 
-        $read = function () use ($tenant): array {
+        /** @var list<CatalogMountRef> */
+        return (new TenantTxRunner($this->tx, $tenant))->inTx(LockMode::Share, function () use ($tenant): array {
             $rows = $this->db->execute(
                 'SELECT m.id, m.tenant_id, m.catalog_tenant_id, m.catalog_kb_id, m.snapshot_id,' .
                 ' m.manifest_digest, m.mount_grant_digest, m.max_disclosure_mode,' .
                 ' s.sealed, t.isolation_kind' .
                 ' FROM ' . $this->db->table('catalog_mounts') . ' m' .
                 ' JOIN ' . $this->db->table('tenants') . ' t ON t.id = m.catalog_tenant_id' .
+                ' JOIN ' . $this->db->table('knowledge_bases') . ' k' .
+                ' ON k.tenant_id = m.catalog_tenant_id AND k.id = m.catalog_kb_id' .
                 ' JOIN ' . $this->db->table('publication_snapshots') . ' s' .
                 ' ON s.tenant_id = m.catalog_tenant_id AND s.kb_id = m.catalog_kb_id AND s.id = m.snapshot_id' .
                 " WHERE m.tenant_id = ? AND m.state = 'active'" .
+                " AND t.isolation_kind = 'shared_catalog_readonly'" .
+                " AND t.serving_state = 'ready'" .
+                ' AND k.removed_at IS NULL' .
+                ' AND s.sealed = true' .
                 ' ORDER BY m.mounted_at ASC, m.id ASC',
                 [$tenant->value],
             )->fetchAll(\PDO::FETCH_ASSOC);
@@ -255,17 +273,6 @@ final readonly class PdoCatalogMountStore implements CatalogMountStore
             }
 
             return $mounts;
-        };
-
-        if ($this->db->pdo->inTransaction()) {
-            $this->tx->requireTenant($tenant);
-            return $read();
-        }
-
-        /** @var list<CatalogMountRef> */
-        return $this->tx->run(function () use ($tenant, $read): array {
-            $this->tx->lockTenant($tenant, LockMode::Share);
-            return $read();
         });
     }
 }

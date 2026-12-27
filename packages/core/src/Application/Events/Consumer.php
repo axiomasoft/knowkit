@@ -14,7 +14,7 @@ final readonly class Consumer
     /** @phpstan-impure */
     public function consume(#[\SensitiveParameter] string $bytes): string
     {
-        try { $event = new DomainEvent($this->validator->decodeValid($bytes,'urn:knowkit:schema:domain-event:1.0'),$this->validator); }
+        try { $event = new DomainEvent($this->validator->decodeObject($bytes,'urn:knowkit:schema:domain-event:1.0'),$this->validator); }
         catch (ContractViolation) { $this->inbox->quarantine(new Sha256(hash('sha256',$bytes))); return 'quarantined'; }
         if ($event->toWire()->get('tenantId') !== $this->tenant->value) { throw new DomainFailure(Outcome::Denied,'scope_mismatch'); }
         $result = $this->inbox->apply($event);

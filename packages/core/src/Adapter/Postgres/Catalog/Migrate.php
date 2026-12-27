@@ -12,6 +12,7 @@ final readonly class Migrate
     private const MIGRATIONS = [
         '001_metadata',
         '002_layers_artifacts_graph',
+        '003_performance_indexes',
     ];
 
     public function __construct(private PDO $pdo, private string $schema)

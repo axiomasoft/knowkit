@@ -3,11 +3,64 @@ declare(strict_types=1);
 
 namespace KnowKit\ContextCompilers\Sanitizer;
 
+use KnowKit\ContextCompilers\Contracts\HistorySanitizer;
+
 /** Removes thinking/reasoning segments from previous assistant turns without touching answer text. */
-final readonly class ThinkingBlockStripper
+final readonly class ThinkingBlockStripper implements HistorySanitizer
 {
-    private const PART_TYPES = ['thinking', 'redacted_thinking', 'reasoning'];
-    private const TAG_PATTERN = '#<(?:(think|thinking|reasoning)\b[^>]*>|/(think|thinking|reasoning)\s*>)#i';
+    /** @var list<string> */
+    public const DEFAULT_PART_TYPES = ['thinking', 'redacted_thinking', 'reasoning'];
+    /** @var list<string> */
+    public const DEFAULT_TAG_NAMES = ['think', 'thinking', 'reasoning'];
+    /** @var list<string> */
+    public const DEFAULT_ASSISTANT_FIELDS_TO_STRIP = ['reasoning_content', 'thinking'];
+
+    private ?string $tagPattern;
+
+    /**
+     * @param list<string> $partTypes
+     * @param list<string> $tagNames
+     * @param list<string> $assistantFieldsToStrip
+     */
+    public function __construct(
+        private array $partTypes = self::DEFAULT_PART_TYPES,
+        private array $tagNames = self::DEFAULT_TAG_NAMES,
+        private array $assistantFieldsToStrip = self::DEFAULT_ASSISTANT_FIELDS_TO_STRIP,
+    ) {
+        foreach ($partTypes as $partType) {
+            /** @var mixed $partType */
+            if (!is_string($partType) || $partType === '') {
+                throw new \InvalidArgumentException('Non-empty thinking part type required');
+            }
+        }
+        foreach ($tagNames as $tagName) {
+            /** @var mixed $tagName */
+            if (!is_string($tagName) || preg_match('/^[a-zA-Z][a-zA-Z0-9_-]{0,31}$/D', $tagName) !== 1) {
+                throw new \InvalidArgumentException('Safe thinking tag name required');
+            }
+        }
+        foreach ($assistantFieldsToStrip as $field) {
+            /** @var mixed $field */
+            if (!is_string($field) || $field === '') {
+                throw new \InvalidArgumentException('Non-empty assistant field name required');
+            }
+        }
+        if ($tagNames === []) {
+            $this->tagPattern = null;
+        } else {
+            $quoted = implode('|', array_map(static fn (string $name): string => preg_quote($name, '#'), $tagNames));
+            $this->tagPattern = '#<(?:(' . $quoted . ')\b[^>]*>|/(' . $quoted . ')\s*>)#i';
+        }
+    }
+
+    /**
+     * @param list<array<string, mixed>> $history
+     * @return list<array<string, mixed>>
+     */
+    public function sanitize(array $history, bool $enabled): array
+    {
+        return $this->strip($history, $enabled);
+    }
 
     /**
      * @param list<array<string, mixed>> $history
@@ -21,7 +74,9 @@ final readonly class ThinkingBlockStripper
         $result = [];
         foreach ($history as $message) {
             if (($message['role'] ?? null) === 'assistant') {
-                unset($message['reasoning_content'], $message['thinking']);
+                foreach ($this->assistantFieldsToStrip as $field) {
+                    unset($message[$field]);
+                }
                 if (array_key_exists('content', $message)) {
                     $message['content'] = $this->stripContent($message['content']);
                 }
@@ -43,7 +98,7 @@ final readonly class ThinkingBlockStripper
         }
         $parts = [];
         foreach ($content as $part) {
-            if (is_array($part) && in_array($part['type'] ?? null, self::PART_TYPES, true)) {
+            if (is_array($part) && in_array($part['type'] ?? null, $this->partTypes, true)) {
                 continue;
             }
             if (is_array($part)) {
@@ -62,10 +117,13 @@ final readonly class ThinkingBlockStripper
     /** @param list<string> $openTags Open tags persist across text parts within the same turn. */
     private function stripTags(string $content, array &$openTags): string
     {
+        if ($this->tagPattern === null) {
+            return $content;
+        }
         $visible = '';
         $offset = 0;
         while (true) {
-            $found = preg_match(self::TAG_PATTERN, $content, $match, PREG_OFFSET_CAPTURE, $offset);
+            $found = preg_match($this->tagPattern, $content, $match, PREG_OFFSET_CAPTURE, $offset);
             if ($found === false) {
                 throw new \RuntimeException('Could not parse thinking tags');
             }

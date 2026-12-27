@@ -11,10 +11,12 @@ use KnowKit\Domain as D;
 use KnowKit\Domain\Contract\ContractValidator;
 use KnowKit\Domain\Contract\HashDomain;
 use KnowKit\Domain\Contract\JsonObject;
+use KnowKit\Port\CandidateRetriever;
 use KnowKit\Port\Clock;
 use KnowKit\Port\IdGenerator;
 use KnowKit\Port\LexicalIndex;
 use KnowKit\Port\ReferenceCache;
+use KnowKit\Port\ReferenceSelector;
 use KnowKit\Port\SelectionCatalog;
 use KnowKit\Port\SelectionStore;
 
@@ -26,11 +28,12 @@ final readonly class Selections
         private LexicalIndex $index,
         private SelectionCatalog $catalog,
         private SelectionStore $store,
-        private BoundedSelector $selector,
+        private ReferenceSelector $selector,
         private Clock $clock,
         private IdGenerator $ids,
         private ContractValidator $validator,
         private ?ReferenceCache $cache = null,
+        private ?CandidateRetriever $retriever = null,
     ) {}
 
     /** @param list<D\SourceVersionId> $hostEligible Trusted host universe, intersected before top-k. */
@@ -57,14 +60,37 @@ final readonly class Selections
                 $hostEligible, $policyBinding, $query->original, $memberships);
             $inventory = $this->catalog->load($context->scope(), $snapshot, $generation);
             $inventory->assertSearch($scope, $query);
-            $search = new ReferenceSearch($this->index, $this->clock, $this->cache);
-            $entry = $search->candidates($context, $scope, $inventory, $query, $topK);
-            $candidates = new D\CandidateList($scope, $entry->candidates);
+
+            $search = null;
+            $entry = null;
+            if ($this->retriever === null) {
+                $search = new ReferenceSearch($this->index, $this->clock, $this->cache);
+                $entry = $search->candidates($context, $scope, $inventory, $query, $topK);
+                $candidates = new D\CandidateList($scope, $entry->candidates);
+            } elseif ($this->retriever instanceof ReferenceSearch) {
+                $search = $this->retriever;
+                $entry = $search->candidates($context, $scope, $inventory, $query, $topK);
+                $candidates = new D\CandidateList($scope, $entry->candidates);
+            } else {
+                $candidates = $this->retriever->retrieve($context->policy, $scope, $inventory, $query, $topK);
+                if (!$candidates->scope->equals($scope)) {
+                    throw new D\DomainFailure(D\Outcome::Denied, 'scope_mismatch');
+                }
+                if (count($candidates->candidates) > $topK) {
+                    throw new D\DomainFailure(D\Outcome::Incompatible, 'adapter_contract_violation');
+                }
+            }
+
             $selected = $this->selector->choose($scope, $candidates->candidates, $inventory, $query->limits);
+            if (!$this->selector instanceof BoundedSelector) {
+                $this->assertSelectedSubset($scope, $inventory, $candidates, $selected, $query->limits);
+            }
             $context->assertCurrent();
 
             $result = $this->issue($context, $query, $inventory, $selected, $policyBinding, $runRef, $ttl);
-            $search->remember($context, $entry);
+            if ($search !== null) {
+                $search->remember($context, $entry);
+            }
 
             return $result;
         } catch (D\DomainFailure $failure) {
@@ -73,6 +99,38 @@ final readonly class Selections
             return new D\RetrievalOutcome(D\Result::failure(
                 new D\DomainFailure(D\Outcome::Unavailable, 'retrieval_unavailable'),
             ));
+        }
+    }
+
+    private function assertSelectedSubset(
+        D\AuthorizedSearchScope $scope,
+        D\SelectionInventory $inventory,
+        D\CandidateList $candidates,
+        D\SelectedReferences $selected,
+        D\SelectionLimits $limits,
+    ): void {
+        if (count($selected->refs) > $limits->maxFragments) {
+            throw new D\DomainFailure(D\Outcome::Incompatible, 'adapter_contract_violation');
+        }
+        $allowed = [];
+        foreach ($candidates->candidates as $candidate) {
+            $scope->assertCandidate($candidate->ref);
+            $inventory->manifest->assertCandidate($candidate->ref);
+            $allowed[$candidate->ref->chunkId->value] = $candidate->ref;
+        }
+        $seen = [];
+        foreach ($selected->refs as $ref) {
+            $id = $ref->chunkId->value;
+            if (isset($seen[$id]) || !isset($allowed[$id]) || !$allowed[$id]->equals($ref)) {
+                throw new D\DomainFailure(D\Outcome::Incompatible, 'adapter_contract_violation');
+            }
+            $seen[$id] = true;
+        }
+        foreach ($selected->readRequirements as $ref) {
+            $id = $ref->chunkId->value;
+            if (!isset($allowed[$id]) || !$allowed[$id]->equals($ref)) {
+                throw new D\DomainFailure(D\Outcome::Incompatible, 'adapter_contract_violation');
+            }
         }
     }
 

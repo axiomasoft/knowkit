@@ -3,13 +3,13 @@ declare(strict_types=1);
 
 namespace KnowKit\ContextCompilers\Compiler\Strategy;
 
-use KnowKit\ContextCompilers\Compiler\PromptCacheCompiler;
+use KnowKit\ContextCompilers\Contracts\CacheCompilationStrategy;
 use KnowKit\ContextCompilers\Domain\CacheProfile;
 use KnowKit\ContextCompilers\Domain\CompiledContextEnvelope;
 use KnowKit\Domain\Layers\ResolvedLayerStack;
 
 /** No server-side caching: compact fallback tier, elevated pruning, compaction signal. */
-final readonly class CompactNoCacheStrategy
+final readonly class CompactNoCacheStrategy implements CacheCompilationStrategy
 {
     public function __construct(private int $contextWindowTokens = 128000)
     {
@@ -32,12 +32,12 @@ final readonly class CompactNoCacheStrategy
         $hints['layer_tier'] = 'compact_fallback';
         $hints['pruning'] = 'elevated';
 
-        return PromptCacheCompiler::replace($base, [
-            'externalCacheKey' => null,
-            'routingHints' => $hints,
-            'estimatedCachedTokens' => 0,
-            'estimatedUncachedTokens' => PromptCacheCompiler::totalTokens($base),
-            'compactionRecommended' => $history * 2 > $this->contextWindowTokens,
-        ]);
+        return $base->with(
+            clearExternalCacheKey: true,
+            routingHints: $hints,
+            estimatedCachedTokens: 0,
+            estimatedUncachedTokens: $base->totalTokens(),
+            compactionRecommended: $history * 2 > $this->contextWindowTokens,
+        );
     }
 }

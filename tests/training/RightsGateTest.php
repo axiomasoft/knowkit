@@ -6,6 +6,7 @@ namespace KnowKit\Tests\Training;
 
 require_once __DIR__ . '/TrainingTestSupport.php';
 
+use KnowKit\ContextCompilers\Domain\CitationAliasMap;
 use KnowKit\Domain\{
     Decision,
     DomainFailure,
@@ -13,6 +14,7 @@ use KnowKit\Domain\{
     NodeRefs,
     Outcome,
     ResourceRef,
+    TenantId,
     Tombstone,
     Decimal,
 };
@@ -41,6 +43,7 @@ final class RightsGateTest extends TestCase
             $policy,
             TrainingTestSupport::allowDependencyStore(),
             new StrictRegexPiiRedactor(),
+            TrainingTestSupport::clock(),
         );
 
         $this->expectException(DomainFailure::class);
@@ -65,6 +68,7 @@ final class RightsGateTest extends TestCase
             $rightsPolicy,
             TrainingTestSupport::allowDependencyStore(),
             new StrictRegexPiiRedactor(),
+            TrainingTestSupport::clock(),
         );
 
         try {
@@ -80,6 +84,7 @@ final class RightsGateTest extends TestCase
             TrainingTestSupport::allowRightsPolicy(),
             TrainingTestSupport::allowDependencyStore(),
             new StrictRegexPiiRedactor(),
+            TrainingTestSupport::clock(),
         );
 
         $this->expectException(DomainFailure::class);
@@ -99,6 +104,7 @@ final class RightsGateTest extends TestCase
             TrainingTestSupport::allowRightsPolicy(),
             TrainingTestSupport::allowDependencyStore(),
             new StrictRegexPiiRedactor(),
+            TrainingTestSupport::clock(),
         );
 
         try {
@@ -127,6 +133,7 @@ final class RightsGateTest extends TestCase
             TrainingTestSupport::allowRightsPolicy(),
             TrainingTestSupport::denyDependencyStore(Decision::Deny, new NodeRefs($trace->scope->tenantId, [$blockedRef])),
             new StrictRegexPiiRedactor(),
+            TrainingTestSupport::clock(),
         );
 
         try {
@@ -150,10 +157,128 @@ final class RightsGateTest extends TestCase
             TrainingTestSupport::allowRightsPolicy(),
             TrainingTestSupport::allowDependencyStore(),
             new StrictRegexPiiRedactor(),
+            TrainingTestSupport::clock(),
         );
 
         $this->expectException(DomainFailure::class);
         $this->expectExceptionMessage('ancestor_revoked');
         $allowGate->admit($tombstonedTrace);
+    }
+
+    public function testStaleOrExpiredAccessReceiptFailsClosed(): void
+    {
+        $trace = TrainingTestSupport::makeTrace();
+        foreach (['2026-11-27T12:00:10Z', '2026-11-27T12:06:00Z'] as $nowIso) {
+            $gate = new ExportAdmissionGate(
+                TrainingTestSupport::allowAccessPolicy($trace->scope),
+                TrainingTestSupport::allowRightsPolicy(),
+                TrainingTestSupport::allowDependencyStore(),
+                new StrictRegexPiiRedactor(),
+                TrainingTestSupport::clock($nowIso),
+            );
+            try {
+                $gate->admit($trace);
+                self::fail('Expected POLICY_CHANGED for clock ' . $nowIso);
+            } catch (DomainFailure $failure) {
+                self::assertSame(Outcome::Denied, $failure->outcome);
+                self::assertSame('POLICY_CHANGED', $failure->errorCode);
+            }
+        }
+    }
+
+    public function testRejectsForeignEvidenceUncoveredSourceRefsAndUnadmittedAliasMap(): void
+    {
+        $scope = TrainingTestSupport::makeScope();
+        $foreignTenant = new TenantId('01JSC420000000000000000999');
+        $gate = new ExportAdmissionGate(
+            TrainingTestSupport::allowAccessPolicy($scope),
+            TrainingTestSupport::allowRightsPolicy(),
+            TrainingTestSupport::allowDependencyStore(),
+            new StrictRegexPiiRedactor(),
+            TrainingTestSupport::clock(),
+        );
+
+        // 1) Foreign tenant EvidenceSet.
+        $foreignEvidence = TrainingTestSupport::makeEvidenceSet($foreignTenant);
+        $foreignTrace = TrainingTestSupport::makeTrace(evidenceSet: $foreignEvidence);
+
+        // 2) Evidence fragment whose source is NOT covered by sourceRefs.
+        $uncoveredEvidence = TrainingTestSupport::makeEvidenceSet(
+            $scope->tenantId,
+            sourceId: '01JSR000000000000000000099',
+            sourceVersionId: '01JSV000000000000000000099',
+        );
+        $uncoveredTrace = TrainingTestSupport::makeTrace(evidenceSet: $uncoveredEvidence);
+
+        // 3) Evidence fragment whose sourceDigest mismatches sourceRefs.
+        $mismatchDigestEvidence = TrainingTestSupport::makeEvidenceSet(
+            $scope->tenantId,
+            sourceDigest: str_repeat('f', 64),
+        );
+        $mismatchDigestTrace = TrainingTestSupport::makeTrace(evidenceSet: $mismatchDigestEvidence);
+
+        // 4) citationAliasMap containing a foreign tenant's citation.
+        $foreignAliasMap = CitationAliasMap::fromEvidenceSet($foreignEvidence, TrainingTestSupport::validator());
+        $foreignAliasTrace = TrainingTestSupport::makeTrace(citationAliasMap: $foreignAliasMap);
+
+        // 5) citationAliasMap containing a same-tenant citation NOT present in evidenceSet.
+        $otherCitationEvidence = TrainingTestSupport::makeEvidenceSet(
+            $scope->tenantId,
+            citationId: '01JCT000000000000000000099',
+        );
+        $unadmittedAliasMap = CitationAliasMap::fromEvidenceSet($otherCitationEvidence, TrainingTestSupport::validator());
+        $unadmittedAliasTrace = TrainingTestSupport::makeTrace(citationAliasMap: $unadmittedAliasMap);
+
+        foreach ([
+            'foreign_evidence' => $foreignTrace,
+            'uncovered_source' => $uncoveredTrace,
+            'digest_mismatch' => $mismatchDigestTrace,
+            'foreign_alias' => $foreignAliasTrace,
+            'unadmitted_alias' => $unadmittedAliasTrace,
+        ] as $label => $badTrace) {
+            try {
+                $gate->admit($badTrace);
+                self::fail('Expected scope_mismatch for ' . $label);
+            } catch (DomainFailure $failure) {
+                self::assertSame(Outcome::Denied, $failure->outcome, $label);
+                self::assertSame('scope_mismatch', $failure->errorCode, $label);
+            }
+        }
+    }
+
+    public function testMessageRoleAllowlistAllowsKnownRolesAndRejectsArbitraryRoles(): void
+    {
+        $scope = TrainingTestSupport::makeScope();
+        $gate = new ExportAdmissionGate(
+            TrainingTestSupport::allowAccessPolicy($scope),
+            TrainingTestSupport::allowRightsPolicy(),
+            TrainingTestSupport::allowDependencyStore(),
+            new StrictRegexPiiRedactor(),
+            TrainingTestSupport::clock(),
+        );
+
+        $allowedTrace = TrainingTestSupport::makeTrace(
+            messages: [
+                ['role' => 'system', 'content' => 'Rules'],
+                ['role' => 'user', 'content' => 'Question'],
+                ['role' => 'tool', 'content' => 'Tool output'],
+                ['role' => 'assistant', 'content' => 'Answer [#1]'],
+            ],
+        );
+        self::assertCount(4, $gate->admit($allowedTrace)->messages);
+
+        foreach ([
+            TrainingTestSupport::makeTrace(messages: [['role' => 'developer', 'content' => 'x']]),
+            TrainingTestSupport::makeTrace(teacherMessages: [['role' => 'function', 'content' => 'x']]),
+            TrainingTestSupport::makeTrace(studentMessages: [['role' => 'admin', 'content' => 'x']]),
+        ] as $badTrace) {
+            try {
+                $gate->admit($badTrace);
+                self::fail('Expected invalid_message_role');
+            } catch (DomainFailure $failure) {
+                self::assertSame(Outcome::Denied, $failure->outcome);
+                self::assertSame('invalid_message_role', $failure->errorCode);
+            }
+        }
     }
 }

@@ -226,4 +226,74 @@ final class CatalogTest extends TestCase
             self::assertSame(1,$f->count('source_memberships'));
         });
     }
+
+    public function testOriginBoundaryRejectsTrailingDotsAndIpv6ZoneIdsAndCursorSecretsAreProtected(): void
+    {
+        $publicIp = ['93.184.216.34'];
+        foreach ([
+            'https://localhost./',
+            'https://svc.local./',
+            'https://metadata.internal./',
+            'https://0177.0.0.1./',
+            'https://127.0.0.1./',
+            'https://127.1./',
+            'https://127.1/',
+            'https://example.org./',
+            'https://[fe80::1%25eth0]/',
+            'https://[::1%25lo]/',
+        ] as $url) {
+            $this->rejects(static fn () => OriginBoundary::https($url, $publicIp), 'unsafe_origin', D\Outcome::Denied);
+        }
+
+        $secret = 'super-secret-cursor-key-material-32bytes!';
+        $cursor = new \KnowKit\Adapter\Postgres\Catalog\SignedPageCursor($secret);
+        ob_start();
+        var_dump($cursor);
+        $cursorDump = (string) ob_get_clean();
+        self::assertStringNotContainsString($secret, $cursorDump);
+
+        $this->expectException(\LogicException::class);
+        serialize($cursor);
+    }
+
+    public function testCatalogRepositoryAndQueriesRedactAndRefuseSerializationOfCursorSecret(): void
+    {
+        $secret = 'another-super-secret-cursor-key-material!';
+        foreach ([
+            [\KnowKit\Adapter\Postgres\Catalog\SignedPageCursor::class, 'secret'],
+            [\KnowKit\Adapter\Postgres\Catalog\PdoCatalogRepository::class, 'cursorSecret'],
+            [\KnowKit\Adapter\Postgres\Catalog\PdoCatalogQueries::class, 'cursorSecret'],
+        ] as [$class, $paramName]) {
+            $ctor = (new \ReflectionClass($class))->getConstructor();
+            self::assertNotNull($ctor);
+            $found = false;
+            foreach ($ctor->getParameters() as $param) {
+                if ($param->getName() === $paramName) {
+                    $found = true;
+                    self::assertNotEmpty($param->getAttributes(\SensitiveParameter::class), $class . '::$' . $paramName);
+                }
+            }
+            self::assertTrue($found, $class . '::$' . $paramName);
+        }
+
+        CatalogFixture::run(function (CatalogFixture $f) use ($secret): void {
+            $queries = new \KnowKit\Adapter\Postgres\Catalog\PdoCatalogQueries($f->db, $secret);
+            ob_start();
+            var_dump($queries);
+            $dump = (string) ob_get_clean();
+            self::assertStringNotContainsString($secret, $dump);
+
+            try {
+                serialize($queries);
+                self::fail('Expected LogicException serializing PdoCatalogQueries');
+            } catch (\LogicException) {
+            }
+
+            try {
+                serialize($f->repo);
+                self::fail('Expected LogicException serializing PdoCatalogRepository');
+            } catch (\LogicException) {
+            }
+        });
+    }
 }

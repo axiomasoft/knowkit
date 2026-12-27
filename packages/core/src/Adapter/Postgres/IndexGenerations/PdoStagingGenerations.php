@@ -3,6 +3,7 @@ declare(strict_types=1);
 namespace KnowKit\Adapter\Postgres\IndexGenerations;
 
 use KnowKit\Adapter\Postgres\Catalog\{Connection, PdoCatalogTransaction};
+use KnowKit\Adapter\Postgres\Support\PdoPolicyBindingReader;
 use KnowKit\Domain\ManifestCandidate as Candidate;
 use KnowKit\Domain as D;
 use KnowKit\Domain\Contract\{HashDomain, Jcs, JsonObject, StrictJson};
@@ -14,6 +15,8 @@ use KnowKit\Port\Outbox;
  */
 final readonly class PdoStagingGenerations
 {
+    private PdoPolicyBindingReader $policyBindings;
+
     /** Host-supplied application callbacks keep the Adapter -> Domain/Port boundary.
      * @param \Closure(D\Scope,D\ResourceRef,D\Operation): void $preparePolicy Outside SQL only.
      * @param \Closure(D\Scope,D\ResourceRef,D\Operation,JsonObject): void $requireAllow Local prepared-receipt validation only.
@@ -28,7 +31,10 @@ final readonly class PdoStagingGenerations
         private \Closure $verifyResources, private \Closure $verifyBackend, private \Closure $optionalProjections,
         private \Closure $createEvent, private Outbox $outbox,
         private ?\Closure $isSupportedLexicalProfile = null)
-    { if ($db !== $tx->db) { throw new \InvalidArgumentException('Shared catalog connection required'); } }
+    {
+        if ($db !== $tx->db) { throw new \InvalidArgumentException('Shared catalog connection required'); }
+        $this->policyBindings = new PdoPolicyBindingReader($db);
+    }
 
     /** Persist candidate identity and inventory before projection writes, for retry/reconciliation. */
     public function stage(D\Lease $lease, Candidate $candidate): void
@@ -136,8 +142,7 @@ final readonly class PdoStagingGenerations
             [$s->tenantId->value,$s->kbId->value,$w->get('generationId')])->fetchAll(\PDO::FETCH_COLUMN);
         foreach ($generations as $id) { $this->tx->lockGeneration(new D\GenerationId($id), D\LockMode::Update); }
         $this->tx->lockJob($lease->jobId, D\LockMode::Update);
-        $tenant = $this->db->row('SELECT serving_state FROM '.$this->db->table('tenants').' WHERE id=?', [$s->tenantId->value]);
-        if ($tenant === null || $tenant['serving_state'] !== 'ready') { throw new D\DomainFailure(D\Outcome::Unavailable, 'tenant_blocked'); }
+        $this->policyBindings->requireReadyTenant($s->tenantId);
         $binding = $this->current($lease, $candidate); $this->allow($lease, $candidate, $binding);
         $g = $this->generation($lease, $candidate); $check = $this->check($lease, $candidate);
         if (!in_array($g['state'], ['sealed','active','retired'], true) || $check === null || $check['receipt_json'] === null) {
@@ -185,30 +190,19 @@ final readonly class PdoStagingGenerations
     private function current(D\Lease $lease, Candidate $candidate): JsonObject
     {
         $s = $lease->scope;
-        $t = $this->db->row('SELECT * FROM ' . $this->db->table('tenants') . ' WHERE id=?', [$s->tenantId->value]);
-        $k = $this->db->row('SELECT * FROM ' . $this->db->table('knowledge_bases') . ' WHERE tenant_id=? AND id=?', [$s->tenantId->value, $s->kbId->value]);
-        if ($t === null || $t['serving_state'] !== 'ready' || $k === null || $k['removed_at'] !== null || (string)$k['kb_policy_epoch'] !== $s->policyEpoch->value) {
+        $t = $this->policyBindings->requireReadyTenant($s->tenantId, 'policy_changed', D\Outcome::Denied);
+        $k = $this->policyBindings->requireActiveKb($s->tenantId, $s->kbId, 'policy_changed', D\Outcome::Denied);
+        if ((string) $k['kb_policy_epoch'] !== $s->policyEpoch->value) {
             throw new D\DomainFailure(D\Outcome::Denied, 'policy_changed');
         }
-        $sourceIds = array_map(static fn (D\SourceId $id): string => $id->value, $this->sources($candidate));
-        $sourceRows = [];
-        if ($sourceIds !== []) {
-            foreach ($this->db->execute(
-                'SELECT s.id,s.lifecycle_epoch,s.source_policy_epoch FROM ' . $this->db->table('sources') . " s
-                WHERE s.tenant_id=? AND s.lifecycle_state='active' AND s.id IN (SELECT value FROM jsonb_array_elements_text(CAST(? AS jsonb)))
-                AND NOT EXISTS (SELECT 1 FROM " . $this->db->table('tombstones') . ' t WHERE t.tenant_id=s.tenant_id AND t.source_id=s.id)
-                AND EXISTS (SELECT 1 FROM ' . $this->db->table('source_memberships') . ' m WHERE m.tenant_id=s.tenant_id AND m.kb_id=? AND m.source_id=s.id)',
-                [$s->tenantId->value, json_encode($sourceIds, JSON_THROW_ON_ERROR), $s->kbId->value],
-            )->fetchAll(\PDO::FETCH_ASSOC) as $r) {
-                $sourceRows[$r['id']] = $r;
-            }
-        }
-        $sources = [];
-        foreach ($sourceIds as $id) {
-            $r = $sourceRows[$id] ?? null;
-            if ($r === null) { throw new D\DomainFailure(D\Outcome::Denied, 'source_changed'); }
-            $sources[] = new JsonObject(['sourceId'=>$id,'lifecycleEpoch'=>(string)$r['lifecycle_epoch'],'sourcePolicyEpoch'=>(string)$r['source_policy_epoch']]);
-        }
+        $sources = $this->policyBindings->sourceEpochs(
+            $s->tenantId,
+            $this->sources($candidate),
+            $s->kbId,
+            true,
+            'source_changed',
+            D\Outcome::Denied,
+        );
         $members = $candidate->manifest->toWire()->get('members');
         $versionIds = [];
         foreach ($members as $member) { $versionIds[$member->get('sourceVersionId')] = true; }
@@ -244,7 +238,7 @@ final readonly class PdoStagingGenerations
                 throw new D\DomainFailure(D\Outcome::Denied, 'source_changed');
             }
         }
-        return new JsonObject(['tenantPolicyEpoch'=>(string)$t['tenant_policy_epoch'],'kbPolicyEpoch'=>(string)$k['kb_policy_epoch'],'sources'=>$sources]);
+        return PdoPolicyBindingReader::binding((string) $t['tenant_policy_epoch'], (string) $k['kb_policy_epoch'], $sources);
     }
     private function prepare(D\Lease $lease, Candidate $candidate): void
     {

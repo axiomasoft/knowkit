@@ -66,10 +66,22 @@ def test_bom_rejects_linked_root_and_preserves_exact_inventory(tmp_path):
     builder.write_bom(runtime, ROOT)
     manifest = json.loads((runtime / "bom.json").read_text())
     assert manifest["files"] == {"data": sha256(b"data")}
+    assert manifest["buildInputs"]["deploy/_integrity.py"] == sha256(
+        (ROOT / "deploy/_integrity.py").read_bytes())
     assert manifest["buildInputs"]["deploy/worker/build_runtime.py"] == sha256(
         (ROOT / "deploy/worker/build_runtime.py").read_bytes())
     builder.write_bom(runtime, ROOT)
     assert json.loads((runtime / "bom.json").read_text()) == manifest
+    builder.write_bom(
+        runtime,
+        ROOT,
+        models=[{"path": "model.bin"}],
+        qualified_parser_profiles=["docling-pdf-text-v1"],
+    )
+    enriched = json.loads((runtime / "bom.json").read_text())
+    assert enriched["models"] == [{"path": "model.bin"}]
+    assert enriched["qualifiedParserProfiles"] == ["docling-pdf-text-v1"]
+    assert enriched["files"] == {"data": sha256(b"data")}
 
 
 def test_native_dependencies_are_not_duplicated_under_build_machine_paths(tmp_path, monkeypatch):
@@ -108,6 +120,7 @@ def test_fresh_seccomp_filter_denies_clone3_and_network_without_breaking_threads
     code = r'''
 import ctypes, ctypes.util, errno, socket, sys, threading
 from pathlib import Path
+from knowkit_worker.sandbox_probe import _check_seccomp_rules
 class Filter(ctypes.Structure):
     _fields_ = [('code', ctypes.c_ushort), ('jt', ctypes.c_ubyte),
                 ('jf', ctypes.c_ubyte), ('k', ctypes.c_uint)]
@@ -119,15 +132,41 @@ filters = (Filter * (len(raw) // ctypes.sizeof(Filter))).from_buffer_copy(raw)
 program = Program(len(filters), filters)
 seccomp = ctypes.CDLL(ctypes.util.find_library('seccomp'))
 seccomp.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
+seccomp.seccomp_syscall_resolve_name.restype = ctypes.c_int
 clone3 = seccomp.seccomp_syscall_resolve_name(b'clone3')
-assert clone3 >= 0
+clone_nr = seccomp.seccomp_syscall_resolve_name(b'clone')
+assert clone3 >= 0 and clone_nr >= 0
+denied_syscalls = [
+    'fsopen', 'fsconfig', 'fsmount', 'move_mount', 'open_tree', 'fspick',
+    'mount_setattr', 'pivot_root', 'chroot', 'process_vm_readv',
+    'process_vm_writev', 'open_by_handle_at', 'name_to_handle_at', 'kcmp',
+]
+resolved_denied = []
+for name in denied_syscalls:
+    nr = seccomp.seccomp_syscall_resolve_name(name.encode())
+    if nr >= 0:
+        resolved_denied.append((name, nr))
+assert len(resolved_denied) >= 7
 libc = ctypes.CDLL(None, use_errno=True)
 libc.prctl.argtypes = [ctypes.c_int, ctypes.c_ulong, ctypes.c_void_p,
                       ctypes.c_ulong, ctypes.c_ulong]
+assert _check_seccomp_rules() is False
 assert libc.prctl(38, 1, None, 0, 0) == 0  # PR_SET_NO_NEW_PRIVS
 assert libc.prctl(22, 2, ctypes.byref(program), 0, 0) == 0  # PR_SET_SECCOMP/FILTER
 assert libc.syscall(clone3, ctypes.c_void_p(), ctypes.c_size_t(0)) == -1
 assert ctypes.get_errno() == errno.ENOSYS
+# Every CLONE_NEW* flag must return EPERM (CLONE_THREAD without CLONE_SIGHAND prevents fork even if unfiltered).
+CLONE_THREAD = 0x00010000
+for flag in (0x00000080, 0x00020000, 0x02000000, 0x04000000, 0x08000000, 0x10000000, 0x20000000, 0x40000000):
+    ctypes.set_errno(0)
+    assert libc.syscall(clone_nr, flag | CLONE_THREAD, 0, 0, 0, 0) == -1, hex(flag)
+    assert ctypes.get_errno() == errno.EPERM, (hex(flag), ctypes.get_errno())
+# All newly added mount/namespace/cross-process syscalls must return EPERM.
+for name, nr in resolved_denied:
+    ctypes.set_errno(0)
+    assert libc.syscall(nr, 0, 0, 0, 0, 0, 0) == -1, name
+    assert ctypes.get_errno() == errno.EPERM, (name, ctypes.get_errno())
+assert _check_seccomp_rules() is True
 seen = []
 thread = threading.Thread(target=lambda: seen.append(True))
 thread.start()

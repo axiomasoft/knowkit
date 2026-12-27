@@ -5,6 +5,7 @@ namespace KnowKit\Bridge\Mcp\Server;
 
 use KnowKit\Domain\Contract\ContractViolation;
 use KnowKit\Domain\Contract\Jcs;
+use KnowKit\Domain\Contract\JsonObject;
 use KnowKit\Domain\Contract\StrictJson;
 use KnowKit\Domain\DomainFailure;
 use KnowKit\Domain\Outcome;
@@ -13,19 +14,29 @@ final readonly class StatelessMcpServer
 {
     public const PROTOCOL_VERSION = '2026-03-26';
 
+    /** @param list<McpMiddleware> $middlewares Executed strictly AFTER McpScopeAuthenticator::authenticate(). */
     public function __construct(
         private McpScopeAuthenticator $authenticator,
         private CanonicalToolRegistry $tools,
-        private ResourceTemplateHandler $resources,
-        private DirectivePromptHandler $prompts,
+        private McpResourceProvider $resources,
+        private McpPromptProvider $prompts,
         private int $cacheTtlMs = 300000,
         private string $cacheScope = 'tenant',
+        private array $middlewares = [],
+        private string $serverName = 'knowkit-mcp',
+        private string $serverVersion = '1.0.0',
     ) {
         if ($this->cacheTtlMs < 0) {
             throw new \InvalidArgumentException('cacheTtlMs must be non-negative');
         }
         if ($this->cacheScope !== 'tenant' && $this->cacheScope !== 'catalog') {
             throw new \InvalidArgumentException('cacheScope must be tenant or catalog');
+        }
+        foreach ($middlewares as $middleware) {
+            /** @var mixed $middleware */
+            if (!$middleware instanceof McpMiddleware) {
+                throw new \InvalidArgumentException('Middleware must implement McpMiddleware');
+            }
         }
     }
 
@@ -37,11 +48,11 @@ final readonly class StatelessMcpServer
         $id = null;
         try {
             $decoded = StrictJson::decode($rawJson);
-            if (!is_object($decoded)) {
+            if (!$decoded instanceof JsonObject) {
                 return Jcs::canonicalize($this->errorResponse(null, -32600, 'invalid_request'));
             }
             /** @var array<string, mixed> $request */
-            $request = json_decode(Jcs::canonicalize($decoded), true, 512, JSON_THROW_ON_ERROR);
+            $request = $decoded->toArray();
             $id = $request['id'] ?? null;
             if (!is_string($id) && !is_int($id) && $id !== null) {
                 $id = null;
@@ -51,6 +62,10 @@ final readonly class StatelessMcpServer
         } catch (ContractViolation $violation) {
             return Jcs::canonicalize($this->errorResponse($id, -32700, $violation->getMessage(), [
                 'knowkitCode' => $violation->getMessage(),
+            ]));
+        } catch (\Throwable) {
+            return Jcs::canonicalize($this->errorResponse($id, -32603, 'internal_error', [
+                'knowkitCode' => 'internal_error',
             ]));
         }
     }
@@ -74,31 +89,17 @@ final readonly class StatelessMcpServer
         $params = is_array($request['params'] ?? null) ? $request['params'] : [];
 
         try {
-            // Authenticate BEFORE parsing business arguments on every request (stateless boundary).
+            // Authenticate BEFORE parsing business arguments or running middleware on every request.
             $context = $this->authenticator->authenticate($transportHeaders);
 
-            $result = match ($method) {
-                'server/discover' => $this->discover($context),
-                'tools/list' => [
-                    'tools' => $this->tools->listTools(),
-                    'cache' => $this->cacheHint(),
-                ],
-                'tools/call' => $this->callTool($context, $params),
-                'resources/list' => [
-                    'resources' => $this->resources->list($context),
-                    'cache' => $this->cacheHint(),
-                ],
-                'resources/templates/list' => [
-                    'resourceTemplates' => $this->resources->templates(),
-                ],
-                'resources/read' => $this->readResource($context, $params),
-                'prompts/list' => [
-                    'prompts' => $this->prompts->list($context),
-                    'cache' => $this->cacheHint(),
-                ],
-                'prompts/get' => $this->getPrompt($context, $params),
-                default => throw new McpValidationException('method_not_found', ['method' => $method], -32601),
-            };
+            $dispatch = fn (AuthenticatedMcpContext $ctx, string $m, array $p): array => $this->dispatch($ctx, $m, $p);
+            for ($i = count($this->middlewares) - 1; $i >= 0; $i--) {
+                $middleware = $this->middlewares[$i];
+                $next = $dispatch;
+                $dispatch = static fn (AuthenticatedMcpContext $ctx, string $m, array $p): array => $middleware->handle($ctx, $m, $p, $next);
+            }
+
+            $result = $dispatch($context, $method, $params);
 
             return [
                 'jsonrpc' => '2.0',
@@ -122,7 +123,55 @@ final readonly class StatelessMcpServer
             return $this->errorResponse($id, -32602, $e->getMessage(), [
                 'knowkitCode' => $e->getMessage(),
             ]);
+        } catch (\Throwable) {
+            return $this->errorResponse($id, -32603, 'internal_error', [
+                'knowkitCode' => 'internal_error',
+            ]);
         }
+    }
+
+    /**
+     * @param array<string, mixed> $params
+     * @return array<string, mixed>
+     */
+    private function dispatch(AuthenticatedMcpContext $context, string $method, array $params): array
+    {
+        return match ($method) {
+            'initialize' => [
+                'protocolVersion' => self::PROTOCOL_VERSION,
+                'capabilities' => [
+                    'tools' => ['listChanged' => false],
+                    'resources' => ['subscribe' => false, 'listChanged' => false],
+                    'prompts' => ['listChanged' => false],
+                ],
+                'serverInfo' => [
+                    'name' => $this->serverName,
+                    'version' => $this->serverVersion,
+                ],
+                'stateless' => true,
+            ],
+            'ping' => ['status' => 'ok'],
+            'server/discover' => $this->discover($context),
+            'tools/list' => [
+                'tools' => $this->tools->listTools(),
+                'cache' => $this->cacheHint(),
+            ],
+            'tools/call' => $this->callTool($context, $params),
+            'resources/list' => [
+                'resources' => $this->resources->list($context),
+                'cache' => $this->cacheHint(),
+            ],
+            'resources/templates/list' => [
+                'resourceTemplates' => $this->resources->templates(),
+            ],
+            'resources/read' => $this->readResource($context, $params),
+            'prompts/list' => [
+                'prompts' => $this->prompts->list($context),
+                'cache' => $this->cacheHint(),
+            ],
+            'prompts/get' => $this->getPrompt($context, $params),
+            default => throw new McpValidationException('method_not_found', ['method' => $method], -32601),
+        };
     }
 
     /**

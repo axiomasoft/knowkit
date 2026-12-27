@@ -70,20 +70,7 @@ final readonly class SpanAssembler
                 self::fail('binding_mismatch');
             }
             // Chunking may take a subrange, but cannot fabricate a block's source range or geometry.
-            $contained = false;
-            foreach ($block->get('spans') as $original) {
-                if (
-                    $original->get('kind') === $loc->kind
-                    && $original->get($key) === $loc->unitId->value
-                    && $original->get('byteStart') <= $loc->byteStart
-                    && $original->get('byteEnd') >= $loc->byteEnd
-                    && ($loc->bbox === null || self::bboxMatches($loc->bbox, $original->get('bbox')))
-                ) {
-                    $contained = true;
-                    break;
-                }
-            }
-            if (!$contained) {
+            if (!$this->containsSpan($loc->blockId->value, $block, $loc)) {
                 self::fail('binding_mismatch');
             }
             try {
@@ -93,6 +80,49 @@ final readonly class SpanAssembler
             }
         }
         return implode($joiner ?? '', $parts);
+    }
+
+    private function containsSpan(string $blockId, JsonObject $block, \KnowKit\Domain\TextLocator $loc): bool
+    {
+        if (!isset($this->cache->blockSpans[$blockId])) {
+            $exact = [];
+            $byUnit = [];
+            foreach ($block->get('spans') as $original) {
+                $kind = (string) $original->get('kind');
+                $unitId = (string) $original->get($kind === 'page' ? 'pageId' : 'segmentId');
+                $start = (int) $original->get('byteStart');
+                $end = (int) $original->get('byteEnd');
+                $bbox = $original->get('bbox');
+                $unitBucket = $kind . ':' . $unitId;
+                $exact[$unitBucket . ':' . $start . ':' . $end][] = $bbox;
+                $byUnit[$unitBucket][] = ['start' => $start, 'end' => $end, 'bbox' => $bbox];
+            }
+            $this->cache->blockSpans[$blockId] = ['exact' => $exact, 'byUnit' => $byUnit];
+        }
+        $indexed = $this->cache->blockSpans[$blockId];
+        $unitBucket = $loc->kind . ':' . $loc->unitId->value;
+        $exactKey = $unitBucket . ':' . $loc->byteStart . ':' . $loc->byteEnd;
+        if (isset($indexed['exact'][$exactKey])) {
+            if ($loc->bbox === null) {
+                return true;
+            }
+            foreach ($indexed['exact'][$exactKey] as $origBbox) {
+                if (self::bboxMatches($loc->bbox, $origBbox)) {
+                    return true;
+                }
+            }
+        }
+        foreach ($indexed['byUnit'][$unitBucket] ?? [] as $entry) {
+            if (
+                $entry['start'] <= $loc->byteStart
+                && $entry['end'] >= $loc->byteEnd
+                && ($loc->bbox === null || self::bboxMatches($loc->bbox, $entry['bbox']))
+            ) {
+                return true;
+            }
+        }
+
+        return false;
     }
 
     private static function bboxMatches(\KnowKit\Domain\Bbox $bbox, mixed $original): bool

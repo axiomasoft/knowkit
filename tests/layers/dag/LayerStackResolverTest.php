@@ -440,4 +440,31 @@ final class LayerStackResolverTest extends TestCase
             compactFallbackTier: ResolutionTier::R0Outline,
         );
     }
+
+    public function testRejectsImmutableSealAndLockedKeysForNonTrustedDirectiveTiers(): void
+    {
+        $nonDirectiveCases = [
+            [TrustTier::CuratedReference, DeliveryMode::PinnedPrefix],
+            [TrustTier::UntrustedEvidence, DeliveryMode::VolatileSuffix],
+            [TrustTier::DynamicOverlay, DeliveryMode::VolatileSuffix],
+        ];
+
+        foreach ($nonDirectiveCases as [$tier, $delivery]) {
+            try {
+                $this->node('bad.seal', [], $tier, $delivery, MergeStrategy::ImmutableSeal);
+                self::fail('Expected invalid_trust_tier for ImmutableSeal on ' . $tier->value);
+            } catch (DomainFailure $e) {
+                self::assertSame(Outcome::Denied, $e->outcome);
+                self::assertSame('invalid_trust_tier', $e->errorCode);
+            }
+
+            try {
+                $this->node('bad.lock', [], $tier, $delivery, MergeStrategy::OverrideAllowed, DisclosureMode::VerbatimAllowed, ['safety.no_harm'], ['safety.no_harm' => false]);
+                self::fail('Expected invalid_trust_tier for non-empty lockedKeys on ' . $tier->value);
+            } catch (DomainFailure $e) {
+                self::assertSame(Outcome::Denied, $e->outcome);
+                self::assertSame('invalid_trust_tier', $e->errorCode);
+            }
+        }
+    }
 }

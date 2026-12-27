@@ -8,6 +8,7 @@ use KnowKit\Adapter\Postgres\Catalog\Connection;
 use KnowKit\Domain as D;
 use KnowKit\Domain\Contract\ContractValidator;
 use KnowKit\Domain\Contract\StrictJson;
+use KnowKit\Port\LazySelectionInventoryBuilder;
 use KnowKit\Port\SelectionCatalog;
 use KnowKit\Port\SelectionInventoryBuilder;
 
@@ -66,6 +67,9 @@ final readonly class PdoSelectionCatalog implements SelectionCatalog
             throw new D\DomainFailure(D\Outcome::Incompatible, 'manifest_mismatch');
         }
         $this->assertMemberships($snapshot, $generation, $manifest);
+        if ($this->inventoryBuilder instanceof LazySelectionInventoryBuilder) {
+            return $this->inventoryBuilder->buildLazy($snapshot, $candidate, $this->documents);
+        }
 
         return $this->inventoryBuilder->build($snapshot, $candidate, $this->documents);
     }

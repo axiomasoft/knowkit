@@ -64,15 +64,149 @@ final readonly class StrictRegexPiiRedactor implements PiiRedactor
         '/\b(?:тел(?:ефон)?|phone|mobile|mob|моб)\.?\s*[:#]?\s*\+?(?:[\s\-().]*\d){10,15}\b/ui',
     ];
 
+    public const DEFAULT_PROFILE_ID = 'strict-regex-v1';
+
+    private const GUARD_PRIVATE_KEY = 1;
+    private const GUARD_JWT = 2;
+    private const GUARD_PREFIX_API_KEY = 3;
+    private const GUARD_GHP = 4;
+    private const GUARD_AKIA = 5;
+    private const GUARD_BEARER = 6;
+    private const GUARD_ASSIGN_SECRET = 7;
+    private const GUARD_EMAIL = 8;
+    private const GUARD_SNILS = 9;
+    private const GUARD_INN = 10;
+    private const GUARD_PASSPORT_WORD = 11;
+    private const GUARD_SERIES_WORD = 12;
+    private const GUARD_PASSPORT_SIGN = 13;
+    private const GUARD_BARE_PASSPORT = 14;
+    private const GUARD_PLUS_PHONE = 15;
+    private const GUARD_EIGHT_PHONE = 16;
+    private const GUARD_PAREN_PHONE = 17;
+    private const GUARD_LABEL_PHONE = 18;
+
+    private const BUILTIN_GUARDS = [
+        self::GUARD_PRIVATE_KEY,
+        self::GUARD_JWT,
+        self::GUARD_PREFIX_API_KEY,
+        self::GUARD_GHP,
+        self::GUARD_AKIA,
+        self::GUARD_BEARER,
+        self::GUARD_ASSIGN_SECRET,
+        self::GUARD_EMAIL,
+        self::GUARD_SNILS,
+        self::GUARD_INN,
+        self::GUARD_PASSPORT_WORD,
+        self::GUARD_SERIES_WORD,
+        self::GUARD_PASSPORT_SIGN,
+        self::GUARD_BARE_PASSPORT,
+        self::GUARD_PLUS_PHONE,
+        self::GUARD_EIGHT_PHONE,
+        self::GUARD_PAREN_PHONE,
+        self::GUARD_LABEL_PHONE,
+    ];
+
+    private ProfileId $profileId;
+
+    /** @var list<array{pattern: string, replacement: string, guard: int}> */
+    private array $builtinRedactRules;
+
+    /** @var array<string, string> */
+    private array $extraRedactRules;
+
+    /** @var list<array{pattern: string, guard: int}> */
+    private array $builtinResidualPatterns;
+
+    /** @var list<string> */
+    private array $extraResidualPatterns;
+
+    /**
+     * @param array<string, string> $extraRedactRules Additional regex => replacement rules appended after built-in rules.
+     * @param list<string> $extraResidualPatterns Additional residual-PII regexes checked after built-in patterns.
+     */
+    public function __construct(
+        array $extraRedactRules = [],
+        array $extraResidualPatterns = [],
+        ?ProfileId $profileId = null,
+    ) {
+        $hasExtras = $extraRedactRules !== [] || $extraResidualPatterns !== [];
+        if ($hasExtras && ($profileId === null || $profileId->value === self::DEFAULT_PROFILE_ID)) {
+            throw new \InvalidArgumentException(
+                'Explicit custom ProfileId (not strict-regex-v1) required when supplying extra PII rules',
+            );
+        }
+
+        $builtinRedact = [];
+        $idx = 0;
+        foreach (self::REDACT_RULES as $pattern => $replacement) {
+            $builtinRedact[] = [
+                'pattern' => $pattern,
+                'replacement' => $replacement,
+                'guard' => self::BUILTIN_GUARDS[$idx],
+            ];
+            ++$idx;
+        }
+
+        $extras = [];
+        foreach ($extraRedactRules as $pattern => $replacement) {
+            /** @var int|string $pattern */
+            /** @var mixed $replacement */
+            if (!is_string($pattern) || !is_string($replacement) || @preg_match($pattern, '') === false) {
+                throw new \InvalidArgumentException('Valid regex pattern and string replacement required');
+            }
+            $extras[$pattern] = $replacement;
+        }
+
+        $builtinResidual = [];
+        foreach (self::RESIDUAL_PATTERNS as $i => $pattern) {
+            $builtinResidual[] = [
+                'pattern' => $pattern,
+                'guard' => self::BUILTIN_GUARDS[$i],
+            ];
+        }
+
+        $extraResiduals = [];
+        foreach ($extraResidualPatterns as $pattern) {
+            /** @var mixed $pattern */
+            if (!is_string($pattern) || @preg_match($pattern, '') === false) {
+                throw new \InvalidArgumentException('Valid residual regex pattern required');
+            }
+            $extraResiduals[] = $pattern;
+        }
+
+        $this->profileId = $profileId ?? new ProfileId(self::DEFAULT_PROFILE_ID);
+        $this->builtinRedactRules = $builtinRedact;
+        $this->extraRedactRules = $extras;
+        $this->builtinResidualPatterns = $builtinResidual;
+        $this->extraResidualPatterns = $extraResiduals;
+    }
+
     public function id(): ProfileId
     {
-        return new ProfileId('strict-regex-v1');
+        return $this->profileId;
     }
 
     public function redact(string $utf8): string
     {
+        if (preg_match('//u', $utf8) !== 1) {
+            throw new DomainFailure(Outcome::Denied, 'pii_redaction_failed');
+        }
         $result = $utf8;
-        foreach (self::REDACT_RULES as $pattern => $replacement) {
+        $hasDigits = strpbrk($result, '0123456789') !== false;
+        foreach ($this->builtinRedactRules as $rule) {
+            if (!self::guardPasses($rule['guard'], $result, $hasDigits)) {
+                continue;
+            }
+            $replaced = preg_replace($rule['pattern'], $rule['replacement'], $result, -1, $count);
+            if ($replaced === null) {
+                throw new DomainFailure(Outcome::Denied, 'pii_redaction_failed');
+            }
+            if ($count > 0) {
+                $result = $replaced;
+                $hasDigits = strpbrk($result, '0123456789') !== false;
+            }
+        }
+        foreach ($this->extraRedactRules as $pattern => $replacement) {
             $replaced = preg_replace($pattern, $replacement, $result);
             if ($replaced === null) {
                 throw new DomainFailure(Outcome::Denied, 'pii_redaction_failed');
@@ -85,7 +219,19 @@ final readonly class StrictRegexPiiRedactor implements PiiRedactor
 
     public function containsResidualPii(string $utf8): bool
     {
-        foreach (self::RESIDUAL_PATTERNS as $pattern) {
+        if (preg_match('//u', $utf8) !== 1) {
+            return true;
+        }
+        $hasDigits = strpbrk($utf8, '0123456789') !== false;
+        foreach ($this->builtinResidualPatterns as $entry) {
+            if (!self::guardPasses($entry['guard'], $utf8, $hasDigits)) {
+                continue;
+            }
+            if (preg_match($entry['pattern'], $utf8) !== 0) {
+                return true;
+            }
+        }
+        foreach ($this->extraResidualPatterns as $pattern) {
             if (preg_match($pattern, $utf8) !== 0) {
                 return true;
             }
@@ -102,5 +248,36 @@ final readonly class StrictRegexPiiRedactor implements PiiRedactor
         }
 
         return $redacted;
+    }
+
+    private static function guardPasses(int $guard, string $text, bool $hasDigits): bool
+    {
+        return match ($guard) {
+            self::GUARD_PRIVATE_KEY => str_contains($text, 'PRIVATE KEY'),
+            self::GUARD_JWT => str_contains($text, 'eyJ'),
+            self::GUARD_PREFIX_API_KEY => str_contains($text, 'sk-') || str_contains($text, 'pk-') || str_contains($text, 'rk-'),
+            self::GUARD_GHP => str_contains($text, 'ghp_'),
+            self::GUARD_AKIA => str_contains($text, 'AKIA'),
+            self::GUARD_BEARER => stripos($text, 'bearer') !== false,
+            self::GUARD_ASSIGN_SECRET => strpbrk($text, ':=') !== false
+                && (stripos($text, 'key') !== false || stripos($text, 'token') !== false),
+            self::GUARD_EMAIL => str_contains($text, '@'),
+            self::GUARD_SNILS => $hasDigits && str_contains($text, '-'),
+            self::GUARD_INN => $hasDigits && (stripos($text, 'inn') !== false || str_contains($text, "\xD0")),
+            self::GUARD_PASSPORT_WORD => $hasDigits && (stripos($text, 'passport') !== false || str_contains($text, "\xD0") || str_contains($text, "\xD1")),
+            self::GUARD_SERIES_WORD => $hasDigits && (stripos($text, 'series') !== false || str_contains($text, "\xD0") || str_contains($text, "\xD1")),
+            self::GUARD_PASSPORT_SIGN => $hasDigits && (str_contains($text, '#') || str_contains($text, '№')),
+            self::GUARD_BARE_PASSPORT => $hasDigits && strlen($text) >= 12,
+            self::GUARD_PLUS_PHONE => $hasDigits && str_contains($text, '+'),
+            self::GUARD_EIGHT_PHONE => $hasDigits && str_contains($text, '8'),
+            self::GUARD_PAREN_PHONE => $hasDigits && str_contains($text, '('),
+            self::GUARD_LABEL_PHONE => $hasDigits && (
+                stripos($text, 'phone') !== false
+                || stripos($text, 'mob') !== false
+                || str_contains($text, "\xD0")
+                || str_contains($text, "\xD1")
+            ),
+            default => true,
+        };
     }
 }

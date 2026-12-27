@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 namespace KnowKit\Adapter\LocalBlob;
 
-use KnowKit\Domain\{DomainFailure, Outcome};
+use KnowKit\Domain\{BlobRef, DomainFailure, Outcome};
 
 enum BlobCompressionCodec: int
 {
@@ -30,6 +30,50 @@ enum BlobCompressionCodec: int
         if ($ext !== null && !extension_loaded($ext)) {
             throw new DomainFailure(Outcome::Unavailable, 'missing_extension_' . $ext);
         }
+    }
+
+    /**
+     * @internal
+     * @param resource $handle
+     */
+    public function createEncoder(mixed $handle): BlobStreamEncoder
+    {
+        return new BlobStreamEncoder($this, $handle);
+    }
+
+    /**
+     * @internal
+     * @param resource $handle
+     */
+    public function createCompressedDecoder(
+        mixed $handle,
+        int $expectedLength,
+        ?\Closure $authorize = null,
+        ?BlobRef $ref = null,
+    ): CompressedBlobDecoder {
+        return match ($this) {
+            self::Gzip => new GzipBlobDecoder($handle, $expectedLength, $authorize, $ref),
+            self::Zstd => new ZstdBlobDecoder($handle, $expectedLength, $authorize, $ref),
+            self::None => throw new \LogicException('Compressed decoder requested for uncompressed codec'),
+        };
+    }
+
+    /**
+     * @internal
+     * @param resource $handle
+     */
+    public function createDecoder(
+        mixed $handle,
+        PrivateFilesystem $fs,
+        BlobRef $ref,
+        int $maxBytes,
+        int $expectedLength,
+        \Closure $authorize,
+    ): BlobDecoder {
+        return match ($this) {
+            self::None => new PlainBlobDecoder($handle, $fs, $ref, $maxBytes, $expectedLength, $authorize),
+            self::Gzip, self::Zstd => $this->createCompressedDecoder($handle, $expectedLength, $authorize, $ref),
+        };
     }
 
     public function encodeHeader(int $uncompressedLength): string

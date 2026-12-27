@@ -10,6 +10,7 @@ use KnowKit\Adapter\Postgres\Catalog\PdoCatalogTransaction;
 use KnowKit\Adapter\Postgres\Dependencies\NodeMetadata;
 use KnowKit\Adapter\Postgres\Dependencies\PdoDependencyStore;
 use KnowKit\Adapter\Postgres\Reading\PdoCitations;
+use KnowKit\Adapter\Postgres\Support\{PdoPolicyBindingReader, PgTime};
 use KnowKit\Domain as D;
 use KnowKit\Domain\Contract\Jcs;
 use KnowKit\Domain\Contract\JsonObject;
@@ -24,13 +25,53 @@ final readonly class PdoUsages implements DisclosureStore
         VALUES (?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT (tenant_id,disclosure_attempt_id) DO NOTHING
         SQL;
 
-    private const ANCESTORS_SQL = <<<'SQL'
-        WITH RECURSIVE ancestors(id) AS (
-            SELECT id::text COLLATE "C" FROM %s WHERE tenant_id=? AND id=?
-            UNION SELECT e.parent_id::text FROM %s e JOIN ancestors a ON e.child_id=a.id WHERE e.tenant_id=?
-        ) SELECT n.source_id,n.source_version_id FROM %s n
-        JOIN ancestors a ON a.id=n.id WHERE n.tenant_id=? ORDER BY n.id LIMIT 1025
+    private const ANCESTORS_MANY_SQL = <<<'SQL'
+        WITH RECURSIVE ancestors(root_id, id) AS (
+            SELECT n.id::text COLLATE "C", n.id::text COLLATE "C"
+            FROM %s n
+            WHERE n.tenant_id=? AND n.id IN (SELECT value::text FROM jsonb_array_elements_text(?::jsonb))
+            UNION
+            SELECT a.root_id, e.parent_id::text
+            FROM %s e
+            JOIN ancestors a ON e.child_id=a.id
+            WHERE e.tenant_id=?
+        ), ranked AS (
+            SELECT a.root_id, n.source_id, n.source_version_id,
+                   row_number() OVER (PARTITION BY a.root_id ORDER BY n.id) AS rn
+            FROM %s n
+            JOIN ancestors a ON a.id=n.id
+            WHERE n.tenant_id=?
+        )
+        SELECT root_id, source_id, source_version_id FROM ranked WHERE rn <= 1025
         SQL;
+
+    private const COLLECTIONS_MANY_SQL = <<<'SQL'
+        WITH ranked AS (
+            SELECT m.source_id, m.collection_id, c.ancestor_id,
+                   row_number() OVER (PARTITION BY m.source_id ORDER BY m.collection_id, c.ancestor_id) AS rn
+            FROM %s m
+            LEFT JOIN %s c ON c.tenant_id=m.tenant_id AND c.kb_id=m.kb_id AND c.descendant_id=m.collection_id
+            WHERE m.tenant_id=? AND m.kb_id=?
+              AND m.source_id IN (SELECT value::text FROM jsonb_array_elements_text(?::jsonb))
+        )
+        SELECT source_id, collection_id, ancestor_id FROM ranked WHERE rn <= 1025
+        SQL;
+
+    private const ASSERT_MEMBERS_SQL = <<<'SQL'
+        SELECT DISTINCT q.idx
+        FROM jsonb_to_recordset(?::jsonb) AS q(
+            idx integer, chunk_id text, source_id text, source_version_id text, revision_id text, chunk_set_id text
+        )
+        JOIN %s sm ON sm.tenant_id=? AND sm.kb_id=? AND sm.snapshot_id=? AND sm.generation_id=?
+          AND sm.source_id=q.source_id AND sm.source_version_id=q.source_version_id
+          AND sm.revision_id=q.revision_id AND sm.chunk_set_id=q.chunk_set_id
+        JOIN %s r ON r.tenant_id=sm.tenant_id AND r.id=sm.revision_id
+        JOIN %s b ON b.tenant_id=r.tenant_id AND b.id=r.ir_resource_id AND b.state='accepted'
+        JOIN %s c ON c.tenant_id=sm.tenant_id AND c.chunk_set_id=sm.chunk_set_id AND c.id=q.chunk_id
+        JOIN %s cb ON cb.tenant_id=c.tenant_id AND cb.id=c.canonical_payload_ref AND cb.state='accepted'
+        SQL;
+
+    private PdoPolicyBindingReader $policyBindings;
 
     public function __construct(
         private Connection $db,
@@ -40,6 +81,7 @@ final readonly class PdoUsages implements DisclosureStore
         if ($tx->db !== $db) {
             throw new \InvalidArgumentException('Shared transaction required');
         }
+        $this->policyBindings = new PdoPolicyBindingReader($db);
     }
 
     public function replay(D\Scope $scope, D\DisclosureRequest $request): ?D\DisclosureReplay
@@ -58,7 +100,7 @@ final readonly class PdoUsages implements DisclosureStore
         }
 
         return new D\DisclosureReplay(new D\UsageId($row['id']), $request->attemptId(),
-            self::instant($row['prepared_at']), new D\Sha256($row['evidence_digest']));
+            PgTime::instant((string) $row['prepared_at']), new D\Sha256($row['evidence_digest']));
     }
 
     public function plan(D\Scope $scope, D\SelectionRecord $record, D\DisclosureRequest $request): D\DisclosurePlan
@@ -73,17 +115,25 @@ final readonly class PdoUsages implements DisclosureStore
             $sources[$id->value] = $id;
         }
         $seenSources = [];
+        $distinctSources = [];
+        $chunkIds = [];
+        $seenChunks = [];
         foreach ($request->refs($record) as $ref) {
             $source = $ref->revisionRef->sourceRef;
             $scope->assertTenant($source->tenantId);
             $sources[$source->sourceId->value] = $source->sourceId;
             $this->resource($resources, $scope, 'source_version', $source->sourceVersionId);
-            $this->ancestors($scope, new D\ResourceRef($scope->tenantId, 'chunk', $ref->chunkId), $sources, $resources);
+            if (!isset($seenChunks[$ref->chunkId->value])) {
+                $chunkIds[] = $ref->chunkId->value;
+                $seenChunks[$ref->chunkId->value] = true;
+            }
             if (!isset($seenSources[$source->sourceId->value])) {
-                $this->collections($scope, $source->sourceId, $resources);
+                $distinctSources[] = $source->sourceId->value;
                 $seenSources[$source->sourceId->value] = true;
             }
         }
+        $this->ancestorsMany($scope, $chunkIds, $sources, $resources);
+        $this->collectionsMany($scope, $distinctSources, $resources);
         ksort($sources, SORT_STRING);
         $binding = $this->binding($scope, array_values($sources));
         if (Jcs::canonicalize($binding) !== Jcs::canonicalize($record->selection->policyBinding())) {
@@ -119,10 +169,15 @@ final readonly class PdoUsages implements DisclosureStore
             }
             $current = $this->plan($scope, $record, $request);
             $plan->requireSame($current);
-            $this->assertExact($scope, $record, $request);
-            $this->requireUsable($scope, $request->refs($record));
+            $refs = $request->refs($record);
+            $this->assertExact($scope, $record, $refs);
+            $this->requireUsable($scope, $refs);
+            $verifiedChunkIds = array_values(array_unique(array_map(
+                static fn (D\ChunkRef $ref): string => $ref->chunkId->value,
+                $refs,
+            )));
 
-            return $this->persist($scope, $record, $request, $current, $assemble);
+            return $this->persist($scope, $record, $request, $current, $assemble, $verifiedChunkIds);
         });
 
         /** @var D\Result<D\EvidenceSet|D\DisclosureReplay|D\Navigation\UnitDisclosure> $outcome */
@@ -133,6 +188,7 @@ final readonly class PdoUsages implements DisclosureStore
 
     /**
      * @param Closure(D\DisclosurePlan, D\UtcInstant): D\PreparedDisclosure $assemble
+     * @param list<string> $verifiedChunkIds
      */
     private function persist(
         D\Scope $scope,
@@ -140,18 +196,19 @@ final readonly class PdoUsages implements DisclosureStore
         D\DisclosureRequest $request,
         D\DisclosurePlan $current,
         Closure $assemble,
+        array $verifiedChunkIds,
     ): D\EvidenceSet|D\DisclosureReplay {
-        $now = self::instant((string) $this->db->execute('SELECT clock_timestamp()')->fetchColumn());
+        $now = PgTime::dbNow($this->db);
         $prepared = $assemble($current, $now);
         $prepared->requireRequest($record, $request, $now);
         $deadline = $prepared->deadline ?? throw new D\DomainFailure(D\Outcome::Incompatible, 'decision_receipt_required');
         if (!$this->insert($scope, $prepared)) {
             return $this->replay($scope, $request) ?? throw new D\DomainFailure(D\Outcome::Unknown, 'commit_unknown');
         }
-        $this->dependencies->recordUsage($prepared->usage);
+        $this->dependencies->recordUsageWithVerifiedAncestors($prepared->usage, $verifiedChunkIds);
         (new PdoCitations($this->db))->save($prepared);
         $this->appendEvent($prepared->event);
-        $finalNow = self::instant((string) $this->db->execute('SELECT clock_timestamp()')->fetchColumn());
+        $finalNow = PgTime::dbNow($this->db);
         if ($record->selection->expiresAt()->compare($finalNow) <= 0) {
             throw new D\DomainFailure(D\Outcome::Denied, 'selection_expired');
         }
@@ -188,8 +245,8 @@ final readonly class PdoUsages implements DisclosureStore
         $sources = [$source->sourceId->value => $source->sourceId];
         $resources = [];
         $this->resource($resources, $scope, 'source_version', $source->sourceVersionId);
-        $this->ancestors($scope, $root, $sources, $resources);
-        $this->collections($scope, $source->sourceId, $resources);
+        $this->ancestorsMany($scope, [$root->id->value], $sources, $resources);
+        $this->collectionsMany($scope, [$source->sourceId->value], $resources);
         ksort($sources, SORT_STRING);
         foreach ($sources as $id) {
             $this->resource($resources, $scope, 'source', $id);
@@ -243,19 +300,32 @@ final readonly class PdoUsages implements DisclosureStore
     }
 
     /**
+     * @param list<string> $rootIds
      * @param array<string, D\SourceId> $sources
      * @param array<string, D\ResourceRef> $resources
      */
-    private function ancestors(D\Scope $scope, D\ResourceRef $ref, array &$sources, array &$resources): void
+    private function ancestorsMany(D\Scope $scope, array $rootIds, array &$sources, array &$resources): void
     {
-        $sql = sprintf(self::ANCESTORS_SQL, $this->db->table('dependency_nodes'),
-            $this->db->table('dependency_edges'), $this->db->table('dependency_nodes'));
-        $rows = $this->db->execute($sql, [$scope->tenantId->value, $ref->id->value,
-            $scope->tenantId->value, $scope->tenantId->value])->fetchAll(\PDO::FETCH_ASSOC);
-        if (count($rows) > 1024) {
-            throw new D\DomainFailure(D\Outcome::Incompatible, 'limit_exceeded');
+        if ($rootIds === []) {
+            return;
         }
+        $sql = sprintf(self::ANCESTORS_MANY_SQL, $this->db->table('dependency_nodes'),
+            $this->db->table('dependency_edges'), $this->db->table('dependency_nodes'));
+        $stmt = $this->db->execute($sql, [
+            $scope->tenantId->value,
+            json_encode($rootIds, JSON_THROW_ON_ERROR),
+            $scope->tenantId->value,
+            $scope->tenantId->value,
+        ]);
+        $rows = $stmt->fetchAll(\PDO::FETCH_ASSOC);
+        $stmt->closeCursor();
+        $counts = [];
         foreach ($rows as $row) {
+            $rootId = (string) $row['root_id'];
+            $counts[$rootId] = ($counts[$rootId] ?? 0) + 1;
+            if ($counts[$rootId] > 1024) {
+                throw new D\DomainFailure(D\Outcome::Incompatible, 'limit_exceeded');
+            }
             $id = new D\SourceId($row['source_id']);
             $sources[$id->value] = $id;
             if ($row['source_version_id'] !== null) {
@@ -264,23 +334,42 @@ final readonly class PdoUsages implements DisclosureStore
         }
     }
 
-    /** @param array<string,D\ResourceRef> $resources */
-    private function collections(D\Scope $scope, D\SourceId $source, array &$resources): void
+    /**
+     * @param list<string> $sourceIds
+     * @param array<string, D\ResourceRef> $resources
+     */
+    private function collectionsMany(D\Scope $scope, array $sourceIds, array &$resources): void
     {
-        $rows = $this->db->execute('SELECT m.collection_id,c.ancestor_id FROM ' . $this->db->table('source_memberships')
-            . ' m LEFT JOIN ' . $this->db->table('collection_closure')
-            . ' c ON c.tenant_id=m.tenant_id AND c.kb_id=m.kb_id AND c.descendant_id=m.collection_id'
-            . ' WHERE m.tenant_id=? AND m.kb_id=? AND m.source_id=? ORDER BY m.collection_id,c.ancestor_id LIMIT 1025',
-            [$scope->tenantId->value, $scope->kbId->value, $source->value])->fetchAll(\PDO::FETCH_ASSOC);
-        if ($rows === []) {
-            throw new D\DomainFailure(D\Outcome::Denied, 'source_not_in_scope');
+        if ($sourceIds === []) {
+            return;
         }
-        if (count($rows) > 1024) {
-            throw new D\DomainFailure(D\Outcome::Incompatible, 'limit_exceeded');
-        }
+        $sql = sprintf(self::COLLECTIONS_MANY_SQL, $this->db->table('source_memberships'), $this->db->table('collection_closure'));
+        $stmt = $this->db->execute($sql, [
+            $scope->tenantId->value,
+            $scope->kbId->value,
+            json_encode($sourceIds, JSON_THROW_ON_ERROR),
+        ]);
+        $rows = $stmt->fetchAll(\PDO::FETCH_ASSOC);
+        $stmt->closeCursor();
+        $bySource = [];
         foreach ($rows as $row) {
-            foreach (array_filter([$row['collection_id'], $row['ancestor_id']]) as $id) {
-                $this->resource($resources, $scope, 'collection', new D\CollectionId($id));
+            $bySource[(string) $row['source_id']][] = $row;
+        }
+        foreach ($sourceIds as $sourceId) {
+            $sourceRows = $bySource[$sourceId] ?? [];
+            if ($sourceRows === []) {
+                throw new D\DomainFailure(D\Outcome::Denied, 'source_not_in_scope');
+            }
+            if (count($sourceRows) > 1024) {
+                throw new D\DomainFailure(D\Outcome::Incompatible, 'limit_exceeded');
+            }
+            foreach ($sourceRows as $row) {
+                if ($row['collection_id'] !== null) {
+                    $this->resource($resources, $scope, 'collection', new D\CollectionId((string) $row['collection_id']));
+                }
+                if ($row['ancestor_id'] !== null) {
+                    $this->resource($resources, $scope, 'collection', new D\CollectionId((string) $row['ancestor_id']));
+                }
             }
         }
     }
@@ -288,37 +377,22 @@ final readonly class PdoUsages implements DisclosureStore
     /** @param list<D\SourceId> $sources */
     private function binding(D\Scope $scope, array $sources): JsonObject
     {
-        $tenant = $this->db->row('SELECT tenant_policy_epoch,serving_state FROM ' . $this->db->table('tenants') . ' WHERE id=?', [$scope->tenantId->value]);
-        $kb = $this->db->row('SELECT kb_policy_epoch,removed_at FROM ' . $this->db->table('knowledge_bases') . ' WHERE tenant_id=? AND id=?',
-            [$scope->tenantId->value, $scope->kbId->value]);
-        if ($tenant === null || $tenant['serving_state'] !== 'ready' || $kb === null || $kb['removed_at'] !== null) {
-            throw new D\DomainFailure(D\Outcome::Denied, 'scope_unusable');
-        }
-        $epochs = [];
-        $byId = [];
-        if ($sources !== []) {
-            foreach ($this->db->execute(
-                'SELECT id,lifecycle_epoch,source_policy_epoch FROM ' . $this->db->table('sources') .
-                ' WHERE tenant_id=? AND id IN (SELECT value FROM jsonb_array_elements_text(CAST(? AS jsonb)))',
-                [$scope->tenantId->value, json_encode(array_map(static fn (D\SourceId $id): string => $id->value, $sources), JSON_THROW_ON_ERROR)],
-            )->fetchAll(\PDO::FETCH_ASSOC) as $row) {
-                $byId[$row['id']] = $row;
-            }
-        }
-        foreach ($sources as $source) {
-            $row = $byId[$source->value] ?? null;
-            if ($row === null) {
-                throw new D\DomainFailure(D\Outcome::Unknown, 'source_unknown');
-            }
-            $epochs[] = new JsonObject(['sourceId' => $source->value, 'sourcePolicyEpoch' => (string) $row['source_policy_epoch'],
-                'lifecycleEpoch' => (string) $row['lifecycle_epoch']]);
-        }
+        $tenant = $this->policyBindings->requireReadyTenant($scope->tenantId, 'scope_unusable', D\Outcome::Denied);
+        $kb = $this->policyBindings->requireActiveKb($scope->tenantId, $scope->kbId, 'scope_unusable', D\Outcome::Denied);
+        $epochs = $this->policyBindings->sourceEpochs(
+            $scope->tenantId,
+            $sources,
+            null,
+            true,
+            'source_unknown',
+            D\Outcome::Unknown,
+        );
 
-        return new JsonObject(['tenantPolicyEpoch' => (string) $tenant['tenant_policy_epoch'],
-            'kbPolicyEpoch' => (string) $kb['kb_policy_epoch'], 'sources' => $epochs]);
+        return PdoPolicyBindingReader::binding((string) $tenant['tenant_policy_epoch'], (string) $kb['kb_policy_epoch'], $epochs);
     }
 
-    private function assertExact(D\Scope $scope, D\SelectionRecord $record, D\DisclosureRequest $request): void
+    /** @param list<D\ChunkRef> $refs */
+    private function assertExact(D\Scope $scope, D\SelectionRecord $record, array $refs): void
     {
         $row = $this->db->row('SELECT s.manifest_digest,g.state FROM ' . $this->db->table('publication_snapshots')
             . ' s JOIN ' . $this->db->table('snapshot_generations') . ' sg ON sg.tenant_id=s.tenant_id AND sg.kb_id=s.kb_id AND sg.snapshot_id=s.id'
@@ -329,29 +403,59 @@ final readonly class PdoUsages implements DisclosureStore
             || !in_array($row['state'], ['sealed', 'active', 'retired'], true)) {
             throw new D\DomainFailure(D\Outcome::Incompatible, 'snapshot_mismatch');
         }
+        if ($refs === []) {
+            return;
+        }
         $metadata = new NodeMetadata($this->db, $this->tx);
-        foreach ($request->refs($record) as $ref) {
-            $actual = $metadata->resolve(new D\ResourceRef($scope->tenantId, 'chunk', $ref->chunkId));
+        $nodeRefs = [];
+        foreach ($refs as $ref) {
+            $nodeRefs[] = new D\ResourceRef($scope->tenantId, 'chunk', $ref->chunkId);
+        }
+        $resolved = $metadata->resolveMany($scope->tenantId, $nodeRefs);
+        $tuples = [];
+        $seenTuples = [];
+        foreach ($refs as $idx => $ref) {
+            $actual = $resolved[NodeMetadata::key($nodeRefs[$idx])];
             if (Jcs::canonicalize($actual['identity']) !== Jcs::canonicalize($ref->toWire())) {
                 throw new D\DomainFailure(D\Outcome::Incompatible, 'immutable_conflict');
             }
-            $this->assertMember($scope, $record, $ref);
+            $tupleKey = implode("\0", [
+                $ref->chunkId->value,
+                $ref->revisionRef->sourceRef->sourceId->value,
+                $ref->revisionRef->sourceRef->sourceVersionId->value,
+                $ref->revisionRef->documentRevisionId->value,
+                $ref->chunkSetId->value,
+            ]);
+            if (!isset($seenTuples[$tupleKey])) {
+                $seenTuples[$tupleKey] = true;
+                $tuples[] = [
+                    'idx' => count($tuples),
+                    'chunk_id' => $ref->chunkId->value,
+                    'source_id' => $ref->revisionRef->sourceRef->sourceId->value,
+                    'source_version_id' => $ref->revisionRef->sourceRef->sourceVersionId->value,
+                    'revision_id' => $ref->revisionRef->documentRevisionId->value,
+                    'chunk_set_id' => $ref->chunkSetId->value,
+                ];
+            }
         }
-    }
-
-    private function assertMember(D\Scope $scope, D\SelectionRecord $record, D\ChunkRef $ref): void
-    {
-        $row = $this->db->row('SELECT sm.id FROM ' . $this->db->table('snapshot_memberships') . ' sm'
-            . ' JOIN ' . $this->db->table('document_revisions') . ' r ON r.tenant_id=sm.tenant_id AND r.id=sm.revision_id'
-            . ' JOIN ' . $this->db->table('resource_ledger') . " b ON b.tenant_id=r.tenant_id AND b.id=r.ir_resource_id AND b.state='accepted'"
-            . ' JOIN ' . $this->db->table('chunks') . ' c ON c.tenant_id=sm.tenant_id AND c.chunk_set_id=sm.chunk_set_id AND c.id=?'
-            . ' JOIN ' . $this->db->table('resource_ledger') . " cb ON cb.tenant_id=c.tenant_id AND cb.id=c.canonical_payload_ref AND cb.state='accepted'"
-            . ' WHERE sm.tenant_id=? AND sm.kb_id=? AND sm.snapshot_id=? AND sm.generation_id=?'
-            . ' AND sm.source_id=? AND sm.source_version_id=? AND sm.revision_id=? AND sm.chunk_set_id=?',
-            [$ref->chunkId->value, $scope->tenantId->value, $scope->kbId->value, $record->snapshot->snapshotId->value,
-                $record->selection->generationId()->value, $ref->revisionRef->sourceRef->sourceId->value,
-                $ref->revisionRef->sourceRef->sourceVersionId->value, $ref->revisionRef->documentRevisionId->value, $ref->chunkSetId->value]);
-        if ($row === null) {
+        $sql = sprintf(
+            self::ASSERT_MEMBERS_SQL,
+            $this->db->table('snapshot_memberships'),
+            $this->db->table('document_revisions'),
+            $this->db->table('resource_ledger'),
+            $this->db->table('chunks'),
+            $this->db->table('resource_ledger'),
+        );
+        $stmt = $this->db->execute($sql, [
+            json_encode($tuples, JSON_THROW_ON_ERROR),
+            $scope->tenantId->value,
+            $scope->kbId->value,
+            $record->snapshot->snapshotId->value,
+            $record->selection->generationId()->value,
+        ]);
+        $matched = $stmt->fetchAll(\PDO::FETCH_COLUMN);
+        $stmt->closeCursor();
+        if (count($matched) !== count($tuples)) {
             throw new D\DomainFailure(D\Outcome::Incompatible, 'snapshot_membership_mismatch');
         }
     }
@@ -371,10 +475,5 @@ final readonly class PdoUsages implements DisclosureStore
     private function resource(array &$resources, D\Scope $scope, string $kind, D\Ulid $id): void
     {
         $resources[$kind . ':' . $id->value] = new D\ResourceRef($scope->tenantId, $kind, $id);
-    }
-
-    private static function instant(string $value): D\UtcInstant
-    {
-        return new D\UtcInstant((new \DateTimeImmutable($value))->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d\TH:i:s.u\Z'));
     }
 }

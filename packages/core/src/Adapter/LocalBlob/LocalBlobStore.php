@@ -88,23 +88,12 @@ final readonly class LocalBlobStore implements BlobStore
             $lock = $this->fs->lock($this->tenant->value . '/' . $r->sourceId->value . '/.locks/' . $r->resource->id->value);
             $state = $this->ledger->inspectWriter($r);
             $active = $state['writer']['state'] === 'active';
+            $encoder = null;
             if ($active) {
                 $handle = $this->fs->open($this->staging($r), true);
-                if ($this->codec !== BlobCompressionCodec::None) {
-                    $this->writeAll($handle, str_repeat("\0", BlobCompressionCodec::HEADER_BYTES));
-                }
-            }
-            $this->codec->assertAvailable();
-            $deflate = ($active && $this->codec === BlobCompressionCodec::Gzip) ? deflate_init(ZLIB_ENCODING_GZIP) : false;
-            if ($active && $this->codec === BlobCompressionCodec::Gzip && $deflate === false) {
-                throw new DomainFailure(Outcome::Unavailable, 'blob_io_failed');
-            }
-            $zstdCtx = null;
-            if ($active && $this->codec === BlobCompressionCodec::Zstd && function_exists('zstd_compress_init') && function_exists('zstd_compress_add')) {
-                $zstdCtx = @zstd_compress_init();
-                if ($zstdCtx === false || $zstdCtx === null) {
-                    throw new DomainFailure(Outcome::Unavailable, 'blob_io_failed');
-                }
+                $encoder = $this->codec->createEncoder($handle);
+            } else {
+                $this->codec->assertAvailable();
             }
             $hash = hash_init('sha256');
             $length = 0;
@@ -116,57 +105,9 @@ final readonly class LocalBlobStore implements BlobStore
                     throw new DomainFailure(Outcome::Incompatible, 'blob_size_limit');
                 }
                 hash_update($hash, $chunk);
-                if ($handle !== null) {
-                    if ($this->codec === BlobCompressionCodec::None) {
-                        $this->writeAll($handle, $chunk);
-                    } elseif ($this->codec === BlobCompressionCodec::Gzip && $deflate !== false) {
-                        $compressed = deflate_add($deflate, $chunk, ZLIB_NO_FLUSH);
-                        if ($compressed === false) {
-                            throw new DomainFailure(Outcome::Unavailable, 'blob_io_failed');
-                        }
-                        if ($compressed !== '') {
-                            $this->writeAll($handle, $compressed);
-                        }
-                    } elseif ($this->codec === BlobCompressionCodec::Zstd) {
-                        if ($zstdCtx !== null && function_exists('zstd_compress_add')) {
-                            $compressed = zstd_compress_add($zstdCtx, $chunk);
-                        } elseif (function_exists('zstd_compress')) {
-                            $compressed = zstd_compress($chunk);
-                        } else {
-                            throw new DomainFailure(Outcome::Unavailable, 'missing_extension_zstd');
-                        }
-                        if (!is_string($compressed)) {
-                            throw new DomainFailure(Outcome::Unavailable, 'blob_io_failed');
-                        }
-                        if ($compressed !== '') {
-                            $this->writeAll($handle, $compressed);
-                        }
-                    }
-                }
+                $encoder?->write($chunk);
             }
-            if ($handle !== null && $this->codec === BlobCompressionCodec::Gzip && $deflate !== false) {
-                $tail = deflate_add($deflate, '', ZLIB_FINISH);
-                if ($tail === false) {
-                    throw new DomainFailure(Outcome::Unavailable, 'blob_io_failed');
-                }
-                if ($tail !== '') {
-                    $this->writeAll($handle, $tail);
-                }
-            } elseif ($handle !== null && $this->codec === BlobCompressionCodec::Zstd && $zstdCtx !== null && function_exists('zstd_compress_add')) {
-                $tail = zstd_compress_add($zstdCtx, '', true);
-                if (!is_string($tail)) {
-                    throw new DomainFailure(Outcome::Unavailable, 'blob_io_failed');
-                }
-                if ($tail !== '') {
-                    $this->writeAll($handle, $tail);
-                }
-            }
-            if ($handle !== null && $this->codec !== BlobCompressionCodec::None) {
-                if (rewind($handle) === false) {
-                    throw new DomainFailure(Outcome::Unavailable, 'blob_io_failed');
-                }
-                $this->writeAll($handle, $this->codec->encodeHeader($length));
-            }
+            $encoder?->finish($length);
             $digest = new Sha256(hash_final($hash));
             $size = new Uint64((string) $length);
             if (
@@ -177,8 +118,10 @@ final readonly class LocalBlobStore implements BlobStore
             }
             $ref = new BlobRef($this->tenant, $r->sourceId, $digest, $size, $this->storageId, $r->resource->id->value, 'owned');
             $key = $this->key($ref);
+            $verifiedKey = false;
             if ($handle !== null) {
                 $this->fs->syncFile($handle);
+                VerifiedStream::verifyHandle($handle, $this->fs, $ref, $this->maxBytes, $this->codec);
                 fclose($handle);
                 $handle = null;
                 $this->ledger->finalizeIdentity($r, $digest, $size);
@@ -190,15 +133,19 @@ final readonly class LocalBlobStore implements BlobStore
                         fclose($existing);
                     }
                     $this->fs->remove($this->staging($r));
+                    $verifiedKey = true;
                 } else {
                     $this->fs->promote($this->staging($r), $key);
+                    $verifiedKey = true;
                 }
             }
-            $verify = $this->fs->open($key);
-            try {
-                VerifiedStream::verifyHandle($verify, $this->fs, $ref, $this->maxBytes);
-            } finally {
-                fclose($verify);
+            if (!$verifiedKey) {
+                $verify = $this->fs->open($key);
+                try {
+                    VerifiedStream::verifyHandle($verify, $this->fs, $ref, $this->maxBytes);
+                } finally {
+                    fclose($verify);
+                }
             }
             flock($lock, LOCK_UN);
             fclose($lock);
@@ -336,19 +283,5 @@ final readonly class LocalBlobStore implements BlobStore
             'knownExpiry' => null,
             'observedAt' => $this->clock->now()->value,
         ]), $this->validator);
-    }
-
-    /** @param resource $handle */
-    private function writeAll(mixed $handle, string $bytes): void
-    {
-        $offset = 0;
-        $total = strlen($bytes);
-        while ($offset < $total) {
-            $written = @fwrite($handle, substr($bytes, $offset));
-            if ($written === false || $written === 0) {
-                throw new DomainFailure(Outcome::Unavailable, 'blob_io_failed');
-            }
-            $offset += $written;
-        }
     }
 }

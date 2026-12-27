@@ -28,6 +28,7 @@ final readonly class Call
         $this->body = new D\FrozenJson($body);
     }
 
+    /** @param array<string, D\Ulid> $parameters */
     public static function operation(
         string $operation,
         JsonObject $body,
@@ -78,6 +79,7 @@ final readonly class Call
         return $target;
     }
 
+    /** @param array<array-key, mixed> $parameters */
     private function assertParameters(array $parameters): void
     {
         foreach ($parameters as $id) {
@@ -87,6 +89,7 @@ final readonly class Call
         }
     }
 
+    /** @return array<string, string> */
     private function headers(string $version): array
     {
         if ($this->route->mutation !== ($this->mutation !== null)) {

@@ -150,10 +150,17 @@ final class PostgresTest extends TestCase
             $consumer = new Consumer($tenant, PortFixture::validator(), new InvalidatingInbox($tenant, $inbox, $cache),
                 new PdoEventAuthority($f->db(), $tenant));
             self::assertSame('applied', $consumer->consume($event->canonical()));
-            self::assertNull($cache->memory->get($f->host->identity->scope, $cache->last->key));
+            $staleEntry = $cache->last;
+            self::assertNull($cache->memory->get($f->host->identity->scope, $staleEntry->key));
+            // Fresh lexical search now enforces sources.lifecycle_state='active' and excludes the revoked source.
+            $afterRevoke = $f->host->retrieve($f->query(), $f->selections, 'run-1', 30);
+            self::assertSame(D\Outcome::Empty, $afterRevoke->result->outcome);
+            // Even if a racing writer re-populates the stale entry, duplicate outbox delivery still evicts it
+            // and disclosure of the stale cache hit remains denied.
+            $cache->memory->put($f->host->identity->scope, $staleEntry);
             $hit = $f->select();
             self::assertSame('duplicate', $consumer->consume($event->canonical()));
-            self::assertNull($cache->memory->get($f->host->identity->scope, $cache->last->key));
+            self::assertNull($cache->memory->get($f->host->identity->scope, $staleEntry->key));
             self::assertSame(D\Outcome::Denied, $f->disclose($hit)->result->outcome);
         });
     }

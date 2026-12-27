@@ -3,12 +3,12 @@ declare(strict_types=1);
 
 namespace KnowKit\ContextCompilers\Compiler\Strategy;
 
-use KnowKit\ContextCompilers\Compiler\PromptCacheCompiler;
+use KnowKit\ContextCompilers\Contracts\CacheCompilationStrategy;
 use KnowKit\ContextCompilers\Domain\CacheProfile;
 use KnowKit\ContextCompilers\Domain\CompiledContextEnvelope;
 use KnowKit\Domain\Layers\ResolvedLayerStack;
 
-final readonly class ExplicitServerObjectStrategy
+final readonly class ExplicitServerObjectStrategy implements CacheCompilationStrategy
 {
     public function __construct(private ImplicitPrefixStrategy $fallback = new ImplicitPrefixStrategy())
     {
@@ -29,7 +29,7 @@ final readonly class ExplicitServerObjectStrategy
         ResolvedLayerStack $stack,
         int $expectedCohortCallsPerHour,
     ): CompiledContextEnvelope {
-        $prefix = PromptCacheCompiler::prefixTokens($base);
+        $prefix = $base->prefixTokens();
         if (
             $expectedCohortCallsPerHour < self::breakEvenCalls($profile)
             || $prefix < $profile->minCacheableTokens
@@ -37,10 +37,10 @@ final readonly class ExplicitServerObjectStrategy
             return $this->fallback->apply($base, $profile, $stack, $expectedCohortCallsPerHour);
         }
 
-        return PromptCacheCompiler::replace($base, [
-            'externalCacheKey' => 'kk-cache:' . $stack->sessionPrefixDigest->value,
-            'estimatedCachedTokens' => $prefix,
-            'estimatedUncachedTokens' => PromptCacheCompiler::totalTokens($base) - $prefix,
-        ]);
+        return $base->with(
+            externalCacheKey: 'kk-cache:' . $stack->sessionPrefixDigest->value,
+            estimatedCachedTokens: $prefix,
+            estimatedUncachedTokens: $base->totalTokens() - $prefix,
+        );
     }
 }

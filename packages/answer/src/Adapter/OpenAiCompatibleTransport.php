@@ -208,10 +208,38 @@ final readonly class OpenAiCompatibleTransport implements ModelTransport
             return null;
         }
 
-        return $this->requests->createRequest('POST', $deployment->endpoint)
+        $authName = 'Authorization';
+        $authValue = 'Bearer ' . $credential->reveal();
+        if ($deployment->authHeader !== null) {
+            /** @var mixed $pair */
+            $pair = ($deployment->authHeader)($credential);
+            if (
+                !is_array($pair)
+                || count($pair) !== 2
+                || !array_key_exists(0, $pair)
+                || !array_key_exists(1, $pair)
+                || !is_string($pair[0])
+                || !is_string($pair[1])
+            ) {
+                throw new A\TransportUnavailable(A\UnavailableComponent::Credentials);
+            }
+            try {
+                Deployment::validateHeader($pair[0], $pair[1], true);
+            } catch (\InvalidArgumentException) {
+                throw new A\TransportUnavailable(A\UnavailableComponent::Credentials);
+            }
+            [$authName, $authValue] = $pair;
+        }
+
+        $http = $this->requests->createRequest('POST', $deployment->endpoint)
             ->withHeader('Content-Type', 'application/json')
-            ->withHeader('Accept', 'application/json')
-            ->withHeader('Authorization', 'Bearer ' . $credential->reveal())
+            ->withHeader('Accept', 'application/json');
+        foreach ($deployment->extraHeaders as $headerName => $headerValue) {
+            $http = $http->withHeader($headerName, $headerValue);
+        }
+
+        return $http
+            ->withHeader($authName, $authValue)
             ->withBody($this->streams->createStream($request->bytes));
     }
 

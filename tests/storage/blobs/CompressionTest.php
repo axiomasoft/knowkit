@@ -216,4 +216,96 @@ final class CompressionTest extends TestCase
             $codec,
         );
     }
+
+    public function testUncompressedPayloadStartingWithMagicBytesCannotSmuggleHeader(): void
+    {
+        BlobFixture::run(function (BlobFixture $f): void {
+            $put = new Upload($f->store, $f->ledger->reserveWriter(...), $f->ledger->requireAccepted(...), $f->ledger->markUncertain(...));
+
+            // 1) Raw uncompressed bytes starting with KKBLOB1\0 + malformed short tail.
+            $shortSmuggle = BlobCompressionCodec::MAGIC . 'raw-uncompressed';
+            $ref1 = $put->put($f->reservation(410, 411), new Bytes($shortSmuggle));
+            self::assertSame(hash('sha256', $shortSmuggle), $ref1->digest->value);
+            self::assertSame((string) strlen($shortSmuggle), $ref1->byteLength->value);
+            self::assertSame($shortSmuggle, file_get_contents($f->path($ref1)));
+            self::assertSame($shortSmuggle, BlobFixture::read($f->store->open($ref1)));
+
+            // 2) Raw uncompressed bytes crafted to look like a valid KKBLOB1 gzip envelope wrapping a zip bomb!
+            $fakeBomb = gzencode(str_repeat("\0", 131072));
+            self::assertIsString($fakeBomb);
+            $craftedEnvelope = BlobCompressionCodec::Gzip->encodeHeader(131072) . $fakeBomb;
+            $ref2 = $put->put($f->reservation(412, 413), new Bytes($craftedEnvelope));
+            self::assertSame(hash('sha256', $craftedEnvelope), $ref2->digest->value);
+            self::assertSame((string) strlen($craftedEnvelope), $ref2->byteLength->value);
+            self::assertSame($craftedEnvelope, BlobFixture::read($f->store->open($ref2)));
+
+            // Even a Gzip-configured store opening that raw blob must return the exact raw bytes, never decompressing it.
+            $gzipStore = $this->makeCodecStore($f, BlobCompressionCodec::Gzip);
+            self::assertSame($craftedEnvelope, BlobFixture::read($gzipStore->open($ref2)));
+        });
+    }
+
+    public function testExplicitCodecVerificationAndHeaderBoundsAndZstdSliceCap(): void
+    {
+        self::assertLessThanOrEqual(4096, \KnowKit\Adapter\LocalBlob\ZstdBlobDecoder::COMPRESSED_SLICE_BYTES);
+        self::assertSame(67108864, D\SourceBytes::MAX_BYTES);
+
+        $root = sys_get_temp_dir() . '/knowkit-codec-verify-' . bin2hex(random_bytes(8));
+        mkdir($root, 0700);
+        try {
+            $fs = new PrivateFilesystem($root);
+            $payload = 'plain payload';
+            $ref = new D\BlobRef(
+                new D\TenantId(BlobFixture::id(1)),
+                new D\SourceId(BlobFixture::id(2)),
+                new D\Sha256(hash('sha256', $payload)),
+                new D\Uint64((string) strlen($payload)),
+                'local-v1',
+                BlobFixture::id(502),
+                'owned',
+            );
+
+            // Explicit Gzip expectedCodec must reject an uncompressed file even if raw bytes match ref.
+            $hPlain = $fs->open('plain.bin', true);
+            fwrite($hPlain, $payload);
+            fclose($hPlain);
+            $openPlain = $fs->open('plain.bin');
+            try {
+                VerifiedStream::verifyHandle($openPlain, $fs, $ref, 1048576, BlobCompressionCodec::Gzip);
+                self::fail('Expected digest_mismatch when expectedCodec is Gzip for plain file');
+            } catch (D\DomainFailure $e) {
+                self::assertSame(D\Outcome::Incompatible, $e->outcome);
+                self::assertSame('digest_mismatch', $e->errorCode);
+            } finally {
+                fclose($openPlain);
+            }
+
+            // Header claiming > SourceBytes::MAX_BYTES must be rejected even if caller passes higher $maxBytes.
+            $hugeLen = D\SourceBytes::MAX_BYTES + 1;
+            $hugeRef = new D\BlobRef(
+                new D\TenantId(BlobFixture::id(1)),
+                new D\SourceId(BlobFixture::id(2)),
+                new D\Sha256(str_repeat('a', 64)),
+                new D\Uint64((string) $hugeLen),
+                'local-v1',
+                BlobFixture::id(503),
+                'owned',
+            );
+            $hHuge = $fs->open('huge.bin', true);
+            fwrite($hHuge, BlobCompressionCodec::Gzip->encodeHeader($hugeLen) . (gzencode('x') ?: ''));
+            fclose($hHuge);
+            $openHuge = $fs->open('huge.bin');
+            try {
+                VerifiedStream::verifyHandle($openHuge, $fs, $hugeRef, $hugeLen + 1024);
+                self::fail('Expected digest_mismatch for header exceeding SourceBytes::MAX_BYTES');
+            } catch (D\DomainFailure $e) {
+                self::assertSame(D\Outcome::Incompatible, $e->outcome);
+                self::assertSame('digest_mismatch', $e->errorCode);
+            } finally {
+                fclose($openHuge);
+            }
+        } finally {
+            BlobFixture::removeTree($root);
+        }
+    }
 }

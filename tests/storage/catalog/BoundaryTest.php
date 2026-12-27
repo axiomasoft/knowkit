@@ -3,9 +3,10 @@ declare(strict_types=1);
 namespace KnowKit\Tests\Storage\Catalog;
 
 use KnowKit\Adapter\Postgres\Catalog\{Connection,Migrate};
-use KnowKit\Application\Catalog\SourceCommands;
+use KnowKit\Application\Catalog\{RemoveKnowledgeBase,SourceCommands};
 use KnowKit\Domain as D;
 use KnowKit\Domain\Contract\{Jcs,JsonObject};
+use KnowKit\Port\{KnowledgeBaseRemovalRepository,SourceCommandRepository};
 use PHPUnit\Framework\Attributes\Group;
 use PHPUnit\Framework\TestCase;
 require_once __DIR__.'/bootstrap.php';
@@ -86,6 +87,45 @@ final class BoundaryTest extends TestCase
             self::assertSame($calls,$f->owner->calls); self::assertSame(0,$f->count('collections')); self::assertSame(1,$f->count('idempotency_receipts'));
             try { $f->db->row('SELECT * FROM missing_table'); self::fail('Backend failure became absence'); }
             catch (D\DomainFailure $e) { self::assertSame(D\Outcome::Unavailable,$e->outcome); }
+        });
+    }
+
+    public function testTypedPortWiringForSourceCommandsAndKbRemoval(): void
+    {
+        CatalogFixture::run(function (CatalogFixture $f): void {
+            self::assertInstanceOf(SourceCommandRepository::class, $f->repo);
+            self::assertInstanceOf(KnowledgeBaseRemovalRepository::class, $f->repo);
+
+            $f->tenant();
+            $f->kb();
+            $scope = $f->scope();
+
+            $sourceCommands = SourceCommands::fromRepository($f->repo, $f->tx, $f->authority);
+            $source = $sourceCommands->register(
+                $scope,
+                new D\RegisterSource(new D\SourceId(CatalogFixture::id(2)), 'owner:typed', 'host:typed'),
+                $f->context('typed-src', '0'),
+            );
+            $f->resource();
+            $ref = new D\SourceVersionRef(
+                $scope->tenantId,
+                $source->sourceId,
+                new D\SourceVersionId(CatalogFixture::id(3)),
+                new D\SourceDigest(hash('sha256', 'synthetic bytes')),
+            );
+            $version = new D\SourceVersion(
+                $ref,
+                new D\BlobRef($scope->tenantId, $source->sourceId, $ref->sourceDigest, new D\Uint64('15'), 'test', 'object-300', 'owned'),
+                'text/plain',
+                'owner:rights',
+                $f->clock->now(),
+            );
+            $accepted = $sourceCommands->acceptVersion($scope, $version, $f->context('typed-ver', '0'));
+            self::assertEquals($version->ref, $accepted->ref);
+
+            $remove = new RemoveKnowledgeBase($f->repo, $f->repo, $f->tx, $f->authority);
+            $tasks = $remove->remove($scope, $f->context('typed-remove', '0'));
+            self::assertSame([], $tasks);
         });
     }
 }

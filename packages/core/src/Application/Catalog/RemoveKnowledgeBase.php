@@ -5,19 +5,22 @@ namespace KnowKit\Application\Catalog;
 
 use KnowKit\Domain\{CollectionFilter, LockMode, MutationContext, Operation, PageCursor, ResourceRef, Scope, Sha256};
 use KnowKit\Domain\Contract\Jcs;
-use KnowKit\Port\{CatalogRepository, CatalogTransaction};
+use KnowKit\Port\{CatalogRepository, CatalogTransaction, KnowledgeBaseRemovalRepository};
 
 final readonly class RemoveKnowledgeBase
 {
+    /**
+     * @param KnowledgeBaseRemovalRepository|\Closure(Scope, MutationContext): list<string> $removeMetadata
+     */
     public function __construct(
         private CatalogRepository $catalog,
-        private \Closure $removeMetadata,
+        private KnowledgeBaseRemovalRepository|\Closure $removeMetadata,
         private CatalogTransaction $transaction,
         private MutationAuthorizer $authority,
     ) {
     }
 
-    /** @return array<array-key, mixed> */
+    /** @return list<string> */
     public function remove(Scope $scope, MutationContext $context): array
     {
         $this->authority->prepare(
@@ -50,7 +53,9 @@ final readonly class RemoveKnowledgeBase
             $this->transaction->lockTenant($scope->tenantId, LockMode::Update);
             $this->transaction->lockKb($scope->kbId, LockMode::Update);
             $this->transaction->lockSources($ids, LockMode::Update);
-            return ($this->removeMetadata)($scope, $context);
+            return $this->removeMetadata instanceof KnowledgeBaseRemovalRepository
+                ? $this->removeMetadata->removeKnowledgeBase($scope, $context)
+                : ($this->removeMetadata)($scope, $context);
         });
     }
 }

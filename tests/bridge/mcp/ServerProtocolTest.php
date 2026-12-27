@@ -172,6 +172,14 @@ final class ServerProtocolTest extends TestCase
         ], $headers);
         self::assertCount(3, $templates['result']['resourceTemplates']);
 
+        $resourcesList = $server->handle([
+            'jsonrpc' => '2.0',
+            'id' => 'r1b',
+            'method' => 'resources/list',
+            'params' => [],
+        ], $headers);
+        self::assertSame([], $resourcesList['result']['resources']);
+
         $readDigest = $server->handle([
             'jsonrpc' => '2.0',
             'id' => 'r2',
@@ -238,25 +246,29 @@ final class ServerProtocolTest extends TestCase
         );
 
         $backend = $this->createBackend();
-        $policy = $this->allowPolicy($mode);
+        $clock = $this->fixedClock();
+        $policy = $this->allowPolicy($mode, $clock);
 
         return new StatelessMcpServer(
             $auth,
-            CanonicalToolRegistry::withDefaultTools($backend, $policy),
-            new ResourceTemplateHandler($backend, $policy),
-            new DirectivePromptHandler([$directive]),
+            CanonicalToolRegistry::withDefaultTools($backend, $policy, $clock),
+            new ResourceTemplateHandler($backend, $policy, $clock),
+            new DirectivePromptHandler([$directive], $policy, $clock),
         );
     }
 
-    private function allowPolicy(DisclosureMode $mode): AccessPolicy
+    private function fixedClock(): Clock
     {
-        $clock = new class implements Clock {
+        return new class implements Clock {
             public function now(): UtcInstant
             {
                 return new UtcInstant('2026-11-27T12:00:00Z');
             }
         };
+    }
 
+    private function allowPolicy(DisclosureMode $mode, Clock $clock): AccessPolicy
+    {
         return new ScopedAllowPolicy(
             InstanceId::fromString('support_faq'),
             new TenantId(self::TENANT_ID),
@@ -343,5 +355,52 @@ final class ServerProtocolTest extends TestCase
                 return ['uri' => "knowkit://{$context->instanceId->value}/{$kb}/citation/{$citationId}", 'mimeType' => 'application/json', 'text' => '{"verbatim":"secret"}'];
             }
         };
+    }
+
+    public function testMcpArgumentValidatorValidatesBooleanAndNestedObjects(): void
+    {
+        $validator = new \KnowKit\Bridge\Mcp\Server\McpArgumentValidator();
+        $schema = [
+            'type' => 'object',
+            'additionalProperties' => false,
+            'required' => ['includeMeta', 'options'],
+            'properties' => [
+                'includeMeta' => ['type' => 'boolean'],
+                'options' => [
+                    'type' => 'object',
+                    'additionalProperties' => false,
+                    'required' => ['strict'],
+                    'properties' => [
+                        'strict' => ['type' => 'boolean'],
+                        'limit' => ['type' => 'integer', 'minimum' => 1, 'maximum' => 10],
+                    ],
+                ],
+            ],
+        ];
+
+        $validated = $validator->validate($schema, [
+            'includeMeta' => true,
+            'options' => ['strict' => false, 'limit' => 5],
+        ]);
+        self::assertSame(['includeMeta' => true, 'options' => ['strict' => false, 'limit' => 5]], $validated);
+
+        $invalidCases = [
+            ['args' => ['includeMeta' => 'true', 'options' => ['strict' => true]], 'code' => 'invalid_type', 'field' => 'includeMeta'],
+            ['args' => ['includeMeta' => true, 'options' => ['strict' => 1]], 'code' => 'invalid_type', 'field' => 'options.strict'],
+            ['args' => ['includeMeta' => true, 'options' => []], 'code' => 'missing_required_field', 'field' => 'options.strict'],
+            ['args' => ['includeMeta' => true, 'options' => ['strict' => true, 'extra' => 1]], 'code' => 'unknown_field', 'field' => 'options.extra'],
+            ['args' => ['includeMeta' => true, 'options' => ['strict' => true, 'limit' => 1.5]], 'code' => 'non_integer_number', 'field' => 'options.limit'],
+            ['args' => ['includeMeta' => true, 'options' => ['a', 'b']], 'code' => 'invalid_type', 'field' => 'options'],
+        ];
+
+        foreach ($invalidCases as $case) {
+            try {
+                $validator->validate($schema, $case['args']);
+                self::fail('Expected McpValidationException for ' . $case['code']);
+            } catch (\KnowKit\Bridge\Mcp\Server\McpValidationException $e) {
+                self::assertSame($case['code'], $e->knowkitCode);
+                self::assertSame($case['field'], $e->data['field'] ?? null);
+            }
+        }
     }
 }

@@ -3,6 +3,7 @@ declare(strict_types=1);
 namespace KnowKit\Adapter\Postgres\Documents;
 
 use KnowKit\Adapter\Postgres\Catalog\{Connection, PdoCatalogTransaction};
+use KnowKit\Adapter\Postgres\Support\PgTime;
 use KnowKit\Domain\{Decimal, DocumentId, DocumentRevisionRef, DomainFailure, IrDocument, LocalId, Outcome, Parents, ResourceId, ResourceRef, TenantId, Ulid, UtcInstant};
 use KnowKit\Domain\Contract\{Jcs, JsonObject, StrictJson};
 use KnowKit\Port\Outbox;
@@ -75,46 +76,93 @@ final readonly class PdoDocumentStore
         if ($oldDocuments !== [] && $oldDocuments !== [$storage->documentId->value]) { self::fail('immutable_conflict'); }
         $this->insert('documents', ['tenant_id' => $tenant->value, 'id' => $storage->documentId->value,
             'revision_id' => $revision->documentRevisionId->value, 'logical_path' => $storage->logicalPath]);
+        $pageRows = [];
         foreach ($ir->get('pages') as $page) {
             $unit = $storage->pages[$page->get('pageId')];
-            $this->insert('pages', ['tenant_id' => $tenant->value, 'id' => $unit->id->value, 'document_id' => $storage->documentId->value,
-                'local_page_id' => $page->get('pageId'), 'physical_no' => $page->get('physicalNo'), 'printed_label' => $page->get('printedLabel'),
-                'text_resource_id' => $unit->textResourceId->value, 'text_digest' => $page->get('textDigest'), 'status' => $page->get('status'),
-                'width_millionths' => null, 'height_millionths' => null]);
+            $pageRows[] = [
+                'id' => $unit->id->value,
+                'local_page_id' => $page->get('pageId'),
+                'physical_no' => $page->get('physicalNo'),
+                'printed_label' => $page->get('printedLabel'),
+                'text_resource_id' => $unit->textResourceId->value,
+                'text_digest' => $page->get('textDigest'),
+                'status' => $page->get('status'),
+            ];
         }
+        $this->insertPagesBatch($tenant->value, $storage->documentId->value, $pageRows);
+
+        $segmentRows = [];
         foreach ($ir->get('segments') as $order => $segment) {
             $unit = $storage->segments[$segment->get('segmentId')];
-            $this->insert('segments', ['tenant_id' => $tenant->value, 'id' => $unit->id->value, 'document_id' => $storage->documentId->value,
-                'local_segment_id' => $segment->get('segmentId'), 'text_resource_id' => $unit->textResourceId->value,
-                'text_digest' => $segment->get('textDigest'), 'status' => $segment->get('status'), 'logical_order' => $order]);
+            $segmentRows[] = [
+                'id' => $unit->id->value,
+                'local_segment_id' => $segment->get('segmentId'),
+                'text_resource_id' => $unit->textResourceId->value,
+                'text_digest' => $segment->get('textDigest'),
+                'status' => $segment->get('status'),
+                'logical_order' => $order,
+            ];
         }
-        // SQL parent FKs are immediate. Insert parents first without rewriting reading_order.
-        $blocks = $children = []; $queue = [];
+        $this->insertSegmentsBatch($tenant->value, $storage->documentId->value, $segmentRows);
+
+        // SQL parent FKs are immediate. Insert parents by BFS depth level without rewriting reading_order.
+        $blocks = $children = [];
+        $level = [];
         foreach ($ir->get('blocks') as $block) {
-            $id = $block->get('blockId'); $blocks[$id] = $block;
-            if ($block->get('parentId') === null) { $queue[] = $id; }
-            else { $children[$block->get('parentId')][] = $id; }
+            $id = $block->get('blockId');
+            $blocks[$id] = $block;
+            if ($block->get('parentId') === null) {
+                $level[] = $id;
+            } else {
+                $children[$block->get('parentId')][] = $id;
+            }
         }
-        for ($index = 0; $index < count($queue); $index++) {
-            $id = $queue[$index]; $block = $blocks[$id]; $parent = $block->get('parentId');
-            $this->insert('blocks', ['tenant_id' => $tenant->value, 'id' => $storage->blocks[$id]->value,
-                'revision_id' => $revision->documentRevisionId->value, 'document_id' => $storage->documentId->value, 'local_block_id' => $id,
-                'parent_block_id' => $parent === null ? null : $storage->blocks[$parent]->value, 'kind' => $block->get('kind'),
-                'origin' => $block->get('origin'), 'provenance_json' => Jcs::canonicalize($block->get('provenance')),
-                'reading_order' => $block->get('order'), 'spans_json' => Jcs::canonicalize($block->get('spans')),
-                'structure_json' => Jcs::canonicalize($block->without('spans')->without('provenance'))]);
-            foreach ($children[$id] ?? [] as $child) { $queue[] = $child; }
+        $visited = 0;
+        while ($level !== []) {
+            $levelRows = [];
+            $nextLevel = [];
+            foreach ($level as $id) {
+                $visited++;
+                $block = $blocks[$id];
+                $parent = $block->get('parentId');
+                $levelRows[] = [
+                    'id' => $storage->blocks[$id]->value,
+                    'local_block_id' => $id,
+                    'parent_block_id' => $parent === null ? null : $storage->blocks[$parent]->value,
+                    'kind' => $block->get('kind'),
+                    'origin' => $block->get('origin'),
+                    'provenance_json' => Jcs::canonicalize($block->get('provenance')),
+                    'reading_order' => $block->get('order'),
+                    'spans_json' => Jcs::canonicalize($block->get('spans')),
+                    'structure_json' => Jcs::canonicalize($block->without('spans')->without('provenance')),
+                ];
+                foreach ($children[$id] ?? [] as $child) {
+                    $nextLevel[] = $child;
+                }
+            }
+            $this->insertBlocksBatch($tenant->value, $revision->documentRevisionId->value, $storage->documentId->value, $levelRows);
+            $level = $nextLevel;
         }
-        if (count($queue) !== count($blocks)) { self::fail('reference_cycle'); }
+        if ($visited !== count($blocks)) { self::fail('reference_cycle'); }
+
+        $assetRows = [];
         foreach ($ir->get('assets') as $asset) {
-            $meta = $storage->assets[$asset->get('assetId')]; $parent = $meta->parentBlockId?->value;
+            $meta = $storage->assets[$asset->get('assetId')];
+            $parent = $meta->parentBlockId?->value;
             if ($parent !== null && (!isset($blocks[$parent]) || !in_array($asset->get('assetId'), $blocks[$parent]->get('assetRefs') ?? [], true))) {
                 self::fail('asset_parent_mismatch');
             }
-            $this->insert('assets', ['tenant_id' => $tenant->value, 'id' => $meta->id->value, 'revision_id' => $revision->documentRevisionId->value,
-                'resource_id' => $meta->resourceId->value, 'media_type' => $asset->get('mediaType'), 'source_locators_json' => Jcs::canonicalize([$asset]),
-                'origin' => $meta->origin, 'parent_block_id' => $parent === null ? null : $storage->blocks[$parent]->value]);
+            $assetRows[] = [
+                'id' => $meta->id->value,
+                'resource_id' => $meta->resourceId->value,
+                'media_type' => $asset->get('mediaType'),
+                'source_locators_json' => Jcs::canonicalize([$asset]),
+                'origin' => $meta->origin,
+                'parent_block_id' => $parent === null ? null : $storage->blocks[$parent]->value,
+            ];
         }
+        $this->insertAssetsBatch($tenant->value, $revision->documentRevisionId->value, $assetRows);
+
         if ($inserted) {
             $this->outbox->append(($this->createEvent)($tenant, 'document_revision', $revision->documentRevisionId, new Decimal('0'),
                 'document_revision.accepted', $revision->toWire()->without('tenantId')));
@@ -158,9 +206,8 @@ final readonly class PdoDocumentStore
             $assets[$id] = new AssetStorage(new Ulid($asset['id']), new ResourceId($asset['resource_id']), $asset['origin'],
                 $parent === null ? null : new LocalId($localBlocks[$parent]));
         }
-        $instant = (new \DateTimeImmutable($row['created_at']))->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d\TH:i:s.u\Z');
         return new StoredDocument($revision, new DocumentStorage(new DocumentId($doc['id']), $doc['logical_path'], new ResourceId($row['ir_resource_id']),
-            new UtcInstant($instant), $pages, $segments, $blocks, $assets), $this->lineage->parents($tenant, $revision->documentRevisionId->value));
+            PgTime::instant((string) $row['created_at']), $pages, $segments, $blocks, $assets), $this->lineage->parents($tenant, $revision->documentRevisionId->value));
     }
 
     /** @param list<array{0: string, 1: string, 2: string}> $expected */
@@ -196,6 +243,150 @@ final readonly class PdoDocumentStore
         }
     }
 
+    /** @param list<array<string, mixed>> $rows */
+    private function insertPagesBatch(string $tenantId, string $documentId, array $rows): void
+    {
+        if ($rows === []) { return; }
+        $sql = 'INSERT INTO ' . $this->db->table('pages')
+            . ' (tenant_id,id,document_id,local_page_id,physical_no,printed_label,text_resource_id,text_digest,status,width_millionths,height_millionths)'
+            . ' SELECT ?,r.id,?,r.local_page_id,r.physical_no,r.printed_label,r.text_resource_id,r.text_digest,r.status,NULL,NULL'
+            . ' FROM jsonb_to_recordset(?::jsonb) AS r('
+            . 'id text,local_page_id text,physical_no bigint,printed_label text,text_resource_id text,text_digest text,status text)'
+            . ' ON CONFLICT DO NOTHING RETURNING id';
+        foreach (array_chunk($rows, 512) as $batch) {
+            $stmt = $this->db->execute($sql, [$tenantId, $documentId, json_encode($batch, JSON_THROW_ON_ERROR)]);
+            $inserted = $stmt->fetchAll(\PDO::FETCH_COLUMN);
+            $stmt->closeCursor();
+            if (count($inserted) < count($batch)) {
+                $this->verifyConflicts('pages', $tenantId, $batch, $inserted, [
+                    'document_id' => $documentId, 'width_millionths' => null, 'height_millionths' => null,
+                ]);
+            }
+        }
+    }
+
+    /** @param list<array<string, mixed>> $rows */
+    private function insertSegmentsBatch(string $tenantId, string $documentId, array $rows): void
+    {
+        if ($rows === []) { return; }
+        $sql = 'INSERT INTO ' . $this->db->table('segments')
+            . ' (tenant_id,id,document_id,local_segment_id,text_resource_id,text_digest,status,logical_order)'
+            . ' SELECT ?,r.id,?,r.local_segment_id,r.text_resource_id,r.text_digest,r.status,r.logical_order'
+            . ' FROM jsonb_to_recordset(?::jsonb) AS r('
+            . 'id text,local_segment_id text,text_resource_id text,text_digest text,status text,logical_order integer)'
+            . ' ON CONFLICT DO NOTHING RETURNING id';
+        foreach (array_chunk($rows, 512) as $batch) {
+            $stmt = $this->db->execute($sql, [$tenantId, $documentId, json_encode($batch, JSON_THROW_ON_ERROR)]);
+            $inserted = $stmt->fetchAll(\PDO::FETCH_COLUMN);
+            $stmt->closeCursor();
+            if (count($inserted) < count($batch)) {
+                $this->verifyConflicts('segments', $tenantId, $batch, $inserted, ['document_id' => $documentId]);
+            }
+        }
+    }
+
+    /** @param list<array<string, mixed>> $rows */
+    private function insertBlocksBatch(string $tenantId, string $revisionId, string $documentId, array $rows): void
+    {
+        if ($rows === []) { return; }
+        $sql = 'INSERT INTO ' . $this->db->table('blocks')
+            . ' (tenant_id,id,revision_id,document_id,local_block_id,parent_block_id,kind,origin,provenance_json,reading_order,spans_json,structure_json)'
+            . ' SELECT ?,r.id,?,?,r.local_block_id,r.parent_block_id,r.kind,r.origin,r.provenance_json::jsonb,r.reading_order,r.spans_json::jsonb,r.structure_json::jsonb'
+            . ' FROM jsonb_to_recordset(?::jsonb) AS r('
+            . 'id text,local_block_id text,parent_block_id text,kind text,origin text,provenance_json text,reading_order bigint,spans_json text,structure_json text)'
+            . ' ON CONFLICT DO NOTHING RETURNING id';
+        foreach (array_chunk($rows, 512) as $batch) {
+            $stmt = $this->db->execute($sql, [$tenantId, $revisionId, $documentId, json_encode($batch, JSON_THROW_ON_ERROR)]);
+            $inserted = $stmt->fetchAll(\PDO::FETCH_COLUMN);
+            $stmt->closeCursor();
+            if (count($inserted) < count($batch)) {
+                $this->verifyConflicts('blocks', $tenantId, $batch, $inserted, [
+                    'revision_id' => $revisionId, 'document_id' => $documentId,
+                ]);
+            }
+        }
+    }
+
+    /** @param list<array<string, mixed>> $rows */
+    private function insertAssetsBatch(string $tenantId, string $revisionId, array $rows): void
+    {
+        if ($rows === []) { return; }
+        $sql = 'INSERT INTO ' . $this->db->table('assets')
+            . ' (tenant_id,id,revision_id,resource_id,media_type,source_locators_json,origin,parent_block_id)'
+            . ' SELECT ?,r.id,?,r.resource_id,r.media_type,r.source_locators_json::jsonb,r.origin,r.parent_block_id'
+            . ' FROM jsonb_to_recordset(?::jsonb) AS r('
+            . 'id text,resource_id text,media_type text,source_locators_json text,origin text,parent_block_id text)'
+            . ' ON CONFLICT DO NOTHING RETURNING id';
+        foreach (array_chunk($rows, 512) as $batch) {
+            $stmt = $this->db->execute($sql, [$tenantId, $revisionId, json_encode($batch, JSON_THROW_ON_ERROR)]);
+            $inserted = $stmt->fetchAll(\PDO::FETCH_COLUMN);
+            $stmt->closeCursor();
+            if (count($inserted) < count($batch)) {
+                $this->verifyConflicts('assets', $tenantId, $batch, $inserted, ['revision_id' => $revisionId]);
+            }
+        }
+    }
+
+    /**
+     * @param list<array<string, mixed>> $batch
+     * @param array<int|string, mixed> $insertedIds
+     * @param array<string, mixed> $fixedColumns
+     */
+    private function verifyConflicts(string $table, string $tenantId, array $batch, array $insertedIds, array $fixedColumns): void
+    {
+        $insertedSet = [];
+        foreach ($insertedIds as $id) {
+            $insertedSet[(string) $id] = true;
+        }
+        $seenBatchIds = [];
+        $conflictRows = [];
+        $conflictIds = [];
+        foreach ($batch as $item) {
+            $id = (string) $item['id'];
+            $duplicateInBatch = isset($seenBatchIds[$id]);
+            $seenBatchIds[$id] = true;
+            if (!isset($insertedSet[$id]) || $duplicateInBatch) {
+                $conflictRows[] = $item;
+                $conflictIds[$id] = true;
+            }
+        }
+        if ($conflictRows === []) {
+            return;
+        }
+        $stmt = $this->db->execute(
+            'SELECT * FROM ' . $this->db->table($table)
+            . ' WHERE tenant_id=? AND id IN (SELECT value::text FROM jsonb_array_elements_text(?::jsonb))',
+            [$tenantId, json_encode(array_keys($conflictIds), JSON_THROW_ON_ERROR)],
+        );
+        $existing = [];
+        foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+            $existing[(string) $row['id']] = $row;
+        }
+        $stmt->closeCursor();
+        foreach ($conflictRows as $item) {
+            $id = (string) $item['id'];
+            $row = $existing[$id] ?? null;
+            if ($row === null) { self::fail('immutable_conflict'); }
+            $expected = ['tenant_id' => $tenantId] + $fixedColumns + $item;
+            $this->assertRowMatches($row, $expected);
+        }
+    }
+
+    /**
+     * @param array<string, mixed> $row
+     * @param array<string, mixed> $values
+     */
+    private function assertRowMatches(array $row, array $values): void
+    {
+        foreach ($values as $key => $value) {
+            if (str_ends_with($key, '_json')) {
+                if (Jcs::canonicalize(StrictJson::decode($row[$key], 67108864)) !== $value) { self::fail('immutable_conflict'); }
+            } elseif ($key === 'created_at') {
+                if (!PgTime::equals((string) $row[$key], (string) $value)) { self::fail('immutable_conflict'); }
+            } elseif ($value === null ? $row[$key] !== null : (string) $row[$key] !== (string) $value) { self::fail('immutable_conflict'); }
+        }
+    }
+
     /** @param array<string, mixed> $values */
     private function insert(string $table, array $values): bool
     {
@@ -205,15 +396,7 @@ final readonly class PdoDocumentStore
         if ($inserted) { return true; }
         $row = $this->db->row('SELECT * FROM ' . $this->db->table($table) . ' WHERE tenant_id=? AND id=?', [$values['tenant_id'], $values['id']]);
         if ($row === null) { self::fail('immutable_conflict'); }
-        foreach ($values as $key => $value) {
-            if (str_ends_with($key, '_json')) {
-                if (Jcs::canonicalize(StrictJson::decode($row[$key], 67108864)) !== $value) { self::fail('immutable_conflict'); }
-            } elseif ($key === 'created_at') {
-                $storedAt = (new \DateTimeImmutable((string) $row[$key]))->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d\TH:i:s.u\Z');
-                $expectedAt = (new \DateTimeImmutable((string) $value))->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d\TH:i:s.u\Z');
-                if ($storedAt !== $expectedAt) { self::fail('immutable_conflict'); }
-            } elseif ($value === null ? $row[$key] !== null : (string) $row[$key] !== (string) $value) { self::fail('immutable_conflict'); }
-        }
+        $this->assertRowMatches($row, $values);
         return false;
     }
 

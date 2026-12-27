@@ -5,21 +5,23 @@ namespace KnowKit\Bridge\Mcp\Server\Tools;
 
 use KnowKit\Bridge\Mcp\Server\AuthenticatedMcpContext;
 use KnowKit\Bridge\Mcp\Server\McpBackend;
+use KnowKit\Bridge\Mcp\Server\McpPolicyGuard;
+use KnowKit\Bridge\Mcp\Server\McpSchemaPatterns;
 use KnowKit\Bridge\Mcp\Server\McpTool;
-use KnowKit\Domain\DomainFailure;
 use KnowKit\Domain\Operation;
-use KnowKit\Domain\Outcome;
-use KnowKit\Domain\ResourceRef;
 use KnowKit\Port\AccessPolicy;
+use KnowKit\Port\Clock;
 
 final readonly class SearchLayeredTool implements McpTool
 {
-    private const ULID_PATTERN = '^[0-7][0-9A-HJKMNP-TV-Z]{25}$';
+    private McpPolicyGuard $policy;
 
     public function __construct(
         private McpBackend $backend,
-        private ?AccessPolicy $accessPolicy = null,
+        ?AccessPolicy $accessPolicy = null,
+        ?Clock $clock = null,
     ) {
+        $this->policy = new McpPolicyGuard($accessPolicy, $clock);
     }
 
     public function name(): string
@@ -46,7 +48,7 @@ final readonly class SearchLayeredTool implements McpTool
                 ],
                 'stackId' => [
                     'type' => 'string',
-                    'pattern' => self::ULID_PATTERN,
+                    'pattern' => McpSchemaPatterns::ULID,
                 ],
                 'topK' => [
                     'type' => 'integer',
@@ -63,13 +65,7 @@ final readonly class SearchLayeredTool implements McpTool
         $stackId = isset($arguments['stackId']) ? (string) $arguments['stackId'] : null;
         $topK = isset($arguments['topK']) ? (int) $arguments['topK'] : 10;
 
-        if ($this->accessPolicy === null) {
-            throw new DomainFailure(Outcome::Denied, 'policy_denied');
-        }
-        $this->accessPolicy->authorizeQuery($context->scope);
-        $resource = new ResourceRef($context->scope->tenantId, 'knowledge_base', $context->scope->kbId);
-        $receipt = $this->accessPolicy->decide($context->scope, $resource, Operation::Retrieve);
-        $receipt->requireAuthorized($context->scope, Operation::Retrieve, $resource);
+        $this->policy->authorizeKb($context, Operation::Retrieve, authorizeQuery: true);
 
         $result = $this->backend->searchLayered($context, $query, $stackId, $topK);
 

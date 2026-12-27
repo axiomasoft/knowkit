@@ -156,4 +156,70 @@ final class ContextTest extends TestCase
             Qa::remove($temporary);
         }
     }
+
+    public function testSpoofedQueryParametersAndUsageContextAreRejected(): void
+    {
+        $policy = Fixture::policy();
+        $identity = $this->createMock(HttpIdentity::class);
+        $identity->method('forUser')->willReturn(new Identity($policy));
+        $factory = new ContextFactory($identity);
+
+        // Spoofed query parameters including usageContext must fail closed.
+        foreach (['tenantId', 'actorId', 'usageContext', 'hostScopeHash'] as $field) {
+            $request = \Illuminate\Http\Request::create(
+                uri: '/v1/search?' . $field . '=forged-value',
+                method: 'POST',
+                server: ['CONTENT_TYPE' => 'application/json'],
+                content: json_encode(['query' => 'synthetic'], JSON_THROW_ON_ERROR),
+            );
+            $request->setUserResolver(static fn () => new \Illuminate\Auth\GenericUser(['id' => 'host-user']));
+
+            try {
+                $factory->fromRequest($request);
+                self::fail('Expected untrusted_context for query field ' . $field);
+            } catch (D\DomainFailure $failure) {
+                self::assertSame(D\Outcome::Denied, $failure->outcome, $field);
+                self::assertSame('untrusted_context', $failure->errorCode, $field);
+            }
+        }
+
+        // usageContext in JSON body must also be rejected by RequestBoundary.
+        $bodyRequest = Fixture::request(['query' => 'synthetic', 'usageContext' => 'forged']);
+        try {
+            $factory->fromRequest($bodyRequest);
+            self::fail('Expected untrusted_context for usageContext body field');
+        } catch (D\DomainFailure $failure) {
+            self::assertSame(D\Outcome::Denied, $failure->outcome);
+            self::assertSame('untrusted_context', $failure->errorCode);
+        }
+    }
+
+    public function testOversizedRequestBodyIsRejectedBeforeJsonDecode(): void
+    {
+        $policy = Fixture::policy();
+        $identity = $this->createMock(HttpIdentity::class);
+        $identity->method('forUser')->willReturn(new Identity($policy));
+        $factory = new ContextFactory($identity, maxBodyBytes: 64);
+
+        // 1) Actual body exceeds cap.
+        $bigRequest = Fixture::request(['query' => str_repeat('a', 128)]);
+        try {
+            $factory->fromRequest($bigRequest);
+            self::fail('Expected input_limit for oversized body');
+        } catch (D\DomainFailure $failure) {
+            self::assertSame(D\Outcome::Incompatible, $failure->outcome);
+            self::assertSame('input_limit', $failure->errorCode);
+        }
+
+        // 2) Declared Content-Length header exceeds cap before reading/decoding.
+        $headerRequest = Fixture::request(['query' => 'ok']);
+        $headerRequest->headers->set('Content-Length', '10000000');
+        try {
+            $factory->fromRequest($headerRequest);
+            self::fail('Expected input_limit for oversized Content-Length');
+        } catch (D\DomainFailure $failure) {
+            self::assertSame(D\Outcome::Incompatible, $failure->outcome);
+            self::assertSame('input_limit', $failure->errorCode);
+        }
+    }
 }
