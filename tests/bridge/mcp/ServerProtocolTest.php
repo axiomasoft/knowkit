@@ -344,4 +344,51 @@ final class ServerProtocolTest extends TestCase
             }
         };
     }
+
+    public function testMcpArgumentValidatorValidatesBooleanAndNestedObjects(): void
+    {
+        $validator = new \KnowKit\Bridge\Mcp\Server\McpArgumentValidator();
+        $schema = [
+            'type' => 'object',
+            'additionalProperties' => false,
+            'required' => ['includeMeta', 'options'],
+            'properties' => [
+                'includeMeta' => ['type' => 'boolean'],
+                'options' => [
+                    'type' => 'object',
+                    'additionalProperties' => false,
+                    'required' => ['strict'],
+                    'properties' => [
+                        'strict' => ['type' => 'boolean'],
+                        'limit' => ['type' => 'integer', 'minimum' => 1, 'maximum' => 10],
+                    ],
+                ],
+            ],
+        ];
+
+        $validated = $validator->validate($schema, [
+            'includeMeta' => true,
+            'options' => ['strict' => false, 'limit' => 5],
+        ]);
+        self::assertSame(['includeMeta' => true, 'options' => ['strict' => false, 'limit' => 5]], $validated);
+
+        $invalidCases = [
+            ['args' => ['includeMeta' => 'true', 'options' => ['strict' => true]], 'code' => 'invalid_type', 'field' => 'includeMeta'],
+            ['args' => ['includeMeta' => true, 'options' => ['strict' => 1]], 'code' => 'invalid_type', 'field' => 'options.strict'],
+            ['args' => ['includeMeta' => true, 'options' => []], 'code' => 'missing_required_field', 'field' => 'options.strict'],
+            ['args' => ['includeMeta' => true, 'options' => ['strict' => true, 'extra' => 1]], 'code' => 'unknown_field', 'field' => 'options.extra'],
+            ['args' => ['includeMeta' => true, 'options' => ['strict' => true, 'limit' => 1.5]], 'code' => 'non_integer_number', 'field' => 'options.limit'],
+            ['args' => ['includeMeta' => true, 'options' => ['a', 'b']], 'code' => 'invalid_type', 'field' => 'options'],
+        ];
+
+        foreach ($invalidCases as $case) {
+            try {
+                $validator->validate($schema, $case['args']);
+                self::fail('Expected McpValidationException for ' . $case['code']);
+            } catch (\KnowKit\Bridge\Mcp\Server\McpValidationException $e) {
+                self::assertSame($case['code'], $e->knowkitCode);
+                self::assertSame($case['field'], $e->data['field'] ?? null);
+            }
+        }
+    }
 }

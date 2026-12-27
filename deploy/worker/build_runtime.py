@@ -83,39 +83,50 @@ def seccomp(destination: Path) -> None:
         lib.seccomp_release(context)
 
 
-def _digest(path: Path) -> str:
-    descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
-    try:
-        info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise RuntimeError("non-regular or linked runtime entry")
-        digest = hashlib.sha256()
-        while chunk := os.read(descriptor, 1024 * 1024):
-            digest.update(chunk)
-        return digest.hexdigest()
-    finally:
-        os.close(descriptor)
+def _load_integrity():
+    import importlib.util
+
+    path = Path(__file__).resolve().parents[1] / "_integrity.py"
+    spec = importlib.util.spec_from_file_location("deploy_integrity", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load deploy integrity helper from {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
-def write_bom(root: Path, repo: Path) -> None:
+_integrity = _load_integrity()
+
+
+def write_bom(
+    root: Path,
+    repo: Path,
+    *,
+    models: list[object] | None = None,
+    qualified_parser_profiles: list[str] | None = None,
+) -> None:
     if not stat.S_ISDIR(root.lstat().st_mode):
         raise RuntimeError("invalid runtime root")
-    files = {}
-    for path in sorted(root.rglob("*")):
-        info = path.lstat()
-        if stat.S_ISDIR(info.st_mode):
-            continue
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise RuntimeError("non-regular or linked runtime entry")
-        if path != root / "bom.json":
-            files[path.relative_to(root).as_posix()] = _digest(path)
+    files = _integrity.collect_inventory(
+        root,
+        exclude={"bom.json"},
+        error_cls=RuntimeError,
+        error_message="non-regular or linked runtime entry",
+    )
+    build_inputs = (
+        "deploy/_integrity.py",
+        "deploy/worker/build_runtime.py",
+        "python/knowkit-worker/build_pdf_runtime.py",
+        "python/knowkit-worker/build_ocr_runtime.py",
+    )
     (root / "bom.json").write_text(json.dumps({
-        "schemaVersion": "worker-runtime-bom-1.0", "python": sys.version.split()[0],
+        "schemaVersion": "worker-runtime-bom-1.0",
+        "python": sys.version.split()[0],
         "lockDigest": hashlib.sha256((repo / "python/knowkit-worker/uv.lock").read_bytes()).hexdigest(),
-        "buildInputs": {name: hashlib.sha256((repo / name).read_bytes()).hexdigest() for name in (
-            "deploy/worker/build_runtime.py", "python/knowkit-worker/build_pdf_runtime.py",
-            "python/knowkit-worker/build_ocr_runtime.py")},
-        "models": [], "qualifiedParserProfiles": [], "files": files,
+        "buildInputs": {name: hashlib.sha256((repo / name).read_bytes()).hexdigest() for name in build_inputs},
+        "models": list(models) if models is not None else [],
+        "qualifiedParserProfiles": list(qualified_parser_profiles) if qualified_parser_profiles is not None else [],
+        "files": files,
     }, sort_keys=True, indent=2) + "\n")
 
 
@@ -210,7 +221,13 @@ def ignored_stdlib_entries(stdlib_root: Path, directory: str, names: list[str]) 
     return ignored
 
 
-def build(root: Path, repo: Path, *, requirements: tuple[str, ...] = ("knowkit-worker",)) -> None:
+def build(
+    root: Path,
+    repo: Path,
+    *,
+    requirements: tuple[str, ...] = ("knowkit-worker",),
+    write_manifest: bool = True,
+) -> None:
     if sys.version_info[:2] != (3, 12) or root.exists():
         raise RuntimeError("Python 3.12 and a new destination required")
     root.mkdir(mode=0o700, parents=True)
@@ -276,7 +293,8 @@ def build(root: Path, repo: Path, *, requirements: tuple[str, ...] = ("knowkit-w
                      encoding="utf-8")
     probe.chmod(0o755)
     seccomp(root / "seccomp.bpf")
-    write_bom(root, repo)
+    if write_manifest:
+        write_bom(root, repo)
 
 
 if __name__ == "__main__":

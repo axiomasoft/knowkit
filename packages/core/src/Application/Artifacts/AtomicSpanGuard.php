@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace KnowKit\Application\Artifacts;
 
+use KnowKit\Application\Validation\IndexedIrDocument;
 use KnowKit\Domain\{DomainFailure, IrDocument, LocalId, Outcome, TextLocator};
 use KnowKit\Domain\Artifacts\{DigestArtifact, PropositionSetArtifact, ProtectedAtom};
 use KnowKit\Domain\Contract\{Jcs, JsonObject};
@@ -15,25 +16,10 @@ final readonly class AtomicSpanGuard
     /** @return list<ProtectedAtom> */
     public function extractRequiredAtoms(IrDocument $ir): array
     {
-        $wire = $ir->toWire();
-        $pageTexts = [];
-        foreach ($wire->get('pages') as $page) {
-            if ($page instanceof JsonObject) {
-                $pageTexts[(string) $page->get('pageId')] = (string) $page->get('text');
-            }
-        }
-        $segmentTexts = [];
-        foreach ($wire->get('segments') as $segment) {
-            if ($segment instanceof JsonObject) {
-                $segmentTexts[(string) $segment->get('segmentId')] = (string) $segment->get('text');
-            }
-        }
+        $index = IndexedIrDocument::fromDocument($ir);
 
         $atoms = [];
-        foreach ($wire->get('blocks') as $block) {
-            if (!$block instanceof JsonObject) {
-                continue;
-            }
+        foreach ($index->blocks as $block) {
             $kind = (string) $block->get('kind');
             $isMandatoryKind = in_array($kind, self::MANDATORY_KINDS, true);
             $isMetadataAtomic = false;
@@ -47,7 +33,7 @@ final readonly class AtomicSpanGuard
                 continue;
             }
 
-            $content = $this->extractAtomContent($block, $pageTexts, $segmentTexts);
+            $content = $this->extractAtomContent($index, $block);
             if ($content === '') {
                 throw new DomainFailure(Outcome::Incompatible, 'atom_integrity_failed');
             }
@@ -125,32 +111,14 @@ final readonly class AtomicSpanGuard
         return false;
     }
 
-    /**
-     * @param array<string, string> $pageTexts
-     * @param array<string, string> $segmentTexts
-     */
-    private function extractAtomContent(JsonObject $block, array $pageTexts, array $segmentTexts): string
+    private function extractAtomContent(IndexedIrDocument $index, JsonObject $block): string
     {
-        $parts = [];
-        foreach ($block->get('spans') as $span) {
-            if (!$span instanceof JsonObject) {
-                continue;
-            }
-            $kind = (string) $span->get('kind');
-            $start = (int) $span->get('byteStart');
-            $end = (int) $span->get('byteEnd');
-            $unitText = $kind === 'page'
-                ? ($pageTexts[(string) $span->get('pageId')] ?? '')
-                : ($segmentTexts[(string) $span->get('segmentId')] ?? '');
-            if ($unitText !== '' && $end > $start && $end <= strlen($unitText)) {
-                $parts[] = substr($unitText, $start, $end - $start);
-            }
-        }
-        $joined = implode('', $parts);
+        $joined = $index->sliceBlockText($block, '');
         if ((string) $block->get('kind') === 'table' && $block->has('table')) {
             $canonicalTable = Jcs::canonicalize($block->get('table'));
             return $joined !== '' ? $joined . "\n" . $canonicalTable : $canonicalTable;
         }
+
         return $joined;
     }
 }

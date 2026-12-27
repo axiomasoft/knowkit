@@ -42,6 +42,7 @@ final readonly class Response
         );
     }
 
+    /** @param D\Result<object> $result */
     private static function deniedStatus(D\Result $result, Route $route): int
     {
         if ($result->errorCode === 'unauthenticated') {

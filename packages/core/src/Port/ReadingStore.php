@@ -23,7 +23,7 @@ interface ReadingStore
      * Recheck exact identity/lifecycle, the plan, object state and DB-clock freshness under ordered guards.
      * Persist Usage/outbox and return only after confirmed COMMIT. Closure does local validation only.
      * @param Closure(D\DisclosurePlan,D\UtcInstant):D\DisclosureDeadline $authorize
-     * @return D\Result<R\ReadResponse>|D\Result<D\DisclosureReplay>
+     * @return D\Result<R\ReadResponse|D\DisclosureReplay>
      */
     public function commit(
         D\Scope $scope,

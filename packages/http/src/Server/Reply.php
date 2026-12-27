@@ -12,6 +12,7 @@ final readonly class Reply
 {
     private ?D\FrozenJson $data;
 
+    /** @param D\Result<object> $result */
     public function __construct(
         public D\Result $result,
         ?JsonObject $data = null,

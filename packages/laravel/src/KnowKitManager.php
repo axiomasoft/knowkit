@@ -17,8 +17,11 @@ use KnowKit\Registry\ReadinessReport;
 /** Multi-instance manager for KnowKit in Laravel; never falls back silently to another instance. */
 final class KnowKitManager
 {
+    /** @var array<string, InstanceConfig> */
+    private readonly array $configs;
+
     /**
-     * @param array<string, array{
+     * @param array<string, InstanceConfig|array{
      *     id: InstanceId,
      *     preset: IsolationPreset,
      *     profile: ?HostProfile,
@@ -33,38 +36,46 @@ final class KnowKitManager
     public function __construct(
         private readonly InstanceRegistry $registry,
         private readonly string $defaultName,
-        private readonly array $configs,
+        array $configs,
         private readonly \Closure $jobsFactory,
         private readonly \Closure $consoleFactory,
-    ) {}
+    ) {
+        $normalized = [];
+        foreach ($configs as $name => $config) {
+            $normalized[$name] = $config instanceof InstanceConfig
+                ? $config
+                : InstanceConfig::fromArray($config);
+        }
+        $this->configs = $normalized;
+    }
 
     public function instance(?string $name = null): KnowledgeInstance
     {
         $target = $this->resolveName($name);
 
-        return $this->registry->get($this->configs[$target]['id']);
+        return $this->registry->get($this->configs[$target]->id);
     }
 
     public function credentials(?string $name = null): EnvironmentCredentials
     {
-        return $this->configs[$this->resolveName($name)]['credentials'];
+        return $this->configs[$this->resolveName($name)]->credentials;
     }
 
     public function jobs(?string $name = null): Jobs
     {
         $target = $this->resolveName($name);
-        if (!$this->configs[$target]['jobsEnabled']) {
+        if (!$this->configs[$target]->jobsEnabled) {
             throw new DomainFailure(outcome: Outcome::Incompatible, errorCode: 'jobs_disabled');
         }
 
-        return ($this->jobsFactory)($target, $this->configs[$target]['id']);
+        return ($this->jobsFactory)($target, $this->configs[$target]->id);
     }
 
     public function console(?string $name = null): ConsoleKernel
     {
         $target = $this->resolveName($name);
 
-        return ($this->consoleFactory)($target, $this->configs[$target]['id']);
+        return ($this->consoleFactory)($target, $this->configs[$target]->id);
     }
 
     public function registry(): InstanceRegistry
@@ -94,8 +105,8 @@ final class KnowKitManager
     {
         $registrars = [];
         foreach ($this->configs as $config) {
-            if ($config['httpEnabled']) {
-                $registrars[] = ['id' => $config['id'], 'registrar' => $config['registrar']];
+            if ($config->httpEnabled) {
+                $registrars[] = ['id' => $config->id, 'registrar' => $config->registrar];
             }
         }
 

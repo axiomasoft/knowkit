@@ -3,6 +3,7 @@ declare(strict_types=1);
 namespace KnowKit\Adapter\Postgres\Documents;
 
 use KnowKit\Adapter\Postgres\Catalog\{Connection, PdoCatalogTransaction};
+use KnowKit\Adapter\Postgres\Support\PgTime;
 use KnowKit\Domain\{Decimal, DocumentId, DocumentRevisionRef, DomainFailure, IrDocument, LocalId, Outcome, Parents, ResourceId, ResourceRef, TenantId, Ulid, UtcInstant};
 use KnowKit\Domain\Contract\{Jcs, JsonObject, StrictJson};
 use KnowKit\Port\Outbox;
@@ -158,9 +159,8 @@ final readonly class PdoDocumentStore
             $assets[$id] = new AssetStorage(new Ulid($asset['id']), new ResourceId($asset['resource_id']), $asset['origin'],
                 $parent === null ? null : new LocalId($localBlocks[$parent]));
         }
-        $instant = (new \DateTimeImmutable($row['created_at']))->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d\TH:i:s.u\Z');
         return new StoredDocument($revision, new DocumentStorage(new DocumentId($doc['id']), $doc['logical_path'], new ResourceId($row['ir_resource_id']),
-            new UtcInstant($instant), $pages, $segments, $blocks, $assets), $this->lineage->parents($tenant, $revision->documentRevisionId->value));
+            PgTime::instant((string) $row['created_at']), $pages, $segments, $blocks, $assets), $this->lineage->parents($tenant, $revision->documentRevisionId->value));
     }
 
     /** @param list<array{0: string, 1: string, 2: string}> $expected */
@@ -209,9 +209,7 @@ final readonly class PdoDocumentStore
             if (str_ends_with($key, '_json')) {
                 if (Jcs::canonicalize(StrictJson::decode($row[$key], 67108864)) !== $value) { self::fail('immutable_conflict'); }
             } elseif ($key === 'created_at') {
-                $storedAt = (new \DateTimeImmutable((string) $row[$key]))->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d\TH:i:s.u\Z');
-                $expectedAt = (new \DateTimeImmutable((string) $value))->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d\TH:i:s.u\Z');
-                if ($storedAt !== $expectedAt) { self::fail('immutable_conflict'); }
+                if (!PgTime::equals((string) $row[$key], (string) $value)) { self::fail('immutable_conflict'); }
             } elseif ($value === null ? $row[$key] !== null : (string) $row[$key] !== (string) $value) { self::fail('immutable_conflict'); }
         }
         return false;

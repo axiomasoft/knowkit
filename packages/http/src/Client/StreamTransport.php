@@ -31,14 +31,17 @@ final readonly class StreamTransport implements Transport
      */
     public const MAX_RESPONSE_BYTES = 11184812 + 262144 + 262144 + 65536;
 
+    /** @var array<string, string> */
+    private array $authenticationHeaders;
+
     /**
      * Host-owned authentication headers only; operation headers belong to Client.
      *
-     * @param array<string, string> $authenticationHeaders
+     * @param array<string, mixed> $authenticationHeaders
      */
     public function __construct(
         private string $baseUrl,
-        private array $authenticationHeaders = [],
+        array $authenticationHeaders = [],
     ) {
         $parts = parse_url($baseUrl);
         if ($parts === false || !in_array($parts['scheme'] ?? '', ['http', 'https'], true)
@@ -47,12 +50,15 @@ final readonly class StreamTransport implements Transport
             || preg_match('/[\x00-\x20\x7f]/', $baseUrl) || str_ends_with($baseUrl, '/')) {
             throw new \InvalidArgumentException('HTTP base URL required without credentials or trailing slash');
         }
+        $validated = [];
         foreach ($authenticationHeaders as $name => $value) {
             if (!in_array(strtolower($name), ['authorization', 'cookie'], true)
                 || !is_string($value) || preg_match('/[\x00-\x1f\x7f]/', $value)) {
                 throw new \InvalidArgumentException('Host authentication headers required');
             }
+            $validated[$name] = $value;
         }
+        $this->authenticationHeaders = $validated;
     }
 
     public function send(Request $request, int $timeoutMs): Response

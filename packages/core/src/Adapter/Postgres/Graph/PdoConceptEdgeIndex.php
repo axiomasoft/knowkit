@@ -5,7 +5,8 @@ declare(strict_types=1);
 namespace KnowKit\Adapter\Postgres\Graph;
 
 use KnowKit\Adapter\Postgres\Catalog\{Connection, PdoCatalogTransaction};
-use KnowKit\Domain\{ChunkId, ConceptEdge, LockMode, TenantId, Ulid, ValueGuard};
+use KnowKit\Adapter\Postgres\Support\TenantTxRunner;
+use KnowKit\Domain\{ChunkId, ConceptEdge, TenantId, Ulid, ValueGuard};
 use KnowKit\Port\ConceptEdgeIndex;
 
 /** PostgreSQL 17 adapter for snapshot-scoped concept_edges. */
@@ -31,8 +32,7 @@ final readonly class PdoConceptEdgeIndex implements ConceptEdgeIndex
         }
 
         $tenant = $tenantId instanceof TenantId ? $tenantId : new TenantId($tenantId->value);
-        $this->tx->run(function () use ($tenant, $kbId, $snapshotId, $edges): void {
-            $this->tx->lockTenant($tenant, LockMode::Update);
+        (new TenantTxRunner($this->tx, $tenant))->write(function () use ($tenant, $kbId, $snapshotId, $edges): void {
             $table = $this->db->table('concept_edges');
             foreach (array_chunk($edges, self::INSERT_BATCH) as $batch) {
                 $placeholders = implode(', ', array_fill(0, count($batch), '(?, ?, ?, ?, ?, ?, ?, ?)'));

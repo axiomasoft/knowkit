@@ -6,16 +6,28 @@ then --model-root <same-directory> --destination <new-runtime-root> offline.
 The output extends P6.1's sandbox runtime; models and notices enter its BOM.
 """
 
+from __future__ import annotations
+
 import argparse
 import importlib.util
 import json
 from pathlib import Path
 import shutil
+from types import ModuleType
 import urllib.parse
 import urllib.request
 
 from knowkit_worker.parsers.pdf.qualification import record, verify_dependencies, verify_models
 from knowkit_worker.protocol import sha256
+
+
+def _load_module(name: str, path: Path) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load module {name!r} from {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
@@ -44,14 +56,12 @@ def fetch(root: Path) -> None:
     verify_models(root)
 
 
-def build(root: Path, models: Path) -> None:
+def build(root: Path, models: Path, *, write_manifest: bool = True) -> None:
     verify_dependencies()
     verify_models(models)
     repo = Path(__file__).resolve().parents[2]
-    spec = importlib.util.spec_from_file_location("base_worker_build", repo / "deploy/worker/build_runtime.py")
-    base = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(base)
-    base.build(root, repo)
+    base = _load_module("base_worker_build", repo / "deploy/worker/build_runtime.py")
+    base.build(root, repo, write_manifest=False)
     site = root / "runtime/lib/python3.12/site-packages"
     target = site / "knowkit_worker/parsers/pdf/models"
     shutil.copytree(models, target)
@@ -62,11 +72,13 @@ def build(root: Path, models: Path) -> None:
         "components": record()["transitiveComponents"],
         "modelAssets": record()["modelAssets"],
     }, sort_keys=True, indent=2) + "\n")
-    base.write_bom(root, repo)
-    bom_path = root / "bom.json"
-    bom = json.loads(bom_path.read_text())
-    bom.update(models=record()["modelAssets"], qualifiedParserProfiles=["docling-pdf-text-v1"])
-    bom_path.write_text(json.dumps(bom, sort_keys=True, indent=2) + "\n")
+    if write_manifest:
+        base.write_bom(
+            root,
+            repo,
+            models=record()["modelAssets"],
+            qualified_parser_profiles=["docling-pdf-text-v1"],
+        )
 
 
 if __name__ == "__main__":

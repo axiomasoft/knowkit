@@ -28,16 +28,20 @@ final class Sapi
         echo $response->body;
     }
 
+    /**
+     * @param array<string, mixed> $server
+     * @return array<string, string>
+     */
     private static function headers(array $server): array
     {
         $headers = [];
         foreach ($server as $key => $value) {
-            if (str_starts_with($key, 'HTTP_')) {
+            if (str_starts_with($key, 'HTTP_') && is_string($value)) {
                 $headers[str_replace('_', '-', substr($key, 5))] = $value;
             }
         }
         foreach (['CONTENT_TYPE', 'CONTENT_LENGTH'] as $key) {
-            if (isset($server[$key])) {
+            if (isset($server[$key]) && is_string($server[$key])) {
                 $headers[str_replace('_', '-', $key)] = $server[$key];
             }
         }

@@ -1,22 +1,33 @@
 #!/usr/bin/env python3
 """Extend the qualified PDF sandbox image with a verified offline OCR inventory."""
 
+from __future__ import annotations
+
 import argparse
 import importlib.util
 import json
 from pathlib import Path
 import shutil
+from types import ModuleType
 
 from knowkit_worker.ocr.qualification import record, verify_native
+
+
+def _load_module(name: str, path: Path) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(name, path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load module {name!r} from {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def build(destination: Path, models: Path, native: Path) -> None:
     verify_native(native)
     worker = Path(__file__).parent
-    spec = importlib.util.spec_from_file_location("pdf_runtime_build", worker / "build_pdf_runtime.py")
-    pdf = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(pdf)
-    pdf.build(destination, models)
+    repo = worker.parents[1]
+    pdf = _load_module("pdf_runtime_build", worker / "build_pdf_runtime.py")
+    pdf.build(destination, models, write_manifest=False)
     site = destination / "runtime/lib/python3.12/site-packages"
     shutil.copytree(native, site / "knowkit_worker/ocr/native")
     sbom_path = destination / "sbom.json"
@@ -24,16 +35,13 @@ def build(destination: Path, models: Path, native: Path) -> None:
     sbom["schemaVersion"] = "knowkit-ocr-sbom-1.0"
     sbom["ocr"] = record()
     sbom_path.write_text(json.dumps(sbom, sort_keys=True, indent=2) + "\n")
-    base_spec = importlib.util.spec_from_file_location(
-        "worker_runtime_build", worker.parents[1] / "deploy/worker/build_runtime.py")
-    base = importlib.util.module_from_spec(base_spec)
-    base_spec.loader.exec_module(base)
-    base.write_bom(destination, worker.parents[1])
-    bom_path = destination / "bom.json"
-    bom = json.loads(bom_path.read_text())
-    bom.update(models=pdf.record()["modelAssets"] + record()["modelAssets"],
-               qualifiedParserProfiles=["docling-pdf-text-v1", *record()["enabledProfiles"]])
-    bom_path.write_text(json.dumps(bom, sort_keys=True, indent=2) + "\n")
+    base = _load_module("worker_runtime_build", repo / "deploy/worker/build_runtime.py")
+    base.write_bom(
+        destination,
+        repo,
+        models=pdf.record()["modelAssets"] + record()["modelAssets"],
+        qualified_parser_profiles=["docling-pdf-text-v1", *record()["enabledProfiles"]],
+    )
 
 
 if __name__ == "__main__":

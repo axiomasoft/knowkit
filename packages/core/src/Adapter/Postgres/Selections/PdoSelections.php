@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace KnowKit\Adapter\Postgres\Selections;
 
 use KnowKit\Adapter\Postgres\Catalog\Connection;
+use KnowKit\Adapter\Postgres\Support\PgTime;
 use KnowKit\Domain\SelectionRecordCodec;
 use KnowKit\Domain as D;
 use KnowKit\Domain\Contract\Jcs;
@@ -113,9 +114,7 @@ final readonly class PdoSelections implements SelectionStore
                 throw new D\DomainFailure(D\Outcome::Incompatible, 'immutable_conflict');
             }
         }
-        $storedExpires = (new \DateTimeImmutable((string) $row['expires_at']))->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d\TH:i:s.u\Z');
-        $expectedExpires = (new \DateTimeImmutable($record->selection->expiresAt()->value))->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d\TH:i:s.u\Z');
-        if ($storedExpires !== $expectedExpires) {
+        if (!PgTime::equals((string) $row['expires_at'], $record->selection->expiresAt()->value)) {
             throw new D\DomainFailure(D\Outcome::Incompatible, 'immutable_conflict');
         }
     }

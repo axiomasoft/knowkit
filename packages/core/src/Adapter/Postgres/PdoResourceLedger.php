@@ -5,6 +5,7 @@ namespace KnowKit\Adapter\Postgres;
 
 use KnowKit\Adapter\Postgres\Catalog\{Connection,PdoCatalogTransaction};
 use KnowKit\Adapter\Postgres\Resources\WriterReservations;
+use KnowKit\Adapter\Postgres\Support\{PdoPolicyBindingReader, TenantTxRunner};
 use KnowKit\Domain\{AttemptId, BlobRef, BlobWriteReservation, Cursor, DeletionTaskId, DomainFailure, JobId, LockMode, Outcome, ResourceId, ResourcePage, ResourceRef, Scope, Sha256, SourceId, TenantId, Uint64, Ulid, UtcInstant};
 use KnowKit\Domain\Contract\JsonObject;
 use KnowKit\Port\Clock;
@@ -15,11 +16,16 @@ use KnowKit\Port\Clock;
 final readonly class PdoResourceLedger
 {
     private WriterReservations $writers;
+    private TenantTxRunner $runner;
+    private PdoPolicyBindingReader $policyBindings;
+
     public function __construct(private Connection $db,private PdoCatalogTransaction $tx,
         private TenantId $tenant,private string $storageId,private Clock $clock)
     {
         if ($storageId==='' || strlen($storageId)>128) { throw new \InvalidArgumentException('Storage identity required'); }
         $this->writers=new WriterReservations($db);
+        $this->runner=new TenantTxRunner($tx,$tenant);
+        $this->policyBindings=new PdoPolicyBindingReader($db);
     }
 
     private function scoped(TenantId $tenant): void
@@ -27,8 +33,7 @@ final readonly class PdoResourceLedger
 
     private function guarded(SourceId $source,callable $call): mixed
     {
-        return $this->tx->run(function() use($source,$call) {
-            $this->tx->lockTenant($this->tenant,LockMode::Update);
+        return $this->runner->write(function() use($source,$call) {
             $this->tx->lockSources([$source],LockMode::Update);
             return $call();
         });
@@ -187,18 +192,13 @@ final readonly class PdoResourceLedger
     public function readBinding(Scope $scope,BlobRef $ref): JsonObject
     {
         $this->scoped($scope->tenantId); $this->scoped($ref->tenantId);
-        return $this->tx->run(function() use($scope,$ref) {
-            $this->tx->lockTenant($this->tenant,LockMode::Update);
+        return $this->runner->write(function() use($scope,$ref): JsonObject {
             $this->tx->lockKb($scope->kbId,LockMode::Share);
             $this->tx->lockSources([$ref->sourceId],LockMode::Share);
-            $r=$this->db->row('SELECT t.tenant_policy_epoch,k.kb_policy_epoch,s.source_policy_epoch,s.lifecycle_epoch FROM '.
-                $this->db->table('tenants').' t JOIN '.$this->db->table('knowledge_bases').' k ON k.tenant_id=t.id JOIN '.
-                $this->db->table('source_memberships').' m ON m.tenant_id=k.tenant_id AND m.kb_id=k.id JOIN '.
-                $this->db->table('sources')." s ON s.tenant_id=m.tenant_id AND s.id=m.source_id WHERE t.id=? AND k.id=? AND s.id=? AND k.removed_at IS NULL AND t.serving_state='ready' AND s.lifecycle_state='active' LIMIT 1",
-                [$this->tenant->value,$scope->kbId->value,$ref->sourceId->value]);
-            if ($r===null) { throw new DomainFailure(Outcome::Denied,'scope_mismatch'); }
-            return new JsonObject(['tenantPolicyEpoch'=>(string)$r['tenant_policy_epoch'],'kbPolicyEpoch'=>(string)$r['kb_policy_epoch'],
-                'sources'=>[new JsonObject(['sourceId'=>$ref->sourceId->value,'sourcePolicyEpoch'=>(string)$r['source_policy_epoch'],'lifecycleEpoch'=>(string)$r['lifecycle_epoch']])]]);
+            $tenant=$this->policyBindings->requireReadyTenant($this->tenant,'scope_mismatch',Outcome::Denied);
+            $kb=$this->policyBindings->requireActiveKb($this->tenant,$scope->kbId,'scope_mismatch',Outcome::Denied);
+            $sources=$this->policyBindings->sourceEpochs($this->tenant,[$ref->sourceId],$scope->kbId,false,'scope_mismatch',Outcome::Denied);
+            return PdoPolicyBindingReader::binding((string)$tenant['tenant_policy_epoch'],(string)$kb['kb_policy_epoch'],$sources);
         });
     }
 
@@ -207,8 +207,7 @@ final readonly class PdoResourceLedger
     {
         $this->scoped($ref->tenantId);
         if ($ref->storageId!==$this->storageId) { throw new DomainFailure(Outcome::Incompatible,'blob_store_mismatch'); }
-        return $this->tx->run(function() use($ref) {
-            $this->tx->lockTenant($this->tenant,LockMode::Share);
+        return $this->runner->read(function() use($ref): ResourceRef {
             $this->tx->lockSources([$ref->sourceId],LockMode::Share);
             $rows=$this->db->execute('SELECT r.* FROM '.$this->db->table('resource_ledger').' r JOIN '.$this->db->table('sources').
                 ' s ON s.tenant_id=r.tenant_id AND s.id=r.source_id JOIN '.$this->db->table('tenants').

@@ -124,28 +124,29 @@ final readonly class PromptCacheCompiler implements PromptCacheCompilerInterface
         );
         self::assertDynamicFreePrefix($base);
 
-        $envelope = match ($profile->semantics) {
-            CacheSemantics::ExplicitServerObject => (new ExplicitServerObjectStrategy())
-                ->apply($base, $profile, $stack, $expectedCohortCallsPerHour),
-            CacheSemantics::ExplicitBreakpoints => (new ExplicitBreakpointsStrategy())
-                ->apply($base, $profile, $stack, $expectedCohortCallsPerHour),
-            CacheSemantics::ImplicitPrefix => (new ImplicitPrefixStrategy())
-                ->apply($base, $profile, $stack, $expectedCohortCallsPerHour),
-            CacheSemantics::LocalRadixPrefix => (new LocalRadixPrefixStrategy())
-                ->apply($base, $profile, $stack, $expectedCohortCallsPerHour),
-            CacheSemantics::CompactNoCache => $this->compact
-                ->apply($base, $profile, $stack, $expectedCohortCallsPerHour),
-        };
+        $strategy = $this->strategyFor($profile->semantics);
+        $envelope = $strategy->apply($base, $profile, $stack, $expectedCohortCallsPerHour);
 
         if ($previousPrefixHash !== null) {
             $hints = $envelope->routingHints;
             $hints['prefix_drift_detected'] = hash_equals($previousPrefixHash, $prefixHash->value) ? 'false' : 'true';
-            $envelope = self::replace($envelope, ['routingHints' => $hints]);
+            $envelope = $envelope->with(routingHints: $hints);
         }
 
         self::assertTrustBoundary($envelope);
 
         return $envelope;
+    }
+
+    private function strategyFor(CacheSemantics $semantics): \KnowKit\ContextCompilers\Contracts\CacheCompilationStrategy
+    {
+        return match ($semantics) {
+            CacheSemantics::ExplicitServerObject => new ExplicitServerObjectStrategy(),
+            CacheSemantics::ExplicitBreakpoints => new ExplicitBreakpointsStrategy(),
+            CacheSemantics::ImplicitPrefix => new ImplicitPrefixStrategy(),
+            CacheSemantics::LocalRadixPrefix => new LocalRadixPrefixStrategy(),
+            CacheSemantics::CompactNoCache => $this->compact,
+        };
     }
 
     /** ARCH-UNTRUSTED invariant, enforced on every strategy output. */
@@ -187,25 +188,12 @@ final readonly class PromptCacheCompiler implements PromptCacheCompilerInterface
 
     public static function prefixTokens(CompiledContextEnvelope $e): int
     {
-        $sum = intdiv(strlen(Jcs::canonicalize($e->canonicalTools)) + 3, 4);
-        if ($e->canonicalTools === []) {
-            $sum = 0;
-        }
-        foreach ([...$e->systemBlocks, ...$e->staticDataPrefixBlocks] as $b) {
-            $sum += $b->tokenEstimate;
-        }
-
-        return $sum;
+        return $e->prefixTokens();
     }
 
     public static function totalTokens(CompiledContextEnvelope $e): int
     {
-        $sum = self::prefixTokens($e);
-        foreach ([...$e->historyBlocks, ...$e->volatileSuffixBlocks] as $b) {
-            $sum += $b->tokenEstimate;
-        }
-
-        return $sum;
+        return $e->totalTokens();
     }
 
     /**
@@ -222,20 +210,18 @@ final readonly class PromptCacheCompiler implements PromptCacheCompilerInterface
      */
     public static function replace(CompiledContextEnvelope $e, array $o): CompiledContextEnvelope
     {
-        return new CompiledContextEnvelope(
-            $e->targetProfileDigest,
-            array_key_exists('externalCacheKey', $o) ? $o['externalCacheKey'] : $e->externalCacheKey,
-            $e->expectedPrefixHash,
-            $e->canonicalTools,
-            $o['systemBlocks'] ?? $e->systemBlocks,
-            $o['staticDataPrefixBlocks'] ?? $e->staticDataPrefixBlocks,
-            $o['historyBlocks'] ?? $e->historyBlocks,
-            $e->volatileSuffixBlocks,
-            $o['routingHints'] ?? $e->routingHints,
-            $e->citationAliasMap,
-            $o['estimatedCachedTokens'] ?? $e->estimatedCachedTokens,
-            $o['estimatedUncachedTokens'] ?? $e->estimatedUncachedTokens,
-            $o['compactionRecommended'] ?? $e->compactionRecommended,
+        $hasCacheKey = array_key_exists('externalCacheKey', $o);
+
+        return $e->with(
+            externalCacheKey: $hasCacheKey ? $o['externalCacheKey'] : null,
+            clearExternalCacheKey: $hasCacheKey && $o['externalCacheKey'] === null,
+            routingHints: $o['routingHints'] ?? null,
+            systemBlocks: $o['systemBlocks'] ?? null,
+            staticDataPrefixBlocks: $o['staticDataPrefixBlocks'] ?? null,
+            historyBlocks: $o['historyBlocks'] ?? null,
+            estimatedCachedTokens: $o['estimatedCachedTokens'] ?? null,
+            estimatedUncachedTokens: $o['estimatedUncachedTokens'] ?? null,
+            compactionRecommended: $o['compactionRecommended'] ?? null,
         );
     }
 

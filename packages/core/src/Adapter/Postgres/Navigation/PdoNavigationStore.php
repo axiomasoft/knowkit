@@ -7,6 +7,7 @@ namespace KnowKit\Adapter\Postgres\Navigation;
 use Closure;
 use KnowKit\Adapter\Postgres\Catalog\Connection;
 use KnowKit\Adapter\Postgres\Catalog\PdoCatalogTransaction;
+use KnowKit\Adapter\Postgres\Support\PgTime;
 use KnowKit\Adapter\Postgres\Usages\PdoUsages;
 use KnowKit\Domain as D;
 use KnowKit\Domain\Contract\ContractValidator;
@@ -244,9 +245,7 @@ final readonly class PdoNavigationStore implements NavigationStore
 
     private function now(): D\UtcInstant
     {
-        $value = (string) $this->db->execute('SELECT clock_timestamp()')->fetchColumn();
-
-        return new D\UtcInstant((new \DateTimeImmutable($value))->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d\TH:i:s.u\Z'));
+        return PgTime::dbNow($this->db);
     }
 
     /** @param list<N\Unit> $units */

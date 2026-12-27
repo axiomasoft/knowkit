@@ -249,43 +249,33 @@ final class HostProfile
     {
         $out = [];
         foreach ($object as $key => $value) {
-            if ($value instanceof JsonObject && $value->has('credentialRef')) {
-                if (count($value) !== 2 || !is_string($value->get('credentialRef')) || !is_bool($value->get('present'))) {
-                    throw new DomainFailure(Outcome::Incompatible, 'unsafe_profile_setting');
-                }
-                $value = new CredentialRef($value->string('credentialRef'), $value->bool('present'));
-            } elseif ($value instanceof JsonObject) {
-                $value = self::configuration($value);
-            } elseif (is_array($value)) {
-                $value = self::configurationList($value);
-            }
-            $out[$key] = $value;
+            $out[$key] = self::configurationValue($value);
         }
 
         return $out;
     }
 
-    /**
-     * @param array<array-key, mixed> $items
-     * @return array<array-key, mixed>
-     */
-    private static function configurationList(array $items): array
+    private static function configurationValue(mixed $value): mixed
     {
-        $out = [];
-        foreach ($items as $key => $item) {
-            if ($item instanceof JsonObject && $item->has('credentialRef')) {
-                if (count($item) !== 2 || !is_string($item->get('credentialRef')) || !is_bool($item->get('present'))) {
-                    throw new DomainFailure(Outcome::Incompatible, 'unsafe_profile_setting');
-                }
-                $out[$key] = new CredentialRef($item->string('credentialRef'), $item->bool('present'));
-            } elseif ($item instanceof JsonObject) {
-                $out[$key] = self::configuration($item);
-            } elseif (is_array($item)) {
-                $out[$key] = self::configurationList($item);
-            } else {
-                $out[$key] = $item;
+        if ($value instanceof JsonObject && $value->has('credentialRef')) {
+            if (count($value) !== 2 || !is_string($value->get('credentialRef')) || !is_bool($value->get('present'))) {
+                throw new DomainFailure(Outcome::Incompatible, 'unsafe_profile_setting');
             }
+
+            return new CredentialRef($value->string('credentialRef'), $value->bool('present'));
         }
-        return $out;
+        if ($value instanceof JsonObject) {
+            return self::configuration($value);
+        }
+        if (is_array($value)) {
+            $out = [];
+            foreach ($value as $key => $item) {
+                $out[$key] = self::configurationValue($item);
+            }
+
+            return $out;
+        }
+
+        return $value;
     }
 }

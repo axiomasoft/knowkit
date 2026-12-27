@@ -4,6 +4,8 @@ Native layout uses the qualified text mapper unchanged. Raster-region OCR calls
 Docling's pinned TSV/OSD implementation; no OCR engine is reimplemented here.
 """
 
+from __future__ import annotations
+
 from contextlib import redirect_stderr, redirect_stdout
 from decimal import Decimal, ROUND_HALF_EVEN
 from io import BytesIO
@@ -11,27 +13,34 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+from typing import Any
 
-from ..runtime import offline_environment
+from ..models import ParsedDocument
+from ..parsers.pdf.engine import converter, map_document, preflight
+from ..parsers.pdf.ir_finalize import (
+    compute_coverage_counts,
+    order_blocks,
+    verify_envelope_and_assets,
+)
+from ..parsers.pdf.qualification import verify_dependencies, verify_models
 from ..protocol import Envelope, Refusal, canonical, sha256
 from ..rendering.pdf import bbox, dimensions, inspect_objects, open_pdf, page_png
-from ..parsers.pdf.engine import converter, map_document, preflight
-from ..parsers.pdf.qualification import verify_dependencies, verify_models
+from ..runtime import offline_environment
 from .metadata import OcrMetadata
 from .qualification import NATIVE, verify_native
 
 
-def diagnostic(ir: dict, page_id: str, code: str, severity: str = "warning") -> None:
+def diagnostic(ir: dict[str, Any], page_id: str, code: str, severity: str = "warning") -> None:
     ir["coverage"]["diagnostics"].append(dict(segmentId=page_id, code=code, severity=severity))
 
 
-def regions(page) -> list[tuple]:
+def regions(page: Any) -> list[tuple[float, float, float, float]]:
     """PDFium object coordinates -> displayed top-left coordinates, once."""
     import pypdfium2 as pdfium
 
     width, height = page.get_size()
     rotation = page.get_rotation()
-    result = []
+    result: list[tuple[float, float, float, float]] = []
     objects, truncated = inspect_objects(page)
     if truncated:
         raise Refusal("page_object_depth_limit")
@@ -52,7 +61,7 @@ def regions(page) -> list[tuple]:
     return sorted(result, key=lambda box: (box[1], box[0], box[3], box[2]))
 
 
-def cli_model(language: str, root: Path):
+def cli_model(language: str, root: Path) -> Any:
     try:
         from docling.datamodel.accelerator_options import AcceleratorDevice, AcceleratorOptions
         from docling.datamodel.pipeline_options import OcrMode, TesseractCliOcrOptions
@@ -72,7 +81,7 @@ def cli_model(language: str, root: Path):
         raise Refusal("ocr_options_incompatible") from None
 
 
-def recognize(model, image, language: str, temp_bytes: int):
+def recognize(model: Any, image: Any, language: str, temp_bytes: int) -> tuple[list[Any], int, str | None]:
     """OSD checks script/orientation, never chooses an engine or language."""
     from docling.models.stages.ocr.tesseract_ocr_cli_model import _parse_orientation
 
@@ -99,7 +108,7 @@ def recognize(model, image, language: str, temp_bytes: int):
         return list(rows.itertuples(index=False)), 0, None if verified else "ocr_language_unverified"
 
 
-def _source_boxes(ir: dict, page_id: str) -> list[dict]:
+def _source_boxes(ir: dict[str, Any], page_id: str) -> list[dict[str, Any]]:
     return [
         span["bbox"]
         for block in ir["blocks"]
@@ -109,13 +118,22 @@ def _source_boxes(ir: dict, page_id: str) -> list[dict]:
     ]
 
 
-def append_word(ir: dict, page: dict, row, coordinates: tuple, size: tuple,
-                image_size: tuple, language: str, fingerprint: str,
-                *, source_boxes: list[dict] | None = None) -> bool:
+def append_word(
+    ir: dict[str, Any],
+    page: dict[str, Any],
+    row: Any,
+    coordinates: tuple[float, float, float, float],
+    size: tuple[float, float],
+    image_size: tuple[float, float],
+    language: str,
+    fingerprint: str,
+    *,
+    source_boxes: list[dict[str, Any]] | None = None,
+) -> bool:
     confidence = Decimal(str(row.conf))
     if not confidence.is_finite() or not 0 <= confidence <= 100:
         raise Refusal("ocr_confidence_invalid")
-    confidence = int((confidence * 10).to_integral_value(rounding=ROUND_HALF_EVEN))
+    confidence_tenths = int((confidence * 10).to_integral_value(rounding=ROUND_HALF_EVEN))
     left, top, right, bottom = coordinates
     width, height = image_size
     # A positive PDF region can round to an empty raster crop. Do not divide by it.
@@ -130,7 +148,7 @@ def append_word(ir: dict, page: dict, row, coordinates: tuple, size: tuple,
         if overlaps(box, existing):
             return False
     metadata = OcrMetadata(page["physicalNo"], len(ir["blocks"]) + 1, language,
-                           fingerprint, confidence)
+                           fingerprint, confidence_tenths)
     block_id = metadata.block_id()
     text = str(row.text)
     if not text.strip():
@@ -142,16 +160,24 @@ def append_word(ir: dict, page: dict, row, coordinates: tuple, size: tuple,
         pageId=page["pageId"], physicalNo=page["physicalNo"], printedLabel=page["printedLabel"],
         byteStart=start, byteEnd=start + len(text.encode()), bbox=box)],
         provenance=dict(kind="verbatim", supportingRefs=[f"page-preview-{page['physicalNo']}"])))
-    return confidence < 700
+    return confidence_tenths < 700
 
 
-def overlaps(a: dict, b: dict) -> bool:
+def overlaps(a: dict[str, int], b: dict[str, int]) -> bool:
     intersection = max(0, min(a["x1"], b["x1"]) - max(a["x0"], b["x0"])) * max(
         0, min(a["y1"], b["y1"]) - max(a["y0"], b["y0"]))
     return intersection * 2 > (a["x1"] - a["x0"]) * (a["y1"] - a["y0"])
 
 
-def process_regions(ir: dict, document, metadata: list, language: str, root: Path, job: dict, fingerprint: str) -> None:
+def process_regions(
+    ir: dict[str, Any],
+    document: Any,
+    metadata: list[dict[str, Any]],
+    language: str,
+    root: Path,
+    job: dict[str, Any],
+    fingerprint: str,
+) -> None:
     from PIL import Image
 
     try:
@@ -188,8 +214,17 @@ def process_regions(ir: dict, document, metadata: list, language: str, root: Pat
             native.close()
 
 
-def process_region(ir: dict, page: dict, image, coordinates: tuple, size: tuple, model, language: str,
-                   temp_bytes: int, fingerprint: str) -> None:
+def process_region(
+    ir: dict[str, Any],
+    page: dict[str, Any],
+    image: Any,
+    coordinates: tuple[float, float, float, float],
+    size: tuple[float, float],
+    model: Any,
+    language: str,
+    temp_bytes: int,
+    fingerprint: str,
+) -> None:
     crop_box = tuple(round(value * image.size[i % 2] / size[i % 2]) for i, value in enumerate(coordinates))
     crop = image.crop(crop_box)
     try:
@@ -221,7 +256,7 @@ def process_region(ir: dict, page: dict, image, coordinates: tuple, size: tuple,
     diagnostic(ir, page["pageId"], f"ocr_lang_{language}", "info")
 
 
-def finalize(ir: dict, metadata: list, job: dict) -> None:
+def finalize(ir: dict[str, Any], metadata: list[dict[str, Any]], job: dict[str, Any]) -> None:
     # Remove only the baseline's OCR-unknown diagnosis, after every region on
     # that original page was attempted; table/rotation/layout gaps remain.
     diagnostics = ir["coverage"]["diagnostics"]
@@ -245,36 +280,48 @@ def finalize(ir: dict, metadata: list, job: dict) -> None:
         if meta["raster"] and (page["pageId"] in failures or page["status"] in ("failed", "skipped")):
             missing.add("ocr")
         page["textDigest"] = sha256(page["text"].encode())
-    ir["coverage"].update(state="partial" if missing else "complete", missingFeatures=sorted(missing),
-        counts=dict(expected=len(ir["pages"]), processed=sum(p["status"] in ("ok", "empty") for p in ir["pages"]),
-                    empty=sum(p["status"] == "empty" for p in ir["pages"]),
-                    failed=sum(p["status"] == "failed" for p in ir["pages"]),
-                    skipped=sum(p["status"] == "skipped" for p in ir["pages"])))
-    asset_pages = {a["assetId"]: int(a["pageId"].removeprefix("page-")) for a in ir["assets"]}
-    ir["blocks"].sort(key=lambda b: b["spans"][0]["physicalNo"] if b["spans"] else asset_pages[b["assetRefs"][0]])
-    for order, block in enumerate(ir["blocks"]):
-        block["order"] = order
+    ir["coverage"].update(
+        state="partial" if missing else "complete",
+        missingFeatures=sorted(missing),
+        counts=compute_coverage_counts(ir["pages"]),
+    )
+    order_blocks(ir["blocks"], ir["assets"])
     if len(diagnostics) > 1024:
         raise Refusal("output_limit")
 
 
-def parse(source: bytes, envelope: Envelope, *, language: str, native_root: Path, model_root: Path):
+def parse(
+    source: bytes,
+    envelope: Envelope,
+    *,
+    language: str,
+    native_root: Path,
+    model_root: Path,
+) -> ParsedDocument:
     with offline_environment(native_root):
         return _parse(source, envelope, language=language, native_root=native_root, model_root=model_root)
 
 
-def _parse(source: bytes, envelope: Envelope, *, language: str, native_root: Path, model_root: Path):
+def _parse(
+    source: bytes,
+    envelope: Envelope,
+    *,
+    language: str,
+    native_root: Path,
+    model_root: Path,
+) -> ParsedDocument:
     from docling.datamodel.base_models import DocumentStream
     from .profile import descriptor
 
-    job = envelope.value
     profile = descriptor(language)
-    if job["parserProfile"] != profile.id or job["parserSignature"] != profile.signature:
-        raise Refusal("profile_mismatch")
-    if sha256(source) != job["inputDigest"]:
-        raise Refusal("input_digest_mismatch", "denied")
-    verify_dependencies()
-    verify_models(model_root)
+    job = verify_envelope_and_assets(
+        source,
+        envelope,
+        profile,
+        model_root,
+        check_dependencies=verify_dependencies,
+        check_models=verify_models,
+    )
     with open(os.devnull, "w") as sink, redirect_stdout(sink), redirect_stderr(sink):
         with open_pdf(source, 500) as document:
             metadata = preflight(document)

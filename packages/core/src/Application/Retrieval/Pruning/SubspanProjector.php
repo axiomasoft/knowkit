@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace KnowKit\Application\Retrieval\Pruning;
 
 use KnowKit\Application\Chunking\CanonicalMap;
+use KnowKit\Application\Retrieval\CitationWireBuilder;
 use KnowKit\Domain\Chunk;
 use KnowKit\Domain\Contract\HashDomain;
 use KnowKit\Domain\Contract\JsonObject;
@@ -44,14 +45,35 @@ final readonly class SubspanProjector
 
         $chunkText = $chunk->text();
         $textLen = strlen($chunkText);
-
         foreach ($atomicRanges as $atom) {
             if ($atom->endByte > $textLen) {
                 throw new DomainFailure(Outcome::Incompatible, 'invalid_pruned_subspan');
             }
         }
 
-        // 1. Validate raw subspans: bounds, strict ascending non-overlapping, UTF-8 boundaries.
+        $ranges = $this->validateSubspans($selection, $chunkText, $textLen);
+        $protected = $this->protectAtomicRanges($ranges, $atomicRanges, $chunkText, $textLen, $strictAtomRejection);
+        $merged = $this->mergeRanges($protected, $maxKeptBytes);
+        $mappedSpans = $this->mapToCanonicalSpans($merged, $chunk, $chunkText, $map, $chunkJoiner);
+
+        return $this->assembleCitationFragment(
+            $chunk,
+            $map,
+            $mappedSpans,
+            $joiner,
+            $maxKeptBytes,
+            $chunkMetadata,
+            $citationId,
+        );
+    }
+
+    /**
+     * 1. Validate raw subspans: bounds, strict ascending non-overlapping, UTF-8 boundaries.
+     *
+     * @return list<array{0: int, 1: int}>
+     */
+    private function validateSubspans(PrunedSelection $selection, string $chunkText, int $textLen): array
+    {
         $ranges = [];
         $prevEnd = 0;
         foreach ($selection->subspans as $subspan) {
@@ -65,7 +87,23 @@ final readonly class SubspanProjector
             $prevEnd = $end;
         }
 
-        // 2. Enforce indivisible AtomicByteRange protection via sorted sweep.
+        return $ranges;
+    }
+
+    /**
+     * 2. Enforce indivisible AtomicByteRange protection via sorted sweep.
+     *
+     * @param list<array{0: int, 1: int}> $ranges
+     * @param list<AtomicByteRange> $atomicRanges
+     * @return list<array{0: int, 1: int}>
+     */
+    private function protectAtomicRanges(
+        array $ranges,
+        array $atomicRanges,
+        string $chunkText,
+        int $textLen,
+        bool $strictAtomRejection,
+    ): array {
         $sortedAtoms = $atomicRanges;
         usort($sortedAtoms, static fn (AtomicByteRange $a, AtomicByteRange $b): int =>
             ($a->startByte <=> $b->startByte) ?: ($b->endByte <=> $a->endByte));
@@ -95,7 +133,17 @@ final readonly class SubspanProjector
             $protected[] = [$start, $end];
         }
 
-        // Merge any overlapping or touching ranges produced by atom expansion.
+        return $protected;
+    }
+
+    /**
+     * Merge any overlapping or touching ranges produced by atom expansion and enforce byte ceiling.
+     *
+     * @param list<array{0: int, 1: int}> $protected
+     * @return list<array{0: int, 1: int}>
+     */
+    private function mergeRanges(array $protected, ?int $maxKeptBytes): array
+    {
         $merged = [];
         foreach ($protected as [$start, $end]) {
             $lastIndex = count($merged) - 1;
@@ -116,7 +164,22 @@ final readonly class SubspanProjector
             }
         }
 
-        // 3. Map chunk-local byte ranges back to canonical IrDocument Spans.
+        return $merged;
+    }
+
+    /**
+     * 3. Map chunk-local byte ranges back to canonical IrDocument Spans.
+     *
+     * @param list<array{0: int, 1: int}> $merged
+     * @return non-empty-list<Span>
+     */
+    private function mapToCanonicalSpans(
+        array $merged,
+        Chunk $chunk,
+        string $chunkText,
+        CanonicalMap $map,
+        ?string $chunkJoiner,
+    ): array {
         $spanSegments = $this->resolveChunkSpanSegments($chunk, $chunkText, $map, $chunkJoiner);
         $mappedSpans = [];
         foreach ($merged as [$start, $end]) {
@@ -141,7 +204,23 @@ final readonly class SubspanProjector
             throw new DomainFailure(Outcome::Incompatible, 'invalid_pruned_subspan');
         }
 
-        // 4. Verify via SpanAssembler and recompute fragmentDigest.
+        return $mappedSpans;
+    }
+
+    /**
+     * 4. Verify via SpanAssembler, recompute fragmentDigest, and build the citation fragment.
+     *
+     * @param non-empty-list<Span> $mappedSpans
+     */
+    private function assembleCitationFragment(
+        Chunk $chunk,
+        CanonicalMap $map,
+        array $mappedSpans,
+        string $joiner,
+        ?int $maxKeptBytes,
+        ?JsonObject $chunkMetadata,
+        ?Ulid $citationId,
+    ): JsonObject {
         $effectiveJoiner = count($mappedSpans) > 1 ? $joiner : null;
         $prunedText = $map->assembler->assemble($mappedSpans, $effectiveJoiner);
         if ($maxKeptBytes !== null && strlen($prunedText) > $maxKeptBytes) {
@@ -149,12 +228,12 @@ final readonly class SubspanProjector
         }
         $fragmentDigest = hash('sha256', $prunedText);
 
-        $source = $chunk->ref->revisionRef->sourceRef;
         $origin = $chunkMetadata?->get('origin') ?? 'source';
         if (!is_string($origin) || !in_array($origin, ['source', 'ocr'], true)) {
             throw new DomainFailure(Outcome::Incompatible, 'invalid_pruned_subspan');
         }
         $supportingRefs = $chunkMetadata?->get('supportingRefs');
+        $wireSpans = $map->wire($mappedSpans);
 
         $effectiveCitationId = $citationId ?? Ulid::fromHashDomain(
             HashDomain::EvidenceSet,
@@ -162,34 +241,21 @@ final readonly class SubspanProjector
                 'kind' => 'pruned_citation',
                 'chunkId' => $chunk->ref->chunkId->value,
                 'contentDigest' => $fragmentDigest,
-                'spans' => $map->wire($mappedSpans),
+                'spans' => $wireSpans,
             ]),
         );
 
-        $citation = new JsonObject([
-            'citationId' => $effectiveCitationId->value,
-            'tenantId' => $source->tenantId->value,
-            'sourceId' => $source->sourceId->value,
-            'sourceVersionId' => $source->sourceVersionId->value,
-            'sourceDigest' => $source->sourceDigest->value,
-            'documentRevisionId' => $chunk->ref->revisionRef->documentRevisionId->value,
-            'documentId' => $chunk->documentId->value,
-            'irDigest' => $chunk->ref->revisionRef->irDigest->value,
-            'contentDigest' => $fragmentDigest,
-            'origin' => $origin,
-            'spans' => $map->wire($mappedSpans),
-        ]);
-        if (is_array($supportingRefs) && $supportingRefs !== []) {
-            $citation = $citation->with('supportingRefs', $supportingRefs);
-        }
-
-        return new JsonObject([
-            'citation' => $citation,
-            'text' => $prunedText,
-            'joiner' => $effectiveJoiner,
-            'fragmentDigest' => $fragmentDigest,
-            'provenanceKind' => 'pruned_verbatim_subspans',
-        ]);
+        return CitationWireBuilder::fragment(
+            $effectiveCitationId,
+            $chunk,
+            $prunedText,
+            $effectiveJoiner,
+            $fragmentDigest,
+            $origin,
+            $wireSpans,
+            'pruned_verbatim_subspans',
+            is_array($supportingRefs) ? array_values($supportingRefs) : null,
+        );
     }
 
     private static function assertUtf8Slice(string $text, int $start, int $end, int $textLen): void

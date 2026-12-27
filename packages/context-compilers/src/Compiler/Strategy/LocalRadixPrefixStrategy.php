@@ -3,13 +3,13 @@ declare(strict_types=1);
 
 namespace KnowKit\ContextCompilers\Compiler\Strategy;
 
-use KnowKit\ContextCompilers\Compiler\PromptCacheCompiler;
+use KnowKit\ContextCompilers\Contracts\CacheCompilationStrategy;
 use KnowKit\ContextCompilers\Domain\CacheProfile;
 use KnowKit\ContextCompilers\Domain\CompiledContextEnvelope;
 use KnowKit\Domain\Layers\ResolvedLayerStack;
 
 /** Local radix/KV-cache engines: isolates the KV cache with cache_salt (no cross-tenant sharing). */
-final readonly class LocalRadixPrefixStrategy
+final readonly class LocalRadixPrefixStrategy implements CacheCompilationStrategy
 {
     public function apply(
         CompiledContextEnvelope $base,
@@ -31,14 +31,14 @@ final readonly class LocalRadixPrefixStrategy
 
         $hints = $base->routingHints;
         $hints['cache_salt'] = $salt;
-        $prefix = PromptCacheCompiler::prefixTokens($base);
+        $prefix = $base->prefixTokens();
         $cached = $prefix >= $profile->minCacheableTokens ? $prefix : 0;
 
-        return PromptCacheCompiler::replace($base, [
-            'externalCacheKey' => null,
-            'routingHints' => $hints,
-            'estimatedCachedTokens' => $cached,
-            'estimatedUncachedTokens' => PromptCacheCompiler::totalTokens($base) - $cached,
-        ]);
+        return $base->with(
+            clearExternalCacheKey: true,
+            routingHints: $hints,
+            estimatedCachedTokens: $cached,
+            estimatedUncachedTokens: $base->totalTokens() - $cached,
+        );
     }
 }

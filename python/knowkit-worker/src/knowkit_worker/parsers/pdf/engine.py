@@ -5,28 +5,32 @@ f7aed0744c36c5afef16a4261c31ebee1208cac2). Its catch-and-default converter
 fallback is deliberately rejected: unsupported effective settings are incompatible.
 """
 
-from contextlib import redirect_stdout, redirect_stderr
+from __future__ import annotations
+
+from contextlib import redirect_stderr, redirect_stdout
 from io import BytesIO
 import os
 from pathlib import Path
+from typing import Any
 
 from ...models import Asset, ParsedDocument
-from ...runtime import offline_environment
 from ...protocol import Envelope, Refusal, canonical, sha256
 from ...rendering.pdf import bbox, inspect_objects, open_pdf, page_png
+from ...runtime import offline_environment
 from ...structure.docling import map_table
 from ...structure.formulas import retain_formula
+from .ir_finalize import compute_coverage_counts, order_blocks, verify_envelope_and_assets
 from .qualification import ROOT, verify_dependencies, verify_models
 
 MODEL_REVISION = "8f39ad3c0b4c58e9c2d2c84a38465abf757272d8"
 
 
-def converter(model_root: Path, wall_seconds: int):
+def converter(model_root: Path, wall_seconds: int) -> Any:
+    from docling.backend.pypdfium2_backend import PyPdfiumDocumentBackend
     from docling.datamodel.accelerator_options import AcceleratorDevice, AcceleratorOptions
     from docling.datamodel.base_models import InputFormat
     from docling.datamodel.pipeline_options import LayoutObjectDetectionOptions, PdfPipelineOptions
     from docling.document_converter import DocumentConverter, PdfFormatOption
-    from docling.backend.pypdfium2_backend import PyPdfiumDocumentBackend
 
     layout = LayoutObjectDetectionOptions.from_preset("layout_heron_default")
     layout.model_spec.revision = MODEL_REVISION
@@ -56,19 +60,19 @@ def converter(model_root: Path, wall_seconds: int):
     })
 
 
-def diagnostic(code: str, severity: str = "warning") -> dict:
+def diagnostic(code: str, severity: str = "warning") -> dict[str, Any]:
     return {"code": code, "severity": severity}
 
 
-def preflight(document) -> list[dict]:
+def preflight(document: Any) -> list[dict[str, Any]]:
     import pypdfium2 as pdfium
 
-    pages = []
+    pages: list[dict[str, Any]] = []
     for index in range(len(document)):
         page = document[index]
         try:
             objects, truncated = inspect_objects(page)
-            raster = any(obj.type == pdfium.raw.FPDF_PAGEOBJ_IMAGE for obj in objects)
+            raster: bool | None = any(obj.type == pdfium.raw.FPDF_PAGEOBJ_IMAGE for obj in objects)
             if truncated and not raster:
                 raster = None  # Absence cannot be established for unvisited descendants.
             textpage = page.get_textpage()
@@ -90,27 +94,22 @@ def preflight(document) -> list[dict]:
     return pages
 
 
-def map_document(
-    native,
-    document,
-    metadata: list[dict],
-    job: dict,
-    structured: bool = False,
-    verify_formulas: bool = False,
-) -> ParsedDocument:
-    structured = structured or verify_formulas
-    pages = [dict(pageId=f"page-{i + 1}", physicalNo=i + 1, printedLabel=m["label"],
-                  text="", textDigest=sha256(b""), status="ok") for i, m in enumerate(metadata)]
-    blocks, assets, refs, diagnostics = [], [], [], []
-    asset_bytes = 0
+def _map_native_items(
+    native: Any,
+    pages: list[dict[str, Any]],
+    metadata: list[dict[str, Any]],
+    blocks: list[dict[str, Any]],
+    max_output_bytes: int,
+    missing: set[str],
+    diagnostics: list[dict[str, Any]],
+    structured: bool,
+) -> None:
     text_bytes = 0
     # UTF-8 length of each page, kept outside the IR. Pages start empty.
     page_bytes = [0] * len(pages)
-    missing = set()
-    seen_pages = set(native.pages)
     for item, _level in native.iterate_items():
         if structured and str(item.label) == "table" and map_table(
-                item, pages, metadata, blocks, int(job["limits"]["maxOutputBytes"]), missing, diagnostics):
+                item, pages, metadata, blocks, max_output_bytes, missing, diagnostics):
             # Pinned Docling cells do not report explicit unit/note/header
             # associations or cross-item continuity. Do not invent them.
             page_no = item.prov[0].page_no - 1
@@ -146,7 +145,7 @@ def map_document(
             piece = text[lo:hi]
             encoded = piece.encode("utf-8")
             text_bytes += len(encoded) + 1
-            if text_bytes > int(job["limits"]["maxOutputBytes"]):
+            if text_bytes > max_output_bytes:
                 raise Refusal("output_limit")
             start = page_bytes[prov.page_no - 1]
             page_bytes[prov.page_no - 1] = start + len(encoded) + 1
@@ -155,11 +154,32 @@ def map_document(
             span = dict(kind="page", blockId=block_id, pageId=page["pageId"],
                         physicalNo=page["physicalNo"], printedLabel=page["printedLabel"],
                         byteStart=start, byteEnd=start + len(encoded), bbox=geometry)
-            blocks.append(dict(blockId=block_id, kind="heading" if str(item.label) in
-                               ("title", "section_header") else "formula" if structured and str(item.label) == "formula" else "text", parentId=None,
+            block_kind = (
+                "heading" if str(item.label) in ("title", "section_header")
+                else "formula" if structured and str(item.label) == "formula"
+                else "text"
+            )
+            blocks.append(dict(blockId=block_id, kind=block_kind, parentId=None,
                                order=len(blocks), origin="source", spans=[span],
                                provenance=dict(kind="verbatim", supportingRefs=[])))
             page["text"] += "\n"
+
+
+def _finalize_pages_and_previews(
+    document: Any,
+    pages: list[dict[str, Any]],
+    metadata: list[dict[str, Any]],
+    seen_pages: set[int],
+    blocks: list[dict[str, Any]],
+    assets: list[Asset],
+    refs: list[dict[str, Any]],
+    missing: set[str],
+    diagnostics: list[dict[str, Any]],
+    max_assets: int,
+    max_output_bytes: int,
+    structured: bool,
+) -> None:
+    asset_bytes = 0
     for index, (page, meta) in enumerate(zip(pages, metadata)):
         if meta["raster"] and page["text"]:
             missing.add("ocr")
@@ -201,7 +221,7 @@ def map_document(
                 native_page.close()
             asset_id = f"page-preview-{index + 1}"
             asset_bytes += len(png)
-            if len(assets) >= job["limits"]["maxAssets"] or asset_bytes > int(job["limits"]["maxOutputBytes"]):
+            if len(assets) >= max_assets or asset_bytes > max_output_bytes:
                 raise Refusal("output_limit")
             assets.append(Asset(f"{asset_id}.png", png, "image/png"))
             refs.append(dict(assetId=asset_id, mediaType="image/png", digest=sha256(png),
@@ -217,25 +237,74 @@ def map_document(
                                    kind="description" if structured else "verbatim",
                                    supportingRefs=[asset_id] if structured else [])))
         page["textDigest"] = sha256(page["text"].encode("utf-8"))
-    asset_pages = {a["assetId"]: int(a["pageId"].removeprefix("page-")) for a in refs}
-    blocks.sort(key=lambda b: b["spans"][0]["physicalNo"] if b["spans"] else asset_pages[b["assetRefs"][0]])
-    for order, block in enumerate(blocks):
-        block["order"] = order
-    counts = dict(expected=len(pages), processed=sum(p["status"] in ("ok", "empty") for p in pages),
-                  empty=sum(p["status"] == "empty" for p in pages),
-                  failed=sum(p["status"] == "failed" for p in pages),
-                  skipped=sum(p["status"] == "skipped" for p in pages))
-    coverage = dict(state="partial" if missing or counts["failed"] else "complete", counts=counts,
-                    missingFeatures=sorted(missing), diagnostics=diagnostics[:1024])
-    ir = dict(schemaVersion="ir-1.0", tenantId=job["tenantId"], sourceVersionId=job["sourceVersionId"],
-              parserSignature=job["parserSignature"], pages=pages, segments=[], blocks=blocks,
-              assets=refs, coverage=coverage)
+
+
+def _assemble_ir(
+    job: dict[str, Any],
+    pages: list[dict[str, Any]],
+    blocks: list[dict[str, Any]],
+    assets: list[Asset],
+    refs: list[dict[str, Any]],
+    missing: set[str],
+    diagnostics: list[dict[str, Any]],
+    verify_formulas: bool,
+) -> ParsedDocument:
+    order_blocks(blocks, refs)
+    counts = compute_coverage_counts(pages)
+    coverage = dict(
+        state="partial" if missing or counts["failed"] else "complete",
+        counts=counts,
+        missingFeatures=sorted(missing),
+        diagnostics=diagnostics[:1024],
+    )
+    ir = dict(
+        schemaVersion="ir-1.0",
+        tenantId=job["tenantId"],
+        sourceVersionId=job["sourceVersionId"],
+        parserSignature=job["parserSignature"],
+        pages=pages,
+        segments=[],
+        blocks=blocks,
+        assets=refs,
+        coverage=coverage,
+    )
     for block in blocks:
         if block["kind"] == "formula":
             retain_formula(ir, block["blockId"], verify_ast=verify_formulas)
-    if len(assets) > job["limits"]["maxAssets"] or len(canonical(ir)) + sum(len(a.data) for a in assets) > int(job["limits"]["maxOutputBytes"]):
+    if (len(assets) > job["limits"]["maxAssets"]
+            or len(canonical(ir)) + sum(len(a.data) for a in assets) > int(job["limits"]["maxOutputBytes"])):
         raise Refusal("output_limit")
     return ParsedDocument(ir, tuple(assets))
+
+
+def map_document(
+    native: Any,
+    document: Any,
+    metadata: list[dict[str, Any]],
+    job: dict[str, Any],
+    structured: bool = False,
+    verify_formulas: bool = False,
+) -> ParsedDocument:
+    structured = structured or verify_formulas
+    pages = [
+        dict(pageId=f"page-{i + 1}", physicalNo=i + 1, printedLabel=m["label"],
+             text="", textDigest=sha256(b""), status="ok")
+        for i, m in enumerate(metadata)
+    ]
+    blocks: list[dict[str, Any]] = []
+    assets: list[Asset] = []
+    refs: list[dict[str, Any]] = []
+    diagnostics: list[dict[str, Any]] = []
+    missing: set[str] = set()
+    max_output_bytes = int(job["limits"]["maxOutputBytes"])
+    max_assets = int(job["limits"]["maxAssets"])
+
+    _map_native_items(native, pages, metadata, blocks, max_output_bytes, missing, diagnostics, structured)
+    _finalize_pages_and_previews(
+        document, pages, metadata, set(native.pages), blocks, assets, refs,
+        missing, diagnostics, max_assets, max_output_bytes, structured,
+    )
+    return _assemble_ir(job, pages, blocks, assets, refs, missing, diagnostics, verify_formulas)
 
 
 def parse(
@@ -265,14 +334,15 @@ def _parse(
     from docling.datamodel.base_models import DocumentStream
     from ...profiles import DOCLING, FORMULA_SYMPY_VERIFY, STRUCTURE
 
-    job = envelope.value
     profile = FORMULA_SYMPY_VERIFY if verify_formulas else STRUCTURE if structured else DOCLING
-    if job["parserProfile"] != profile.id or job["parserSignature"] != profile.signature:
-        raise Refusal("profile_mismatch")
-    if sha256(source) != job["inputDigest"]:
-        raise Refusal("input_digest_mismatch", "denied")
-    verify_dependencies()
-    verify_models(model_root)
+    job = verify_envelope_and_assets(
+        source,
+        envelope,
+        profile,
+        model_root,
+        check_dependencies=verify_dependencies,
+        check_models=verify_models,
+    )
     if structured or verify_formulas:
         from ...structure.qualification import verify
         verify()

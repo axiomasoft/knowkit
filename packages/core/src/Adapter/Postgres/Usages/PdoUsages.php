@@ -10,6 +10,7 @@ use KnowKit\Adapter\Postgres\Catalog\PdoCatalogTransaction;
 use KnowKit\Adapter\Postgres\Dependencies\NodeMetadata;
 use KnowKit\Adapter\Postgres\Dependencies\PdoDependencyStore;
 use KnowKit\Adapter\Postgres\Reading\PdoCitations;
+use KnowKit\Adapter\Postgres\Support\{PdoPolicyBindingReader, PgTime};
 use KnowKit\Domain as D;
 use KnowKit\Domain\Contract\Jcs;
 use KnowKit\Domain\Contract\JsonObject;
@@ -32,6 +33,8 @@ final readonly class PdoUsages implements DisclosureStore
         JOIN ancestors a ON a.id=n.id WHERE n.tenant_id=? ORDER BY n.id LIMIT 1025
         SQL;
 
+    private PdoPolicyBindingReader $policyBindings;
+
     public function __construct(
         private Connection $db,
         private PdoCatalogTransaction $tx,
@@ -40,6 +43,7 @@ final readonly class PdoUsages implements DisclosureStore
         if ($tx->db !== $db) {
             throw new \InvalidArgumentException('Shared transaction required');
         }
+        $this->policyBindings = new PdoPolicyBindingReader($db);
     }
 
     public function replay(D\Scope $scope, D\DisclosureRequest $request): ?D\DisclosureReplay
@@ -58,7 +62,7 @@ final readonly class PdoUsages implements DisclosureStore
         }
 
         return new D\DisclosureReplay(new D\UsageId($row['id']), $request->attemptId(),
-            self::instant($row['prepared_at']), new D\Sha256($row['evidence_digest']));
+            PgTime::instant((string) $row['prepared_at']), new D\Sha256($row['evidence_digest']));
     }
 
     public function plan(D\Scope $scope, D\SelectionRecord $record, D\DisclosureRequest $request): D\DisclosurePlan
@@ -141,7 +145,7 @@ final readonly class PdoUsages implements DisclosureStore
         D\DisclosurePlan $current,
         Closure $assemble,
     ): D\EvidenceSet|D\DisclosureReplay {
-        $now = self::instant((string) $this->db->execute('SELECT clock_timestamp()')->fetchColumn());
+        $now = PgTime::dbNow($this->db);
         $prepared = $assemble($current, $now);
         $prepared->requireRequest($record, $request, $now);
         $deadline = $prepared->deadline ?? throw new D\DomainFailure(D\Outcome::Incompatible, 'decision_receipt_required');
@@ -151,7 +155,7 @@ final readonly class PdoUsages implements DisclosureStore
         $this->dependencies->recordUsage($prepared->usage);
         (new PdoCitations($this->db))->save($prepared);
         $this->appendEvent($prepared->event);
-        $finalNow = self::instant((string) $this->db->execute('SELECT clock_timestamp()')->fetchColumn());
+        $finalNow = PgTime::dbNow($this->db);
         if ($record->selection->expiresAt()->compare($finalNow) <= 0) {
             throw new D\DomainFailure(D\Outcome::Denied, 'selection_expired');
         }
@@ -288,34 +292,18 @@ final readonly class PdoUsages implements DisclosureStore
     /** @param list<D\SourceId> $sources */
     private function binding(D\Scope $scope, array $sources): JsonObject
     {
-        $tenant = $this->db->row('SELECT tenant_policy_epoch,serving_state FROM ' . $this->db->table('tenants') . ' WHERE id=?', [$scope->tenantId->value]);
-        $kb = $this->db->row('SELECT kb_policy_epoch,removed_at FROM ' . $this->db->table('knowledge_bases') . ' WHERE tenant_id=? AND id=?',
-            [$scope->tenantId->value, $scope->kbId->value]);
-        if ($tenant === null || $tenant['serving_state'] !== 'ready' || $kb === null || $kb['removed_at'] !== null) {
-            throw new D\DomainFailure(D\Outcome::Denied, 'scope_unusable');
-        }
-        $epochs = [];
-        $byId = [];
-        if ($sources !== []) {
-            foreach ($this->db->execute(
-                'SELECT id,lifecycle_epoch,source_policy_epoch FROM ' . $this->db->table('sources') .
-                ' WHERE tenant_id=? AND id IN (SELECT value FROM jsonb_array_elements_text(CAST(? AS jsonb)))',
-                [$scope->tenantId->value, json_encode(array_map(static fn (D\SourceId $id): string => $id->value, $sources), JSON_THROW_ON_ERROR)],
-            )->fetchAll(\PDO::FETCH_ASSOC) as $row) {
-                $byId[$row['id']] = $row;
-            }
-        }
-        foreach ($sources as $source) {
-            $row = $byId[$source->value] ?? null;
-            if ($row === null) {
-                throw new D\DomainFailure(D\Outcome::Unknown, 'source_unknown');
-            }
-            $epochs[] = new JsonObject(['sourceId' => $source->value, 'sourcePolicyEpoch' => (string) $row['source_policy_epoch'],
-                'lifecycleEpoch' => (string) $row['lifecycle_epoch']]);
-        }
+        $tenant = $this->policyBindings->requireReadyTenant($scope->tenantId, 'scope_unusable', D\Outcome::Denied);
+        $kb = $this->policyBindings->requireActiveKb($scope->tenantId, $scope->kbId, 'scope_unusable', D\Outcome::Denied);
+        $epochs = $this->policyBindings->sourceEpochs(
+            $scope->tenantId,
+            $sources,
+            null,
+            true,
+            'source_unknown',
+            D\Outcome::Unknown,
+        );
 
-        return new JsonObject(['tenantPolicyEpoch' => (string) $tenant['tenant_policy_epoch'],
-            'kbPolicyEpoch' => (string) $kb['kb_policy_epoch'], 'sources' => $epochs]);
+        return PdoPolicyBindingReader::binding((string) $tenant['tenant_policy_epoch'], (string) $kb['kb_policy_epoch'], $epochs);
     }
 
     private function assertExact(D\Scope $scope, D\SelectionRecord $record, D\DisclosureRequest $request): void
@@ -371,10 +359,5 @@ final readonly class PdoUsages implements DisclosureStore
     private function resource(array &$resources, D\Scope $scope, string $kind, D\Ulid $id): void
     {
         $resources[$kind . ':' . $id->value] = new D\ResourceRef($scope->tenantId, $kind, $id);
-    }
-
-    private static function instant(string $value): D\UtcInstant
-    {
-        return new D\UtcInstant((new \DateTimeImmutable($value))->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d\TH:i:s.u\Z'));
     }
 }

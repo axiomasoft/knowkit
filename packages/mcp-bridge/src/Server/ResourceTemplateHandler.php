@@ -14,10 +14,13 @@ use KnowKit\Port\AccessPolicy;
 
 final readonly class ResourceTemplateHandler
 {
+    private McpPolicyGuard $policy;
+
     public function __construct(
         private McpBackend $backend,
-        private ?AccessPolicy $accessPolicy = null,
+        ?AccessPolicy $accessPolicy = null,
     ) {
+        $this->policy = new McpPolicyGuard($accessPolicy);
     }
 
     /**
@@ -75,16 +78,7 @@ final readonly class ResourceTemplateHandler
             'citation' => ResolutionTier::R3Verbatim,
         };
 
-        if (!$context->disclosureMode->allowsTier($tier)) {
-            throw new DomainFailure(
-                Outcome::Denied,
-                $tier === ResolutionTier::R3Verbatim ? 'verbatim_disclosure_forbidden' : 'disclosure_tier_forbidden',
-            );
-        }
-
-        if ($this->accessPolicy === null) {
-            throw new DomainFailure(Outcome::Denied, 'policy_denied');
-        }
+        $this->policy->assertDisclosureTier($context, $tier);
         try {
             $resource = match ($kind) {
                 'outline' => new ResourceRef($context->scope->tenantId, 'document_revision', new DocumentRevisionId($id)),
@@ -95,9 +89,7 @@ final readonly class ResourceTemplateHandler
             throw new DomainFailure(Outcome::Incompatible, 'invalid_resource_uri');
         }
         $operation = $kind === 'outline' ? Operation::Navigate : Operation::Disclose;
-        $receipt = $this->accessPolicy->decide($context->scope, $resource, $operation);
-        $receipt->requireAuthorized($context->scope, $operation, $resource);
-        $receipt->requireTier($tier);
+        $this->policy->authorizeResource($context, $resource, $operation, $tier);
 
         $payload = match ($kind) {
             'outline' => $this->backend->readOutlineResource($context, $kb, $id),

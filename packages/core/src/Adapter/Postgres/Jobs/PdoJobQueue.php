@@ -3,6 +3,7 @@ declare(strict_types=1);
 namespace KnowKit\Adapter\Postgres\Jobs;
 
 use KnowKit\Adapter\Postgres\Catalog\{Connection, PdoCatalogTransaction};
+use KnowKit\Adapter\Postgres\Support\{PdoIdempotencyReceipts, PgTime};
 use KnowKit\Domain as D;
 use KnowKit\Domain\Contract\{HashDomain, Jcs, JsonObject, StrictJson};
 use KnowKit\Port\{IdGenerator, WorkerJobs};
@@ -18,6 +19,8 @@ final readonly class PdoJobQueue implements WorkerJobs
         SELECT count(*) FROM %s
         WHERE tenant_id = ? AND state = 'leased' AND lease_until > clock_timestamp()
         SQL;
+
+    private PdoIdempotencyReceipts $receipts;
 
     /** @param array<string,array<array-key,string>> $stagePlans Trusted registered type -> ordered stages.
      *  @param \Closure(D\Lease,D\Checkpoint): D\JobCheckpointManifest $verifiedCheckpoint
@@ -42,6 +45,7 @@ final readonly class PdoJobQueue implements WorkerJobs
             }
             foreach ($stages as $stage) { new D\JobType($stage); }
         }
+        $this->receipts = new PdoIdempotencyReceipts($db);
     }
 
     public function enqueue(D\JobCommand $command, D\IdempotencyKey $key): D\JobId
@@ -59,15 +63,16 @@ final readonly class PdoJobQueue implements WorkerJobs
             if (!$source['usable'] || $source['source_digest']!==$command->sourceRef->sourceDigest->value) {
                 throw new D\DomainFailure(D\Outcome::Denied,'source_unusable');
             }
-            $this->db->execute('INSERT INTO '.$this->db->table('idempotency_receipts').
-                '(tenant_id,id,key,operation,request_fingerprint,response_blob,accepted_at) VALUES (?,?,?,\'job_enqueue\',?,?::jsonb,clock_timestamp())
-                 ON CONFLICT (tenant_id,key) DO NOTHING', [$this->tenant(),$receipt,$key->value,$fingerprint,Jcs::canonicalize(new JsonObject(['jobId'=>$id->value]))]);
-            $stored = $this->db->row('SELECT * FROM '.$this->db->table('idempotency_receipts').' WHERE tenant_id=? AND key=?',[$this->tenant(),$key->value]);
-            if ($stored===null || $stored['operation']!=='job_enqueue' || !hash_equals((string) $stored['request_fingerprint'], $fingerprint)) {
-                throw new D\DomainFailure(D\Outcome::Incompatible,'idempotency_conflict');
-            }
-            $original = new D\JobId(StrictJson::decode($stored['response_blob'])->get('jobId'));
-            if ($stored['id']!==$receipt) { return $original; }
+            $reserved = $this->receipts->reserveOrReplay(
+                $this->partition->tenantId,
+                $receipt,
+                $key->value,
+                'job_enqueue',
+                $fingerprint,
+                Jcs::canonicalize(new JsonObject(['jobId' => $id->value])),
+            );
+            $original = new D\JobId(StrictJson::decode($reserved['responseJson'])->get('jobId'));
+            if (!$reserved['inserted']) { return $original; }
             $this->db->execute('INSERT INTO '.$this->db->table('jobs').
                 '(tenant_id,id,source_id,source_version_id,kb_id,generation_id,type,stage,state,available_at,source_epoch,idempotency_key,
                   request_fingerprint,scope_json,processing_identity_json,processing_digest,stage_plan_json,stage_input_digest)
@@ -382,10 +387,8 @@ final readonly class PdoJobQueue implements WorkerJobs
         return new D\Lease($scope,new D\JobId($row['id']),new D\AttemptId($row['attempt_id']),
             new D\SourceVersionRef($scope->tenantId,new D\SourceId($row['source_id']),new D\SourceVersionId($row['source_version_id']),new D\SourceDigest($source['source_digest'])),
             $row['generation_id']===null?null:new D\GenerationId($row['generation_id']),new D\Decimal((string)$row['fence']),$token,
-            self::instant($row['lease_until']),self::instant($row['attempt_deadline']),new D\Decimal((string)$row['source_epoch']));
+            PgTime::instant((string)$row['lease_until']),PgTime::instant((string)$row['attempt_deadline']),new D\Decimal((string)$row['source_epoch']));
     }
-    private static function instant(string $value): D\UtcInstant
-    { return new D\UtcInstant((new \DateTimeImmutable($value))->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d\TH:i:s.u\Z')); }
     /** @param array<string, mixed> $row */
     private function manifestBinding(array $row,D\JobCheckpointManifest $manifest): bool
     {

@@ -22,6 +22,8 @@ use KnowKit\Port\SourceConnector;
 
 final readonly class McpSourceConnector implements SourceConnector
 {
+    private const MAX_PAGES = 1000;
+
     public function __construct(
         private AdapterId $connectorId,
         private McpTransport $transport,
@@ -51,10 +53,9 @@ final readonly class McpSourceConnector implements SourceConnector
 
         $seenCursors = [];
         $pageCount = 0;
-        $maxPages = 1000;
         try {
             do {
-                if (++$pageCount > $maxPages) {
+                if (++$pageCount > self::MAX_PAGES) {
                     $allPages = false;
                     $capped = true;
                     $failures[] = 'pagination_incomplete';
@@ -68,11 +69,7 @@ final readonly class McpSourceConnector implements SourceConnector
                     }
                     $seenCursors[$cursor] = true;
                 }
-                $params = ['selector' => $request->selector];
-                if ($cursor !== null) {
-                    $params['cursor'] = $cursor;
-                }
-                $page = $this->transport->call($serverId, 'resources/list', $params);
+                $page = $this->fetchPage($serverId, $request->selector, $cursor);
                 if ($pinnedRevision === '') {
                     $pinnedRevision = (string) ($page['pinnedRevision'] ?? 'rev-0');
                 }
@@ -93,58 +90,14 @@ final readonly class McpSourceConnector implements SourceConnector
                         $failures[] = 'inventory_incomplete';
                         continue;
                     }
-                    $originKey = (string) ($resource['originKey'] ?? ($resource['uri'] ?? ''));
-                    $logicalPath = (string) ($resource['logicalPath'] ?? $originKey);
-                    $uri = (string) ($resource['uri'] ?? $originKey);
-                    $expectedSha256 = (string) ($resource['sha256'] ?? str_repeat('0', 64));
-                    $expectedBytes = (string) ($resource['byteLength'] ?? '0');
-
-                    $itemRevision = (string) ($resource['immutableRevision'] ?? $pinnedRevision);
-                    $candidateItem = new CrawlItem(
-                        $originKey,
-                        $logicalPath,
-                        $pinnedRevision,
-                        new Sha256($expectedSha256),
-                        new Uint64($expectedBytes),
-                        'verified',
-                    );
-
-                    try {
-                        $readResponse = $this->transport->call($serverId, 'resources/read', [
-                            'uri' => $uri,
-                            'revision' => $itemRevision,
-                        ]);
-                        $bytes = (string) ($readResponse['content'] ?? '');
-                        $readRevision = (string) ($readResponse['revision'] ?? $itemRevision);
-                        $verifiedDownloads[] = VerifiedDownload::verify(
-                            $candidateItem,
-                            $readRevision,
-                            $bytes,
-                            $this->maxDownloadBytes,
-                        );
-                        $items[] = $candidateItem;
-                    } catch (DomainFailure $failure) {
+                    $downloaded = $this->downloadItem($serverId, $resource, $pinnedRevision);
+                    $items[] = $downloaded['item'];
+                    if ($downloaded['verified'] !== null) {
+                        $verifiedDownloads[] = $downloaded['verified'];
+                    }
+                    if ($downloaded['failure'] !== null) {
                         $fullTree = false;
-                        $failures[] = $failure->errorCode;
-                        $items[] = new CrawlItem(
-                            $originKey,
-                            $logicalPath,
-                            $pinnedRevision,
-                            new Sha256($expectedSha256),
-                            new Uint64($expectedBytes),
-                            'failed',
-                        );
-                    } catch (\Throwable) {
-                        $fullTree = false;
-                        $failures[] = 'download_transport_error';
-                        $items[] = new CrawlItem(
-                            $originKey,
-                            $logicalPath,
-                            $pinnedRevision,
-                            new Sha256($expectedSha256),
-                            new Uint64($expectedBytes),
-                            'unavailable',
-                        );
+                        $failures[] = $downloaded['failure'];
                     }
                 }
 
@@ -156,11 +109,113 @@ final readonly class McpSourceConnector implements SourceConnector
             $failures[] = 'pagination_incomplete';
         }
 
-        if ($pinnedRevision === '') {
-            $pinnedRevision = 'rev-0';
+        return $this->sealSnapshot(
+            $scope,
+            $request->sourceNamespace,
+            $pinnedRevision === '' ? 'rev-0' : $pinnedRevision,
+            $items,
+            $verifiedDownloads,
+            $failures,
+            $fullTree,
+            $allPages,
+            $capped,
+        );
+    }
+
+    /** @return array<string, mixed> */
+    private function fetchPage(string $serverId, string $selector, ?string $cursor): array
+    {
+        $params = ['selector' => $selector];
+        if ($cursor !== null) {
+            $params['cursor'] = $cursor;
         }
 
-        $failures = array_values(array_unique($failures));
+        return $this->transport->call($serverId, 'resources/list', $params);
+    }
+
+    /**
+     * @param array<array-key, mixed> $resource
+     * @return array{item: CrawlItem, verified: ?VerifiedDownload, failure: ?string}
+     */
+    private function downloadItem(string $serverId, array $resource, string $pinnedRevision): array
+    {
+        $originKey = (string) ($resource['originKey'] ?? ($resource['uri'] ?? ''));
+        $logicalPath = (string) ($resource['logicalPath'] ?? $originKey);
+        $uri = (string) ($resource['uri'] ?? $originKey);
+        $expectedSha256 = (string) ($resource['sha256'] ?? str_repeat('0', 64));
+        $expectedBytes = (string) ($resource['byteLength'] ?? '0');
+        $itemRevision = (string) ($resource['immutableRevision'] ?? $pinnedRevision);
+
+        $candidateItem = new CrawlItem(
+            $originKey,
+            $logicalPath,
+            $pinnedRevision,
+            new Sha256($expectedSha256),
+            new Uint64($expectedBytes),
+            'verified',
+        );
+
+        try {
+            $readResponse = $this->transport->call($serverId, 'resources/read', [
+                'uri' => $uri,
+                'revision' => $itemRevision,
+            ]);
+            $bytes = (string) ($readResponse['content'] ?? '');
+            $readRevision = (string) ($readResponse['revision'] ?? $itemRevision);
+            $verified = VerifiedDownload::verify(
+                $candidateItem,
+                $readRevision,
+                $bytes,
+                $this->maxDownloadBytes,
+            );
+
+            return ['item' => $candidateItem, 'verified' => $verified, 'failure' => null];
+        } catch (DomainFailure $failure) {
+            return [
+                'item' => new CrawlItem(
+                    $originKey,
+                    $logicalPath,
+                    $pinnedRevision,
+                    new Sha256($expectedSha256),
+                    new Uint64($expectedBytes),
+                    'failed',
+                ),
+                'verified' => null,
+                'failure' => $failure->errorCode,
+            ];
+        } catch (\Throwable) {
+            return [
+                'item' => new CrawlItem(
+                    $originKey,
+                    $logicalPath,
+                    $pinnedRevision,
+                    new Sha256($expectedSha256),
+                    new Uint64($expectedBytes),
+                    'unavailable',
+                ),
+                'verified' => null,
+                'failure' => 'download_transport_error',
+            ];
+        }
+    }
+
+    /**
+     * @param list<CrawlItem> $items
+     * @param list<VerifiedDownload> $verifiedDownloads
+     * @param list<string> $failures
+     */
+    private function sealSnapshot(
+        Scope $scope,
+        string $sourceNamespace,
+        string $pinnedRevision,
+        array $items,
+        array $verifiedDownloads,
+        array $failures,
+        bool $fullTree,
+        bool $allPages,
+        bool $capped,
+    ): CrawlSnapshot {
+        $uniqueFailures = array_values(array_unique($failures));
         $complete = $fullTree && $allPages && !$capped;
         $placeholderDigest = new Fingerprint(HashDomain::ResourceInventory->digest([
             'connectorId' => $this->connectorId->value,
@@ -169,11 +224,11 @@ final readonly class McpSourceConnector implements SourceConnector
 
         $snapshot = new CrawlSnapshot(
             $this->connectorId,
-            $request->sourceNamespace,
+            $sourceNamespace,
             $pinnedRevision,
             $complete,
             $items,
-            $failures,
+            $uniqueFailures,
             0,
             $placeholderDigest,
             new UtcInstant(gmdate('Y-m-d\TH:i:s\Z')),

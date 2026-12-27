@@ -6,7 +6,7 @@ namespace KnowKit\Adapter\Postgres\Support;
 use KnowKit\Adapter\Postgres\Catalog\PdoCatalogTransaction;
 use KnowKit\Domain\{LockMode, TenantId};
 
-/** Runs short tenant-locked PostgreSQL transactions with explicit lock mode. */
+/** Runs short tenant-locked PostgreSQL transactions with explicit lock mode or joins an active guarded one. */
 final readonly class TenantTxRunner
 {
     public function __construct(private PdoCatalogTransaction $tx, private TenantId $tenant) {}
@@ -42,5 +42,21 @@ final readonly class TenantTxRunner
             $this->tx->lockTenant($this->tenant, $mode);
             return $operation();
         });
+    }
+
+    /**
+     * Reuses an active caller transaction after verifying tenant guard ownership, or opens a fresh one.
+     *
+     * @template T
+     * @param callable(): T $operation
+     * @return T
+     */
+    public function inTx(LockMode $mode, callable $operation): mixed
+    {
+        if ($this->tx->db->pdo->inTransaction()) {
+            $this->tx->requireTenant($this->tenant, $mode === LockMode::Update);
+            return $operation();
+        }
+        return $this->run($mode, $operation);
     }
 }
