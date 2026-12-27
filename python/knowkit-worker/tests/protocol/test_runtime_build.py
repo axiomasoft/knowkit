@@ -66,10 +66,22 @@ def test_bom_rejects_linked_root_and_preserves_exact_inventory(tmp_path):
     builder.write_bom(runtime, ROOT)
     manifest = json.loads((runtime / "bom.json").read_text())
     assert manifest["files"] == {"data": sha256(b"data")}
+    assert manifest["buildInputs"]["deploy/_integrity.py"] == sha256(
+        (ROOT / "deploy/_integrity.py").read_bytes())
     assert manifest["buildInputs"]["deploy/worker/build_runtime.py"] == sha256(
         (ROOT / "deploy/worker/build_runtime.py").read_bytes())
     builder.write_bom(runtime, ROOT)
     assert json.loads((runtime / "bom.json").read_text()) == manifest
+    builder.write_bom(
+        runtime,
+        ROOT,
+        models=[{"path": "model.bin"}],
+        qualified_parser_profiles=["docling-pdf-text-v1"],
+    )
+    enriched = json.loads((runtime / "bom.json").read_text())
+    assert enriched["models"] == [{"path": "model.bin"}]
+    assert enriched["qualifiedParserProfiles"] == ["docling-pdf-text-v1"]
+    assert enriched["files"] == {"data": sha256(b"data")}
 
 
 def test_native_dependencies_are_not_duplicated_under_build_machine_paths(tmp_path, monkeypatch):

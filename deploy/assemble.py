@@ -4,7 +4,9 @@
 Notice and manifest text is UTF-8. ``KNOWKIT_PHP`` selects the license-audit
 interpreter and defaults to ``php``.
 """
-import hashlib
+from __future__ import annotations
+
+import importlib.util
 import json
 import os
 from pathlib import Path, PurePosixPath
@@ -14,6 +16,19 @@ import subprocess
 import sys
 
 
+def _load_integrity():
+    path = Path(__file__).resolve().parent / "_integrity.py"
+    spec = importlib.util.spec_from_file_location("deploy_integrity", path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load deploy integrity helper from {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_integrity = _load_integrity()
+
+
 def preflight(source: Path) -> None:
     info = source.lstat()
     if stat.S_ISDIR(info.st_mode):
@@ -21,20 +36,6 @@ def preflight(source: Path) -> None:
             preflight(child)
     elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise ValueError("delivery inputs must be regular files or directories")
-
-
-def _digest(path: Path) -> str:
-    descriptor = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
-    try:
-        info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise ValueError("non-regular or linked artifact entry")
-        digest = hashlib.sha256()
-        while chunk := os.read(descriptor, 1024 * 1024):
-            digest.update(chunk)
-        return digest.hexdigest()
-    finally:
-        os.close(descriptor)
 
 
 def _notice_text(root: Path, relative: str) -> str:
@@ -90,14 +91,7 @@ def assemble(destination: Path) -> None:
                                _notice_text(root, notice["path"]) + "\n")
                 seen.add(notice["sha256"])
     (destination / "THIRD_PARTY_NOTICES.txt").write_text("".join(notices), encoding="utf-8")
-    inventory = {}
-    for path in sorted(destination.rglob("*")):
-        info = path.lstat()
-        if stat.S_ISDIR(info.st_mode):
-            continue
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-            raise ValueError("non-regular or linked artifact entry")
-        inventory[path.relative_to(destination).as_posix()] = _digest(path)
+    inventory = _integrity.collect_inventory(destination)
     manifest = {"schemaVersion": "knowkit-local-artifact:1", "publicationAllowed": False,
                 "profile": "core-cli", "files": inventory,
                 "bridge": {"selection": "NOT_SELECTED", "qualification": "PENDING"},
