@@ -29,16 +29,29 @@ use KnowKit\Domain\{
     Tombstone,
     Ulid,
     UsabilityReport,
+    UtcInstant,
 };
 use KnowKit\Domain\Contract\{ContractValidator, HashDomain, JsonObject, SchemaSet, StrictJson};
 use KnowKit\Domain\Layers\DisclosureMode;
-use KnowKit\Port\{AccessPolicy, DependencyStore};
+use KnowKit\Port\{AccessPolicy, Clock, DependencyStore};
 use KnowKit\TrainingExport\Domain\{TrainingRightsDecision, TrainingTraceRecord};
 use KnowKit\TrainingExport\Port\TrainingRightsPolicy;
 
 final class TrainingTestSupport
 {
     private static ?ContractValidator $validator = null;
+
+    public static function clock(string $iso = '2026-11-27T12:00:00Z'): Clock
+    {
+        return new class ($iso) implements Clock {
+            public function __construct(private readonly string $iso) {}
+
+            public function now(): UtcInstant
+            {
+                return new UtcInstant($this->iso);
+            }
+        };
+    }
 
     public static function validator(): ContractValidator
     {
@@ -73,12 +86,13 @@ final class TrainingTestSupport
     public static function makeSourceRef(
         string $sourceId = '01JSR000000000000000000001',
         string $sourceVersionId = '01JSV000000000000000000001',
+        ?string $sourceDigest = null,
     ): SourceVersionRef {
         return new SourceVersionRef(
             tenantId: new TenantId('01JSC420000000000000000000'),
             sourceId: new SourceId($sourceId),
             sourceVersionId: new SourceVersionId($sourceVersionId),
-            sourceDigest: new SourceDigest(str_repeat('4', 64)),
+            sourceDigest: new SourceDigest($sourceDigest ?? str_repeat('4', 64)),
         );
     }
 
@@ -113,18 +127,24 @@ final class TrainingTestSupport
         return new EvidenceSet($wireWithoutDigest->with('evidenceSetDigest', $digest), $permissive);
     }
 
-    public static function makeEvidenceSet(TenantId $tenantId, string $provenanceKind = 'verbatim'): EvidenceSet
-    {
+    public static function makeEvidenceSet(
+        TenantId $tenantId,
+        string $provenanceKind = 'verbatim',
+        string $sourceId = '01JSR000000000000000000001',
+        string $sourceVersionId = '01JSV000000000000000000001',
+        ?string $sourceDigest = null,
+        string $citationId = '01JCT000000000000000000001',
+    ): EvidenceSet {
         $text = 'Verified physics fragment.';
         $textDigest = hash('sha256', $text);
         $citationData = [
             'tenantId' => $tenantId->value,
-            'sourceId' => '01JSR000000000000000000001',
-            'sourceVersionId' => '01JSV000000000000000000001',
-            'sourceDigest' => str_repeat('4', 64),
+            'sourceId' => $sourceId,
+            'sourceVersionId' => $sourceVersionId,
+            'sourceDigest' => $sourceDigest ?? str_repeat('4', 64),
             'documentRevisionId' => '01JDR000000000000000000001',
             'irDigest' => str_repeat('5', 64),
-            'citationId' => '01JCT000000000000000000001',
+            'citationId' => $citationId,
             'documentId' => '01JDC000000000000000000001',
             'contentDigest' => $textDigest,
             'origin' => $provenanceKind === 'verbatim' ? 'source' : 'generated',
@@ -198,10 +218,12 @@ final class TrainingTestSupport
         array $tombstones = [],
         ?Sha256 $layerStackDigest = null,
         ?SnapshotRef $snapshotRef = null,
+        ?EvidenceSet $evidenceSet = null,
+        ?CitationAliasMap $citationAliasMap = null,
     ): TrainingTraceRecord {
         $scope = self::makeScope();
-        $evidence = self::makeEvidenceSet($scope->tenantId, $provenanceKind);
-        $aliasMap = CitationAliasMap::fromEvidenceSet($evidence, self::validator());
+        $evidence = $evidenceSet ?? self::makeEvidenceSet($scope->tenantId, $provenanceKind);
+        $aliasMap = $citationAliasMap ?? CitationAliasMap::fromEvidenceSet($evidence, self::validator());
         $snapshot = new SnapshotRef(
             $scope->tenantId,
             $scope->kbId,

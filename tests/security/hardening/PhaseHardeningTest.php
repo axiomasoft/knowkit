@@ -259,6 +259,7 @@ final class PhaseHardeningTest extends HardeningCase
             new DenyAllTrainingRightsPolicy(),
             \KnowKit\Tests\Training\TrainingTestSupport::allowDependencyStore(),
             new StrictRegexPiiRedactor(),
+            \KnowKit\Tests\Training\TrainingTestSupport::clock(),
         );
         $this->failure(fn () => $denyGate->admit($trace), 'training_rights_denied');
 
@@ -273,6 +274,7 @@ final class PhaseHardeningTest extends HardeningCase
             \KnowKit\Tests\Training\TrainingTestSupport::allowRightsPolicy(),
             \KnowKit\Tests\Training\TrainingTestSupport::allowDependencyStore(),
             new StrictRegexPiiRedactor(),
+            \KnowKit\Tests\Training\TrainingTestSupport::clock(),
         );
         $this->failure(fn () => $revokedGate->admit($revokedTrace), 'ancestor_revoked');
 

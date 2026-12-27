@@ -4,6 +4,8 @@ declare(strict_types=1);
 namespace KnowKit\Bridge\Mcp\Client;
 
 use KnowKit\Domain\Contract\Jcs;
+use KnowKit\Domain\Contract\JsonObject;
+use KnowKit\Domain\Contract\StrictJson;
 use KnowKit\Domain\DomainFailure;
 use KnowKit\Domain\Layers\DeliveryMode;
 use KnowKit\Domain\Layers\TrustTier;
@@ -14,7 +16,7 @@ final class McpToolCatalogLayer
     /** @var array<string, array{expiresAtMs: int, descriptors: list<McpToolDescriptor>}> */
     private array $catalogByServer = [];
 
-    /** @var array<string, array<string, array<string, mixed>>> */
+    /** @var array<string, array<string, array{digest: string, schema: JsonObject}>> */
     private array $schemaCache = [];
 
     public function __construct(
@@ -146,38 +148,68 @@ final class McpToolCatalogLayer
         $descriptorsByServer = [];
         foreach ($selected as $row) {
             $desc = $row['descriptor'];
+            if (!self::isSha256($desc->schemaDigest)) {
+                throw new DomainFailure(Outcome::Incompatible, 'tool_schema_digest_mismatch');
+            }
             $descriptorsByServer[$desc->serverId][$desc->toolName] = $desc;
-            if (!isset($this->schemaCache[$desc->serverId][$desc->toolName])) {
+            $cached = $this->schemaCache[$desc->serverId][$desc->toolName] ?? null;
+            if ($cached === null || !hash_equals($desc->schemaDigest, $cached['digest'])) {
+                unset($this->schemaCache[$desc->serverId][$desc->toolName]);
                 $byServer[$desc->serverId][] = $desc->toolName;
             }
         }
 
         foreach ($byServer as $serverId => $toolNames) {
+            $requested = array_flip($toolNames);
             $response = $this->transport->call($serverId, 'tools/schemas', ['names' => $toolNames]);
             $schemas = is_array($response['schemas'] ?? null) ? $response['schemas'] : [];
             foreach ($schemas as $toolName => $rawSchema) {
-                if (!is_string($toolName) || !is_array($rawSchema)) {
+                // Accept ONLY explicitly requested tool names; ignore unrequested entries to prevent cache poisoning.
+                if (!is_string($toolName) || !isset($requested[$toolName]) || !is_array($rawSchema)) {
                     continue;
                 }
-                $canonicalJson = Jcs::canonicalize($rawSchema);
                 $expected = $descriptorsByServer[$serverId][$toolName]->schemaDigest ?? null;
-                if ($expected !== null && !hash_equals($expected, hash('sha256', $canonicalJson))) {
+                if ($expected === null || !self::isSha256($expected)) {
                     throw new DomainFailure(Outcome::Incompatible, 'tool_schema_digest_mismatch');
                 }
-                /** @var array<string, mixed> $canonicalSchema */
-                $canonicalSchema = json_decode($canonicalJson, true, 512, JSON_THROW_ON_ERROR);
-                $this->schemaCache[$serverId][$toolName] = $canonicalSchema;
+                $canonicalJson = Jcs::canonicalize($rawSchema);
+                $decoded = StrictJson::decode($canonicalJson);
+                if (!$decoded instanceof JsonObject) {
+                    throw new DomainFailure(Outcome::Incompatible, 'tool_schema_digest_mismatch');
+                }
+                $actualDigest = hash('sha256', $canonicalJson);
+                if (!hash_equals($expected, $actualDigest)) {
+                    throw new DomainFailure(Outcome::Incompatible, 'tool_schema_digest_mismatch');
+                }
+                $this->schemaCache[$serverId][$toolName] = [
+                    'digest' => $actualDigest,
+                    'schema' => $decoded,
+                ];
             }
         }
 
         $hydrated = [];
         foreach ($selected as $row) {
             $desc = $row['descriptor'];
-            $schema = $this->schemaCache[$desc->serverId][$desc->toolName] ?? null;
-            $hydrated[] = $schema !== null ? $desc->withInputSchema($schema) : $desc;
+            $cached = $this->schemaCache[$desc->serverId][$desc->toolName] ?? null;
+            if ($cached !== null) {
+                if (!self::isSha256($desc->schemaDigest) || !hash_equals($desc->schemaDigest, $cached['digest'])) {
+                    throw new DomainFailure(Outcome::Incompatible, 'tool_schema_digest_mismatch');
+                }
+                /** @var array<string, mixed> $canonicalSchema */
+                $canonicalSchema = json_decode(Jcs::canonicalize($cached['schema']), true, 512, JSON_THROW_ON_ERROR);
+                $hydrated[] = $desc->withInputSchema($canonicalSchema);
+            } else {
+                $hydrated[] = $desc;
+            }
         }
 
         return $hydrated;
+    }
+
+    private static function isSha256(string $value): bool
+    {
+        return preg_match('/\A[0-9a-f]{64}\z/D', $value) === 1;
     }
 
     /**

@@ -10,6 +10,7 @@ use KnowKit\Bridge\Mcp\Server\Tools\SearchLayeredTool;
 use KnowKit\Bridge\Mcp\Server\Tools\VerifyGroundingTool;
 use KnowKit\Domain\Contract\Jcs;
 use KnowKit\Port\AccessPolicy;
+use KnowKit\Port\Clock;
 
 final class CanonicalToolRegistry
 {
@@ -66,14 +67,17 @@ final class CanonicalToolRegistry
         ksort($this->schemaDigests, SORT_STRING);
     }
 
-    public static function withDefaultTools(McpBackend $backend, ?AccessPolicy $accessPolicy = null): self
-    {
+    public static function withDefaultTools(
+        McpBackend $backend,
+        ?AccessPolicy $accessPolicy = null,
+        ?Clock $clock = null,
+    ): self {
         return new self([
-            new NavigateOutlineTool($backend, $accessPolicy),
-            new SearchLayeredTool($backend, $accessPolicy),
-            new DiscloseEvidenceTool($backend, $accessPolicy),
-            new ReadUnitsTool($backend, $accessPolicy),
-            new VerifyGroundingTool($backend, $accessPolicy),
+            new NavigateOutlineTool($backend, $accessPolicy, $clock),
+            new SearchLayeredTool($backend, $accessPolicy, $clock),
+            new DiscloseEvidenceTool($backend, $accessPolicy, $clock),
+            new ReadUnitsTool($backend, $accessPolicy, $clock),
+            new VerifyGroundingTool($backend, $accessPolicy, $clock),
         ]);
     }
 

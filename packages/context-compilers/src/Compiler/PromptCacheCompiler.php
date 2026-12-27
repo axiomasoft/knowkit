@@ -16,13 +16,17 @@ use KnowKit\ContextCompilers\Domain\CompiledBlock;
 use KnowKit\ContextCompilers\Domain\CompiledContextEnvelope;
 use KnowKit\ContextCompilers\Sanitizer\ThinkingBlockStripper;
 use KnowKit\Domain\Contract\Jcs;
+use KnowKit\Domain\Contract\JsonObject;
+use KnowKit\Domain\DomainFailure;
 use KnowKit\Domain\EvidenceSet;
 use KnowKit\Domain\Layers\DeliveryMode;
 use KnowKit\Domain\Layers\LayerNode;
 use KnowKit\Domain\Layers\ResolvedLayerStack;
 use KnowKit\Domain\Layers\TrustTier;
+use KnowKit\Domain\Outcome;
 use KnowKit\Domain\Scope;
 use KnowKit\Domain\Sha256;
+use KnowKit\Domain\TenantId;
 
 final readonly class PromptCacheCompiler implements PromptCacheCompilerInterface
 {
@@ -45,6 +49,12 @@ final readonly class PromptCacheCompiler implements PromptCacheCompilerInterface
         ?string $previousPrefixHash = null,
     ): CompiledContextEnvelope {
         $scope->assertTenant($stack->tenantId);
+        $evidenceWire = $evidence->toWire();
+        self::assertWireTenant($scope, $evidenceWire->get('tenantId'));
+        $snapshotRef = $evidenceWire->get('snapshotRef');
+        if ($snapshotRef instanceof JsonObject && $snapshotRef->has('tenantId')) {
+            self::assertWireTenant($scope, $snapshotRef->get('tenantId'));
+        }
         if ($expectedCohortCallsPerHour < 0) {
             throw new \InvalidArgumentException('expectedCohortCallsPerHour must be >= 0');
         }
@@ -57,16 +67,17 @@ final readonly class PromptCacheCompiler implements PromptCacheCompilerInterface
         }
         $aliasMap = CitationAliasMap::fromEvidenceSet($evidence);
         $evidenceLines = [];
-        $fragments = $evidence->toWire()->get('fragments');
+        $fragments = $evidenceWire->get('fragments');
         if (is_array($fragments)) {
             foreach ($fragments as $fragment) {
-                if (!$fragment instanceof \KnowKit\Domain\Contract\JsonObject) {
+                if (!$fragment instanceof JsonObject) {
                     continue;
                 }
                 $citationWire = $fragment->get('citation');
-                if (!$citationWire instanceof \KnowKit\Domain\Contract\JsonObject) {
+                if (!$citationWire instanceof JsonObject) {
                     continue;
                 }
+                self::assertWireTenant($scope, $citationWire->get('tenantId'));
                 $alias = $aliasMap->aliasFor(new \KnowKit\Domain\Ulid((string) $citationWire->get('citationId')));
                 if ($alias === null) {
                     throw new \InvalidArgumentException('Missing citation alias for evidence fragment');
@@ -280,5 +291,17 @@ final readonly class PromptCacheCompiler implements PromptCacheCompilerInterface
         ksort($keyed, SORT_STRING);
 
         return array_values($keyed);
+    }
+
+    private static function assertWireTenant(Scope $scope, mixed $tenantId): void
+    {
+        if (!is_string($tenantId)) {
+            throw new DomainFailure(Outcome::Denied, 'scope_mismatch');
+        }
+        try {
+            $scope->assertTenant(new TenantId($tenantId));
+        } catch (\InvalidArgumentException) {
+            throw new DomainFailure(Outcome::Denied, 'scope_mismatch');
+        }
     }
 }

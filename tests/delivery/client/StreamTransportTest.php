@@ -106,13 +106,48 @@ final class StreamTransportTest extends TestCase
             ['GET', "/v1/search\r\nInjected: yes"],
             ['GET', '/v1/search HTTP/1.1'],
             ['GET', '/v1/' . str_repeat('a', 2048)],
+            ['GET', '/v1/../admin'],
+            ['GET', '/v1/search/../../etc/passwd'],
+            ['GET', '/v1/..'],
+            ['GET', '/v1/./search'],
+            ['GET', '/v1//search'],
         ] as [$method, $target]) {
             try {
                 $transport->send(new Request(method: $method, target: $target), 20);
-                self::fail('Malformed request line accepted');
+                self::fail('Malformed request line accepted: ' . $target);
             } catch (\InvalidArgumentException $failure) {
                 self::assertSame('Bounded versioned request required', $failure->getMessage());
             }
         }
+    }
+
+    public function testPlaintextAuthHeadersAreRejectedUnlessExplicitLoopbackOptInAndSerializationRefused(): void
+    {
+        foreach ([
+            ['http://example.invalid', ['Authorization' => 'Bearer secret'], false],
+            ['http://example.invalid', ['Cookie' => 'sid=secret'], false],
+            ['http://127.0.0.1:8080', ['Authorization' => 'Bearer secret'], false],
+            ['http://example.invalid', ['Authorization' => 'Bearer secret'], true],
+            ['http://127.evil.invalid', ['Authorization' => 'Bearer secret'], true],
+        ] as [$url, $headers, $allowLoopback]) {
+            try {
+                new C\StreamTransport(baseUrl: $url, authenticationHeaders: $headers, allowInsecureLoopbackAuth: $allowLoopback);
+                self::fail('Insecure authentication transport accepted: ' . $url);
+            } catch (\InvalidArgumentException $failure) {
+                self::assertSame('Authentication headers require HTTPS transport', $failure->getMessage());
+                self::assertStringNotContainsString('secret', $failure->getMessage());
+            }
+        }
+
+        // Explicit loopback opt-in allows local loopback http://127.0.0.1 and refuses serialization.
+        $loopback = new C\StreamTransport(
+            baseUrl: 'http://127.0.0.1:8080',
+            authenticationHeaders: ['Authorization' => 'Bearer secret'],
+            allowInsecureLoopbackAuth: true,
+        );
+        self::assertSame(['transport' => 'http'], $loopback->__debugInfo());
+
+        $this->expectException(\LogicException::class);
+        serialize($loopback);
     }
 }

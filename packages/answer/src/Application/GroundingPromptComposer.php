@@ -146,7 +146,7 @@ final readonly class GroundingPromptComposer
             $messages[] = new ChatMessage(A\MessageRole::from($block->role), $block->content);
             $items[] = $evidenceSources !== []
                 ? new A\EgressContentItem(A\EgressCategory::Evidence, $block->contentDigest, $evidenceSources)
-                : new A\EgressContentItem(A\EgressCategory::SystemInstruction, $block->contentDigest);
+                : new A\EgressContentItem(A\EgressCategory::History, $block->contentDigest);
         }
     }
 

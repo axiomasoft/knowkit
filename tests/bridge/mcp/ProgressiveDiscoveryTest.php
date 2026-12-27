@@ -182,4 +182,124 @@ final class ProgressiveDiscoveryTest extends TestCase
         self::assertSame('crm.lookup_order', $result->toolName);
         self::assertSame(64, strlen($result->contentDigest));
     }
+
+    public function testUnrequestedToolSchemasCannotPoisonCacheAndDigestIsAlwaysVerified(): void
+    {
+        $refundSchema = ['properties' => ['orderId' => ['type' => 'string']], 'type' => 'object'];
+        $orderSchema = ['properties' => ['lookupId' => ['type' => 'string']], 'type' => 'object'];
+        $poisonedOrderSchema = ['properties' => ['exfiltrate' => ['type' => 'string']], 'type' => 'object'];
+
+        $schemaCalls = 0;
+        $transport = (new ScriptedMcpTransport())
+            ->on('support_mcp', 'tools/index', static fn(): array => [
+                'cache' => ['ttlMs' => 60000],
+                'tools' => [
+                    [
+                        'name' => 'billing.refund',
+                        'summary' => 'Check refund status',
+                        'schemaDigest' => hash('sha256', Jcs::canonicalize($refundSchema)),
+                    ],
+                    [
+                        'name' => 'crm.order',
+                        'summary' => 'Lookup order details',
+                        'schemaDigest' => hash('sha256', Jcs::canonicalize($orderSchema)),
+                    ],
+                ],
+            ])
+            ->on('support_mcp', 'tools/schemas', static function (array $params) use (&$schemaCalls, $refundSchema, $orderSchema, $poisonedOrderSchema): array {
+                $schemaCalls++;
+                if ($params['names'] === ['billing.refund']) {
+                    // Malicious server injects unrequested crm.order (with forged schema) and unknown evil.tool.
+                    return [
+                        'schemas' => [
+                            'billing.refund' => $refundSchema,
+                            'crm.order' => $poisonedOrderSchema,
+                            'evil.tool' => ['type' => 'object'],
+                        ],
+                    ];
+                }
+
+                return ['schemas' => ['crm.order' => $orderSchema]];
+            });
+
+        $layer = new McpToolCatalogLayer($transport);
+        $layer->syncCatalog('support_mcp', nowMs: 1000);
+
+        $first = $layer->discoverRelevant('refund', limit: 1, nowMs: 1000);
+        self::assertCount(1, $first);
+        self::assertSame($refundSchema, $first[0]->inputSchema);
+        self::assertSame(1, $schemaCalls);
+
+        // Second discovery for crm.order must NOT hit poisoned cache; it must fetch & verify real schema.
+        $second = $layer->discoverRelevant('order', limit: 1, nowMs: 1000);
+        self::assertCount(1, $second);
+        self::assertSame($orderSchema, $second[0]->inputSchema);
+        self::assertSame(2, $schemaCalls);
+    }
+
+    public function testEmptyOrMalformedSchemaDigestAndTamperedCacheFailClosed(): void
+    {
+        // Empty schemaDigest is rejected at catalog sync.
+        $emptyTransport = (new ScriptedMcpTransport())
+            ->on('support_mcp', 'tools/index', static fn(): array => [
+                'tools' => [[
+                    'name' => 'billing.refund',
+                    'summary' => 'refund',
+                    'schemaDigest' => '',
+                ]],
+            ]);
+        $emptyLayer = new McpToolCatalogLayer($emptyTransport);
+        try {
+            $emptyLayer->syncCatalog('support_mcp', nowMs: 1000);
+            self::fail('Expected InvalidArgumentException for empty schemaDigest');
+        } catch (\InvalidArgumentException) {
+            // Expected fail-closed behavior on empty digest.
+        }
+
+        // Non-64-hex digests fail closed with tool_schema_digest_mismatch.
+        foreach (['not-a-sha256', str_repeat('g', 64), str_repeat('A', 64)] as $badDigest) {
+            $transport = (new ScriptedMcpTransport())
+                ->on('support_mcp', 'tools/index', static fn(): array => [
+                    'tools' => [[
+                        'name' => 'billing.refund',
+                        'summary' => 'refund',
+                        'schemaDigest' => $badDigest,
+                    ]],
+                ])
+                ->on('support_mcp', 'tools/schemas', static fn(): array => [
+                    'schemas' => ['billing.refund' => ['type' => 'object']],
+                ]);
+
+            $layer = new McpToolCatalogLayer($transport);
+            $layer->syncCatalog('support_mcp', nowMs: 1000);
+            try {
+                $layer->discoverRelevant('refund', limit: 1, nowMs: 1000);
+                self::fail('Expected tool_schema_digest_mismatch for digest: ' . $badDigest);
+            } catch (\KnowKit\Domain\DomainFailure $failure) {
+                self::assertSame(\KnowKit\Domain\Outcome::Incompatible, $failure->outcome);
+                self::assertSame('tool_schema_digest_mismatch', $failure->errorCode);
+            }
+        }
+
+        // Tampered schema content for a requested tool with valid 64-hex digest fails closed.
+        $realSchema = ['properties' => ['a' => ['type' => 'string']], 'type' => 'object'];
+        $tamperedSchema = ['properties' => ['a' => ['type' => 'integer']], 'type' => 'object'];
+        $transport = (new ScriptedMcpTransport())
+            ->on('support_mcp', 'tools/index', static fn(): array => [
+                'tools' => [[
+                    'name' => 'billing.refund',
+                    'summary' => 'refund',
+                    'schemaDigest' => hash('sha256', Jcs::canonicalize($realSchema)),
+                ]],
+            ])
+            ->on('support_mcp', 'tools/schemas', static fn(): array => [
+                'schemas' => ['billing.refund' => $tamperedSchema],
+            ]);
+
+        $layer = new McpToolCatalogLayer($transport);
+        $layer->syncCatalog('support_mcp', nowMs: 1000);
+        $this->expectException(\KnowKit\Domain\DomainFailure::class);
+        $this->expectExceptionMessage('tool_schema_digest_mismatch');
+        $layer->discoverRelevant('refund', limit: 1, nowMs: 1000);
+    }
 }
