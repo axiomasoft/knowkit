@@ -7,6 +7,7 @@ fallback is deliberately rejected: unsupported effective settings are incompatib
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from contextlib import redirect_stderr, redirect_stdout
 from io import BytesIO
 import os
@@ -23,6 +24,23 @@ from .ir_finalize import compute_coverage_counts, order_blocks, verify_envelope_
 from .qualification import ROOT, verify_dependencies, verify_models
 
 MODEL_REVISION = "8f39ad3c0b4c58e9c2d2c84a38465abf757272d8"
+
+ItemMapper = Callable[
+    [
+        Any,
+        int,
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        list[dict[str, Any]],
+        int,
+        set[str],
+        list[dict[str, Any]],
+        bool,
+    ],
+    bool,
+]
+
+PostProcessor = Callable[[dict[str, Any], list[Asset], dict[str, Any]], None]
 
 
 def converter(model_root: Path, wall_seconds: int) -> Any:
@@ -103,11 +121,23 @@ def _map_native_items(
     missing: set[str],
     diagnostics: list[dict[str, Any]],
     structured: bool,
+    item_mappers: Sequence[ItemMapper] = (),
 ) -> None:
     text_bytes = 0
     # UTF-8 length of each page, kept outside the IR. Pages start empty.
     page_bytes = [0] * len(pages)
-    for item, _level in native.iterate_items():
+    for item, level in native.iterate_items():
+        handled_by_custom = False
+        for mapper in item_mappers:
+            if mapper(item, level, pages, metadata, blocks, max_output_bytes, missing, diagnostics, structured):
+                page_bytes = [len(p["text"].encode("utf-8")) for p in pages]
+                text_bytes = sum(page_bytes)
+                if text_bytes > max_output_bytes:
+                    raise Refusal("output_limit")
+                handled_by_custom = True
+                break
+        if handled_by_custom:
+            continue
         if structured and str(item.label) == "table" and map_table(
                 item, pages, metadata, blocks, max_output_bytes, missing, diagnostics):
             # Pinned Docling cells do not report explicit unit/note/header
@@ -248,6 +278,7 @@ def _assemble_ir(
     missing: set[str],
     diagnostics: list[dict[str, Any]],
     verify_formulas: bool,
+    post_processors: Sequence[PostProcessor] = (),
 ) -> ParsedDocument:
     order_blocks(blocks, refs)
     counts = compute_coverage_counts(pages)
@@ -271,6 +302,14 @@ def _assemble_ir(
     for block in blocks:
         if block["kind"] == "formula":
             retain_formula(ir, block["blockId"], verify_ast=verify_formulas)
+    for processor in post_processors:
+        processor(ir, assets, job)
+    if ir.get("tenantId") != job["tenantId"] or ir.get("sourceVersionId") != job["sourceVersionId"]:
+        raise Refusal("identity_mismatch", "denied")
+    if ir.get("parserSignature") != job["parserSignature"]:
+        raise Refusal("profile_mismatch")
+    if len(ir["coverage"]["diagnostics"]) > 1024:
+        ir["coverage"]["diagnostics"] = ir["coverage"]["diagnostics"][:1024]
     if (len(assets) > job["limits"]["maxAssets"]
             or len(canonical(ir)) + sum(len(a.data) for a in assets) > int(job["limits"]["maxOutputBytes"])):
         raise Refusal("output_limit")
@@ -284,6 +323,9 @@ def map_document(
     job: dict[str, Any],
     structured: bool = False,
     verify_formulas: bool = False,
+    *,
+    item_mappers: Sequence[ItemMapper] = (),
+    post_processors: Sequence[PostProcessor] = (),
 ) -> ParsedDocument:
     structured = structured or verify_formulas
     pages = [
@@ -299,12 +341,18 @@ def map_document(
     max_output_bytes = int(job["limits"]["maxOutputBytes"])
     max_assets = int(job["limits"]["maxAssets"])
 
-    _map_native_items(native, pages, metadata, blocks, max_output_bytes, missing, diagnostics, structured)
+    _map_native_items(
+        native, pages, metadata, blocks, max_output_bytes, missing, diagnostics, structured,
+        item_mappers=item_mappers,
+    )
     _finalize_pages_and_previews(
         document, pages, metadata, set(native.pages), blocks, assets, refs,
         missing, diagnostics, max_assets, max_output_bytes, structured,
     )
-    return _assemble_ir(job, pages, blocks, assets, refs, missing, diagnostics, verify_formulas)
+    return _assemble_ir(
+        job, pages, blocks, assets, refs, missing, diagnostics, verify_formulas,
+        post_processors=post_processors,
+    )
 
 
 def parse(
@@ -313,6 +361,9 @@ def parse(
     model_root: Path = ROOT / "models",
     structured: bool = False,
     verify_formulas: bool = False,
+    *,
+    item_mappers: Sequence[ItemMapper] = (),
+    post_processors: Sequence[PostProcessor] = (),
 ) -> ParsedDocument:
     with offline_environment():
         return _parse(
@@ -321,6 +372,8 @@ def parse(
             model_root=model_root,
             structured=structured or verify_formulas,
             verify_formulas=verify_formulas,
+            item_mappers=item_mappers,
+            post_processors=post_processors,
         )
 
 
@@ -330,6 +383,9 @@ def _parse(
     model_root: Path = ROOT / "models",
     structured: bool = False,
     verify_formulas: bool = False,
+    *,
+    item_mappers: Sequence[ItemMapper] = (),
+    post_processors: Sequence[PostProcessor] = (),
 ) -> ParsedDocument:
     from docling.datamodel.base_models import DocumentStream
     from ...profiles import DOCLING, FORMULA_SYMPY_VERIFY, STRUCTURE
@@ -362,4 +418,6 @@ def _parse(
                 job,
                 structured=structured or verify_formulas,
                 verify_formulas=verify_formulas,
+                item_mappers=item_mappers,
+                post_processors=post_processors,
             )

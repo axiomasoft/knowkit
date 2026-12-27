@@ -1,6 +1,8 @@
 """Activate local parser runners only after explicit dependency/asset qualification."""
 
+from collections.abc import Iterator, Mapping
 from dataclasses import replace
+from typing import Any
 
 from .models import Asset, ParsedDocument, Profile
 
@@ -100,6 +102,69 @@ def pdf_profile(model_root=PDF_ROOT / "models", structured: bool = False, verify
     )
 
 
+class ProfileRegistry:
+    """Explicit, host-controlled registry of qualified worker profiles (no auto-discovery)."""
+
+    def __init__(self, initial: Mapping[str, Profile] | None = None, *, frozen: bool = False) -> None:
+        self._profiles: dict[str, Profile] = {}
+        self._frozen = False
+        if initial is not None:
+            for key, profile in initial.items():
+                if not isinstance(profile, Profile):
+                    raise TypeError("ProfileRegistry entries must be Profile instances")
+                if key != profile.id:
+                    raise ValueError(f"Profile key {key!r} does not match profile.id {profile.id!r}")
+                self._profiles[key] = profile
+        self._frozen = bool(frozen)
+
+    @property
+    def frozen(self) -> bool:
+        return self._frozen
+
+    def register(self, profile: Profile, *, replace: bool = False) -> "ProfileRegistry":
+        if self._frozen:
+            raise RuntimeError("ProfileRegistry is frozen")
+        if not isinstance(profile, Profile):
+            raise TypeError("profile must be a Profile instance")
+        if not isinstance(profile.id, str) or not profile.id.strip():
+            raise ValueError("profile.id must be a non-empty string")
+        if not replace and profile.id in self._profiles:
+            raise ValueError(f"Profile already registered: {profile.id}")
+        self._profiles[profile.id] = profile
+        return self
+
+    def freeze(self) -> "ProfileRegistry":
+        self._frozen = True
+        return self
+
+    def lookup(self, id: str, signature: dict[str, Any]) -> Profile:
+        return lookup(id, signature, self._profiles)
+
+    def get(self, id: str, default: Profile | None = None) -> Profile | None:
+        return self._profiles.get(id, default)
+
+    def values(self) -> tuple[Profile, ...]:
+        return tuple(self._profiles.values())
+
+    def keys(self) -> tuple[str, ...]:
+        return tuple(self._profiles.keys())
+
+    def items(self) -> tuple[tuple[str, Profile], ...]:
+        return tuple(self._profiles.items())
+
+    def to_dict(self) -> dict[str, Profile]:
+        return dict(self._profiles)
+
+    def __contains__(self, id: object) -> bool:
+        return id in self._profiles
+
+    def __len__(self) -> int:
+        return len(self._profiles)
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._profiles)
+
+
 PROFILES = {DOCLING.id: pdf_profile() if pdf_ready() else DOCLING}
 PROFILES[STRUCTURE.id] = pdf_profile(structured=True) if pdf_ready() and structure_ready() else STRUCTURE
 PROFILES[FORMULA_SYMPY_VERIFY.id] = (
@@ -116,7 +181,14 @@ for _language in ("eng", "rus"):
     PROFILES[_profile.id] = _profile
 
 
-def lookup(id: str, signature: dict, profiles: dict[str, Profile]) -> Profile:
+def default_registry(*, frozen: bool = False) -> ProfileRegistry:
+    """Create an explicit ProfileRegistry populated with built-in profiles."""
+    return ProfileRegistry(PROFILES, frozen=frozen)
+
+
+def lookup(id: str, signature: dict, profiles: Mapping[str, Profile] | ProfileRegistry) -> Profile:
+    if isinstance(profiles, ProfileRegistry):
+        return profiles.lookup(id, signature)
     profile = profiles.get(id)
     if profile is None:
         raise Refusal("unsupported_profile")
