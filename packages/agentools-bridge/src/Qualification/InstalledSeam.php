@@ -9,49 +9,79 @@ use KnowKit\Domain\Contract\Jcs;
 use ReflectionClass;
 use RuntimeException;
 
-/** Read-only installed surface probe. It performs no provider, database or network IO. */
+/**
+ * Read-only installed surface probe. It performs no provider, database or network IO.
+ *
+ * @phpstan-import-type TypeDefinition from Surface
+ * @phpstan-type SourcePin array{path: string, sha256: string}
+ * @phpstan-type UpstreamDelivery array{
+ *     status: string,
+ *     mergedCommit?: mixed,
+ *     packageVersion?: mixed,
+ *     signatureDigest: string,
+ *     schemaDigest: string,
+ *     schemaManifest?: string,
+ *     sourceFiles: list<SourcePin>,
+ * }
+ */
 final class InstalledSeam
 {
+    /**
+     * @return array{
+     *     fixture: false,
+     *     upstream_seam: 'installed-surface-qualified',
+     *     runtimeQualified: false,
+     *     owningTask: mixed,
+     * }
+     */
     public static function probe(string $root): array
     {
         $matrix = self::json($root . '/contracts/agentools/pin-matrix.json');
+        /** @var UpstreamDelivery $delivery */
         $delivery = $matrix['upstreamDelivery'];
         if ($delivery['status'] !== 'merged' || !InstalledVersions::isInstalled('agentools/platform-chatom')) {
             throw new RuntimeException('unavailable: real merged+installed seam required; owner task KAT-EVIDENCE-CONTEXT-1 (Agentools)');
         }
-        if (!is_string($delivery['mergedCommit'])
+        if (!is_string($delivery['mergedCommit'] ?? null)
             || InstalledVersions::getReference('agentools/platform-chatom') !== $delivery['mergedCommit']
-            || InstalledVersions::getPrettyVersion('agentools/platform-chatom') !== $delivery['packageVersion']) {
+            || InstalledVersions::getPrettyVersion('agentools/platform-chatom') !== ($delivery['packageVersion'] ?? null)) {
             throw new RuntimeException('unavailable: installed package pin differs from merged delivery');
         }
         $request = self::json($root . '/contracts/agentools/evidence-context/change-request.v1.json');
         $fixture = self::json($root . '/contracts/agentools/evidence-context/fixture.v1.json');
-        self::assertDigest(value: $request['signatures'], expected: $delivery['signatureDigest']);
+        /** @var array<class-string, TypeDefinition> $signatures */
+        $signatures = $request['signatures'];
+        self::assertDigest(value: $signatures, expected: $delivery['signatureDigest']);
         self::assertDigest(value: $fixture['signatures'], expected: $delivery['signatureDigest']);
         self::assertDigest(value: $fixture['schemas'], expected: $delivery['schemaDigest']);
-        Surface::assertMatches($request['signatures']);
+        Surface::assertMatches($signatures);
         self::assertSources($delivery);
-        self::assertInstalledOrigin(definitions: $request['signatures'], delivery: $delivery);
+        self::assertInstalledOrigin(definitions: $signatures, delivery: $delivery);
 
         return ['fixture' => false, 'upstream_seam' => 'installed-surface-qualified',
             'runtimeQualified' => false, 'owningTask' => $request['id']];
     }
 
+    /**
+     * @param array<class-string, TypeDefinition> $definitions
+     * @param UpstreamDelivery $delivery
+     */
     private static function assertInstalledOrigin(array $definitions, array $delivery): void
     {
         $install = realpath(InstalledVersions::getInstallPath('agentools/platform-chatom') ?? '');
         if ($install === false) {
             throw new RuntimeException('unavailable: installed schema manifest missing');
         }
-        $manifest = realpath($install . '/' . ($delivery['schemaManifest'] ?? ''));
+        $schemaManifest = $delivery['schemaManifest'] ?? '';
+        $manifest = realpath($install . '/' . $schemaManifest);
         $pinned = array_column($delivery['sourceFiles'], 'path');
         if ($manifest === false || !is_file($manifest) || !str_starts_with($manifest, $install . DIRECTORY_SEPARATOR)
-            || !in_array($delivery['schemaManifest'], $pinned, true)) {
+            || !in_array($schemaManifest, $pinned, true)) {
             throw new RuntimeException('unavailable: installed schema manifest missing');
         }
         self::assertDigest(value: self::json($manifest), expected: $delivery['schemaDigest']);
         foreach (array_keys($definitions) as $name) {
-            if (!is_string($name) || (!class_exists($name) && !interface_exists($name) && !enum_exists($name))) {
+            if (!class_exists($name) && !interface_exists($name) && !enum_exists($name)) {
                 throw new RuntimeException('unavailable: installed FQN/source pin mismatch');
             }
             $class = new ReflectionClass($name);
@@ -63,6 +93,7 @@ final class InstalledSeam
         }
     }
 
+    /** @param UpstreamDelivery $delivery */
     private static function assertSources(array $delivery): void
     {
         $install = realpath(InstalledVersions::getInstallPath('agentools/platform-chatom') ?? '');
@@ -86,6 +117,7 @@ final class InstalledSeam
         }
     }
 
+    /** @return array<string, mixed> */
     private static function json(string $path): array
     {
         $bytes = file_get_contents($path);
@@ -93,6 +125,9 @@ final class InstalledSeam
             throw new RuntimeException('unavailable: missing contract file: ' . $path);
         }
 
-        return json_decode($bytes, associative: true, flags: JSON_THROW_ON_ERROR);
+        /** @var array<string, mixed> $decoded */
+        $decoded = json_decode($bytes, associative: true, flags: JSON_THROW_ON_ERROR);
+
+        return $decoded;
     }
 }

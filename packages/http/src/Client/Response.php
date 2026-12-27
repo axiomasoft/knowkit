@@ -20,6 +20,7 @@ final readonly class Response
     public bool $retryable;
     public bool $degraded;
     public ?string $effectiveProfile;
+    /** @var list<mixed> */
     public array $warnings;
 
     public function __construct(

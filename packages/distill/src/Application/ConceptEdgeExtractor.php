@@ -7,17 +7,20 @@ namespace KnowKit\Distill\Application;
 use KnowKit\Application\Access\{AccessContext, PolicyChecks};
 use KnowKit\Distill\Domain\{DistillJobKinds, DistillProfile, DistillRequest};
 use KnowKit\Distill\Port\DistillModelTransport;
-use KnowKit\Domain\Contract\{ContractValidator, ContractViolation, HashDomain, Jcs, JsonObject, StrictJson};
+use KnowKit\Domain\Contract\{ContractValidator, HashDomain, Jcs, JsonObject};
 use KnowKit\Domain\{ChunkId, ConceptEdge, DocumentRevisionRef, DomainFailure, Outcome, ResourceRef, Scope, TenantId, Ulid};
 
 /** Extracts directed ConceptEdge relations under EgressPolicy and validates against concept-edges.schema.json. */
 final readonly class ConceptEdgeExtractor
 {
+    private GatedDistillGateway $gateway;
+
     public function __construct(
-        private PolicyChecks $policy,
+        PolicyChecks $policy,
         private ContractValidator $validator,
-        private DistillModelTransport $transport,
+        DistillModelTransport $transport,
     ) {
+        $this->gateway = new GatedDistillGateway($policy, $validator, $transport);
     }
 
     /**
@@ -53,23 +56,14 @@ final readonly class ConceptEdgeExtractor
             Jcs::canonicalize($promptPayload),
         );
 
-        $output = DistillationOrchestrator::transmitGated(
-            $this->policy,
-            $this->validator,
-            $this->transport,
+        $decoded = $this->gateway->transmitJsonObject(
             $context,
             $request,
             $currentBinding,
+            'invalid_concept_edges',
             $collections,
         );
-
-        $raw = $output->assertUsable($profile->maxOutputBytes);
-        try {
-            $decoded = StrictJson::decode($raw, $profile->maxOutputBytes);
-        } catch (ContractViolation) {
-            throw new DomainFailure(Outcome::Incompatible, 'invalid_concept_edges');
-        }
-        if (!$decoded instanceof JsonObject || !is_array($decoded->get('edges'))) {
+        if (!is_array($decoded->get('edges'))) {
             throw new DomainFailure(Outcome::Incompatible, 'invalid_concept_edges');
         }
 

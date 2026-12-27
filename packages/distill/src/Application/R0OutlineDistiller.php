@@ -9,18 +9,21 @@ use KnowKit\Application\Artifacts\DeterministicOutlineBuilder;
 use KnowKit\Distill\Domain\{DistillJobKinds, DistillProfile, DistillRequest};
 use KnowKit\Distill\Port\DistillModelTransport;
 use KnowKit\Domain\Artifacts\{NavigationTreeArtifact, NavigationTreeNode};
-use KnowKit\Domain\Contract\{ContractValidator, Jcs, JsonObject, StrictJson};
+use KnowKit\Domain\Contract\{ContractValidator, Jcs, JsonObject};
 use KnowKit\Domain\{DocumentRevisionRef, DomainFailure, IrDocument, Outcome, ResourceRef, Scope};
 
 /** Enriches R0 navigation outline nodes with 20-35 token semantic signatures under EgressPolicy. */
 final readonly class R0OutlineDistiller
 {
+    private GatedDistillGateway $gateway;
+
     public function __construct(
-        private PolicyChecks $policy,
-        private ContractValidator $validator,
-        private DistillModelTransport $transport,
+        PolicyChecks $policy,
+        ContractValidator $validator,
+        DistillModelTransport $transport,
         private DeterministicOutlineBuilder $outlineBuilder = new DeterministicOutlineBuilder(),
     ) {
+        $this->gateway = new GatedDistillGateway($policy, $validator, $transport);
     }
 
     /** Cut on a UTF-8 boundary. A byte substr can make NavigationTreeNode reject a Cyrillic title. */
@@ -66,19 +69,14 @@ final readonly class R0OutlineDistiller
             Jcs::canonicalize($promptPayload),
         );
 
-        $output = DistillationOrchestrator::transmitGated(
-            $this->policy,
-            $this->validator,
-            $this->transport,
+        $decoded = $this->gateway->transmitJsonObject(
             $context,
             $request,
             $currentBinding,
+            'invalid_r0_outline_output',
             $collections,
         );
-
-        $raw = $output->assertUsable($profile->maxOutputBytes);
-        $decoded = StrictJson::decode($raw, $profile->maxOutputBytes);
-        if (!$decoded instanceof JsonObject || !is_array($decoded->get('nodes'))) {
+        if (!is_array($decoded->get('nodes'))) {
             throw new DomainFailure(Outcome::Incompatible, 'invalid_r0_outline_output');
         }
 
@@ -135,7 +133,7 @@ final readonly class R0OutlineDistiller
             );
         }
 
-        R1DigestDistiller::assertWithinRatioCeiling(
+        AtomMaskingCodec::assertWithinRatioCeiling(
             max($decodedOutputBytes, $enrichedOutputBytes),
             $base->sourceByteLength,
             $profile->r0MaxRatioBps,

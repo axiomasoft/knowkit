@@ -187,4 +187,38 @@ final class StrategiesTest extends TestCase
         self::assertFalse($firstHash->equals($drifted->expectedPrefixHash));
         self::assertSame('true', $drifted->routingHints['prefix_drift_detected']);
     }
+
+    public function testCompiledContextEnvelopeWithAndTokenAccounting(): void
+    {
+        $base = $this->compile(S::ImplicitPrefix, history: [['role' => 'user', 'content' => 'question']]);
+        self::assertSame($base->prefixTokens(), PromptCacheCompiler::prefixTokens($base));
+        self::assertSame($base->totalTokens(), PromptCacheCompiler::totalTokens($base));
+        self::assertGreaterThan($base->prefixTokens(), $base->totalTokens());
+
+        $withKey = $base->with(
+            externalCacheKey: 'kk-cache:test',
+            routingHints: ['custom' => 'hint'],
+            estimatedCachedTokens: 42,
+            compactionRecommended: true,
+        );
+        self::assertNull($base->externalCacheKey);
+        self::assertSame('kk-cache:test', $withKey->externalCacheKey);
+        self::assertSame(['custom' => 'hint'], $withKey->routingHints);
+        self::assertSame(42, $withKey->estimatedCachedTokens);
+        self::assertTrue($withKey->compactionRecommended);
+
+        // Updating another field preserves externalCacheKey unless clearExternalCacheKey is requested.
+        $preserved = $withKey->with(estimatedUncachedTokens: 17);
+        self::assertSame('kk-cache:test', $preserved->externalCacheKey);
+        self::assertSame(17, $preserved->estimatedUncachedTokens);
+
+        $cleared = $preserved->with(clearExternalCacheKey: true);
+        self::assertNull($cleared->externalCacheKey);
+
+        // PromptCacheCompiler::replace stays backwards-compatible for null vs omitted externalCacheKey.
+        $bcPreserved = PromptCacheCompiler::replace($withKey, ['estimatedUncachedTokens' => 19]);
+        self::assertSame('kk-cache:test', $bcPreserved->externalCacheKey);
+        $bcCleared = PromptCacheCompiler::replace($withKey, ['externalCacheKey' => null]);
+        self::assertNull($bcCleared->externalCacheKey);
+    }
 }

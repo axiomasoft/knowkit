@@ -8,19 +8,22 @@ use KnowKit\Application\Access\{AccessContext, PolicyChecks};
 use KnowKit\Application\Artifacts\AtomicSpanGuard;
 use KnowKit\Distill\Domain\{DistillJobKinds, DistillProfile, DistillRequest};
 use KnowKit\Distill\Port\DistillModelTransport;
-use KnowKit\Domain\Artifacts\{PropositionItem, PropositionSetArtifact, ProtectedAtom};
-use KnowKit\Domain\Contract\{ContractValidator, Jcs, JsonObject, StrictJson};
-use KnowKit\Domain\{DocumentRevisionRef, DomainFailure, IrDocument, LocalId, Outcome, ResourceRef, Scope, TextLocator};
+use KnowKit\Domain\Artifacts\{PropositionItem, PropositionSetArtifact};
+use KnowKit\Domain\Contract\{ContractValidator, Jcs, JsonObject};
+use KnowKit\Domain\{DocumentRevisionRef, DomainFailure, IrDocument, LocalId, Outcome, ResourceRef, Scope};
 
 /** Distills R2 atomic propositions with a 15-25 token context header and exact R3 TextLocator bindings. */
 final readonly class R2PropositionDistiller
 {
+    private GatedDistillGateway $gateway;
+
     public function __construct(
-        private PolicyChecks $policy,
-        private ContractValidator $validator,
-        private DistillModelTransport $transport,
+        PolicyChecks $policy,
+        ContractValidator $validator,
+        DistillModelTransport $transport,
         private AtomicSpanGuard $guard = new AtomicSpanGuard(),
     ) {
+        $this->gateway = new GatedDistillGateway($policy, $validator, $transport);
     }
 
     /**
@@ -37,39 +40,12 @@ final readonly class R2PropositionDistiller
     ): PropositionSetArtifact {
         $atoms = $this->guard->extractRequiredAtoms($ir);
         $extracted = DistillationOrchestrator::extractIrBlocks($ir);
-        $nonce = R1DigestDistiller::selectCollisionFreeNonce($revisionRef, $atoms, $extracted['corpusText']);
-
-        /** @var array<string, string> $markerByBlockId */
-        $markerByBlockId = [];
-        /** @var list<array{marker: string, atom: ProtectedAtom}> $indexedAtoms */
-        $indexedAtoms = [];
-        foreach ($atoms as $index => $atom) {
-            $marker = R1DigestDistiller::markerFor($nonce, $index);
-            $markerByBlockId[$atom->atomId->value] = $marker;
-            $indexedAtoms[] = ['marker' => $marker, 'atom' => $atom];
-        }
-
-        $maskedBlocks = [];
-        /** @var array<string, list<TextLocator>> $blockLocators */
-        $blockLocators = [];
-        $sourceProseBytes = 0;
-        foreach ($extracted['blocks'] as $block) {
-            $blockId = $block['blockId'];
-            $blockLocators[$blockId] = $block['locators'];
-            if (!isset($markerByBlockId[$blockId])) {
-                $sourceProseBytes += strlen($block['text']);
-            }
-            $maskedBlocks[] = new JsonObject([
-                'blockId' => $blockId,
-                'kind' => $block['kind'],
-                'text' => $markerByBlockId[$blockId] ?? $block['text'],
-            ]);
-        }
+        $masked = AtomMaskingCodec::maskBlocks($revisionRef, $atoms, $extracted);
 
         $promptPayload = new JsonObject([
             'job' => DistillJobKinds::DISTILL_R2_PROPOSITIONS,
             'contextHeaderTokens' => '15-25',
-            'blocks' => $maskedBlocks,
+            'blocks' => $masked['maskedBlocks'],
         ]);
         $request = new DistillRequest(
             DistillJobKinds::r2Propositions(),
@@ -78,19 +54,14 @@ final readonly class R2PropositionDistiller
             Jcs::canonicalize($promptPayload),
         );
 
-        $output = DistillationOrchestrator::transmitGated(
-            $this->policy,
-            $this->validator,
-            $this->transport,
+        $decoded = $this->gateway->transmitJsonObject(
             $context,
             $request,
             $currentBinding,
+            'invalid_r2_propositions_output',
             $collections,
         );
-
-        $raw = $output->assertUsable($profile->maxOutputBytes);
-        $decoded = StrictJson::decode($raw, $profile->maxOutputBytes);
-        if (!$decoded instanceof JsonObject || !is_array($decoded->get('propositions'))) {
+        if (!is_array($decoded->get('propositions'))) {
             throw new DomainFailure(Outcome::Incompatible, 'invalid_r2_propositions_output');
         }
 
@@ -105,13 +76,13 @@ final readonly class R2PropositionDistiller
             }
             $combinedStatements[] = $prop->get('statement');
         }
-        R1DigestDistiller::assertExactMarkers($nonce, $indexedAtoms, implode("\n", $combinedStatements));
+        AtomMaskingCodec::assertExactMarkers($masked['nonce'], $masked['indexedAtoms'], implode("\n", $combinedStatements));
 
         $items = [];
         $nonAtomOutputBytes = 0;
         foreach ($rawProps as $prop) {
             /** @var JsonObject $prop */
-            $restored = R1DigestDistiller::restoreMarkers((string) $prop->get('statement'), $indexedAtoms);
+            $restored = AtomMaskingCodec::restoreMarkers((string) $prop->get('statement'), $masked['indexedAtoms']);
             $atomBytes = 0;
             foreach ($restored['atoms'] as $atom) {
                 $atomBytes += strlen($atom->content);
@@ -119,10 +90,10 @@ final readonly class R2PropositionDistiller
             $nonAtomOutputBytes += max(0, strlen($restored['text']) - $atomBytes);
             $locators = [];
             foreach ($prop->get('blockIds') as $blockId) {
-                if (!is_string($blockId) || !isset($blockLocators[$blockId])) {
+                if (!is_string($blockId) || !isset($masked['blockLocators'][$blockId])) {
                     throw new DomainFailure(Outcome::Incompatible, 'invalid_r2_propositions_output');
                 }
-                foreach ($blockLocators[$blockId] as $locator) {
+                foreach ($masked['blockLocators'][$blockId] as $locator) {
                     $locators[] = $locator;
                 }
             }
@@ -134,9 +105,9 @@ final readonly class R2PropositionDistiller
             );
         }
 
-        R1DigestDistiller::assertWithinRatioCeiling(
+        AtomMaskingCodec::assertWithinRatioCeiling(
             $nonAtomOutputBytes,
-            $sourceProseBytes,
+            $masked['sourceProseBytes'],
             $profile->r2MaxRatioBps,
         );
 

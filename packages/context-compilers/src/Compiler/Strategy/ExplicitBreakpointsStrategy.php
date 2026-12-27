@@ -3,7 +3,7 @@ declare(strict_types=1);
 
 namespace KnowKit\ContextCompilers\Compiler\Strategy;
 
-use KnowKit\ContextCompilers\Compiler\PromptCacheCompiler;
+use KnowKit\ContextCompilers\Contracts\CacheCompilationStrategy;
 use KnowKit\ContextCompilers\Domain\CacheProfile;
 use KnowKit\ContextCompilers\Domain\CompiledBlock;
 use KnowKit\ContextCompilers\Domain\CompiledContextEnvelope;
@@ -11,7 +11,7 @@ use KnowKit\Domain\Contract\Jcs;
 use KnowKit\Domain\Layers\ResolvedLayerStack;
 
 /** At most maxBreakpoints markers, in order: tools, system, static data, stable history. */
-final readonly class ExplicitBreakpointsStrategy
+final readonly class ExplicitBreakpointsStrategy implements CacheCompilationStrategy
 {
     public function apply(
         CompiledContextEnvelope $base,
@@ -19,12 +19,12 @@ final readonly class ExplicitBreakpointsStrategy
         ResolvedLayerStack $stack,
         int $expectedCohortCallsPerHour,
     ): CompiledContextEnvelope {
-        $prefix = PromptCacheCompiler::prefixTokens($base);
+        $prefix = $base->prefixTokens();
         if ($prefix < $profile->minCacheableTokens || $profile->maxBreakpoints < 1) {
-            return PromptCacheCompiler::replace($base, [
-                'estimatedCachedTokens' => 0,
-                'estimatedUncachedTokens' => PromptCacheCompiler::totalTokens($base),
-            ]);
+            return $base->with(
+                estimatedCachedTokens: 0,
+                estimatedUncachedTokens: $base->totalTokens(),
+            );
         }
 
         $budget = $profile->maxBreakpoints;
@@ -66,14 +66,14 @@ final readonly class ExplicitBreakpointsStrategy
             }
         }
 
-        return PromptCacheCompiler::replace($base, [
-            'routingHints' => $hints,
-            'systemBlocks' => $system,
-            'staticDataPrefixBlocks' => $static,
-            'historyBlocks' => $history,
-            'estimatedCachedTokens' => $cached,
-            'estimatedUncachedTokens' => PromptCacheCompiler::totalTokens($base) - $cached,
-        ]);
+        return $base->with(
+            routingHints: $hints,
+            systemBlocks: $system,
+            staticDataPrefixBlocks: $static,
+            historyBlocks: $history,
+            estimatedCachedTokens: $cached,
+            estimatedUncachedTokens: $base->totalTokens() - $cached,
+        );
     }
 
     /**

@@ -8,9 +8,32 @@ use ReflectionClass;
 use ReflectionMethod;
 use RuntimeException;
 
-/** Exact reflection comparison; production qualification never supplies a fixture mapping. */
+/**
+ * Exact reflection comparison; production qualification never supplies a fixture mapping.
+ *
+ * @phpstan-type ParameterSpec array{
+ *     name: string,
+ *     type: string,
+ *     optional: bool,
+ *     default?: mixed,
+ * }
+ * @phpstan-type MethodSpec array{
+ *     returnType: string,
+ *     parameters: list<ParameterSpec>,
+ * }
+ * @phpstan-type TypeDefinition array{
+ *     kind: string,
+ *     methods?: array<string, MethodSpec>,
+ *     properties?: array<string, string>|null,
+ *     cases?: array<string, int|string>,
+ * }
+ */
 final class Surface
 {
+    /**
+     * @param array<class-string, TypeDefinition> $definitions
+     * @param array<string, class-string> $classMap
+     */
     public static function assertMatches(array $definitions, array $classMap = []): void
     {
         foreach ($definitions as $name => $definition) {
@@ -21,12 +44,12 @@ final class Surface
                 $reflection->isTrait() => 'trait',
                 default => 'class',
             };
-            if ($kind !== ($definition['kind'] ?? null)) {
+            if ($kind !== $definition['kind']) {
                 throw new RuntimeException('Interface kind mismatch: ' . $name);
             }
             if ($reflection->isInterface()
                 && array_map(static fn (ReflectionMethod $method): string => $method->getName(), $reflection->getMethods())
-                    !== array_keys($definition['methods'])) {
+                    !== array_keys($definition['methods'] ?? [])) {
                 throw new RuntimeException('Unexpected interface method: ' . $name);
             }
             foreach ($definition['methods'] ?? [] as $method => $signature) {
@@ -46,6 +69,10 @@ final class Surface
         }
     }
 
+    /**
+     * @param MethodSpec $signature
+     * @param array<string, class-string> $classMap
+     */
     private static function assertMethod(ReflectionMethod $method, array $signature, array $classMap): void
     {
         $return = $method->getReturnType();
@@ -63,12 +90,17 @@ final class Surface
                 || $parameter->isOptional() !== $expected['optional']
                 || $parameter->isPassedByReference() || $parameter->isVariadic()
                 || $hasDefault !== array_key_exists('default', $expected)
-                || ($hasDefault && $parameter->getDefaultValue() !== $expected['default'])) {
+                || ($hasDefault && array_key_exists('default', $expected) && $parameter->getDefaultValue() !== $expected['default'])) {
                 throw new RuntimeException('Parameter signature mismatch: ' . $parameter->getName());
             }
         }
     }
 
+    /**
+     * @param ReflectionClass<object> $reflection
+     * @param array<string, string>|null $expected
+     * @param array<string, class-string> $classMap
+     */
     private static function assertProperties(ReflectionClass $reflection, ?array $expected, array $classMap): void
     {
         if ($expected === null) {
@@ -86,6 +118,7 @@ final class Surface
         }
     }
 
+    /** @param array<string, class-string> $classMap */
     private static function type(string $type, array $classMap): string
     {
         $nullable = str_starts_with($type, '?');
@@ -106,7 +139,11 @@ final class Surface
         return ($nullable ? '?' : '') . $mapped;
     }
 
-    /** Map a reflected class, including a leading backslash, onto the contract name. */
+    /**
+     * Map a reflected class, including a leading backslash, onto the contract name.
+     *
+     * @param array<string, class-string> $classMap
+     */
     private static function mappedName(string $part, array $classMap): string
     {
         $candidates = [$part];

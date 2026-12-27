@@ -105,7 +105,10 @@ final readonly class Server
         }
     }
 
-    /** @return array{Command, AccessContext} */
+    /**
+     * @param array<string, D\Ulid> $parameters
+     * @return array{Command, AccessContext}
+     */
     private function command(
         Request $request,
         Route $route,

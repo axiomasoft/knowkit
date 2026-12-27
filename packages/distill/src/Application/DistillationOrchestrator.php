@@ -5,18 +5,16 @@ declare(strict_types=1);
 namespace KnowKit\Distill\Application;
 
 use KnowKit\Application\Access\{AccessContext, PolicyChecks};
+use KnowKit\Application\Validation\IndexedIrDocument;
 use KnowKit\Distill\Domain\{DistillOutput, DistillRequest};
 use KnowKit\Distill\Port\DistillModelTransport;
 use KnowKit\Domain\Contract\{ContractValidator, HashDomain, JsonObject};
 use KnowKit\Domain\{
-    Bbox,
-    Decimal,
     DomainFailure,
     IrDocument,
     JobCheckpointManifest,
     JobResult,
     Lease,
-    LocalId,
     Outcome,
     ResourceId,
     ResourceRef,
@@ -47,23 +45,8 @@ final readonly class DistillationOrchestrator
         \Closure $currentBinding,
         array $collections = [],
     ): DistillOutput {
-        if ($transport->isFixture() && $request->profile->production) {
-            throw new DomainFailure(Outcome::Incompatible, 'fixture_transport_in_production');
-        }
-
-        $egressRequest = $request->toEgressRequest($validator);
-
-        /** @var DistillOutput $output */
-        $output = $policy->transmit(
-            $context,
-            $egressRequest,
-            [$request->promptBytes],
-            $currentBinding,
-            static fn (): DistillOutput => $transport->send($request),
-            $collections,
-        );
-
-        return $output;
+        return (new GatedDistillGateway($policy, $validator, $transport))
+            ->transmit($context, $request, $currentBinding, $collections);
     }
 
     /**
@@ -124,103 +107,26 @@ final readonly class DistillationOrchestrator
      */
     public static function extractIrBlocks(IrDocument $ir): array
     {
-        $wire = $ir->toWire();
-        /** @var array<string, string> $pageTexts */
-        $pageTexts = [];
-        $corpusParts = [];
-        foreach ($wire->get('pages') as $page) {
-            if ($page instanceof JsonObject) {
-                $text = (string) $page->get('text');
-                $pageTexts[(string) $page->get('pageId')] = $text;
-                $corpusParts[] = $text;
-            }
-        }
-        /** @var array<string, string> $segmentTexts */
-        $segmentTexts = [];
-        foreach ($wire->get('segments') as $segment) {
-            if ($segment instanceof JsonObject) {
-                $text = (string) $segment->get('text');
-                $segmentTexts[(string) $segment->get('segmentId')] = $text;
-                $corpusParts[] = $text;
-            }
-        }
-
-        /** @var list<JsonObject> $rawBlocks */
-        $rawBlocks = [];
-        foreach ($wire->get('blocks') as $block) {
-            if ($block instanceof JsonObject) {
-                $rawBlocks[] = $block;
-            }
-        }
-        usort($rawBlocks, static function (JsonObject $a, JsonObject $b): int {
-            $cmp = (int) $a->get('order') <=> (int) $b->get('order');
-            return $cmp !== 0 ? $cmp : strcmp((string) $a->get('blockId'), (string) $b->get('blockId'));
-        });
-
+        $index = IndexedIrDocument::fromDocument($ir);
         $blocks = [];
-        foreach ($rawBlocks as $block) {
-            $blockId = (string) $block->get('blockId');
-            $kind = (string) $block->get('kind');
-            $parts = [];
+        foreach ($index->orderedBlocks() as $block) {
             $locators = [];
             foreach ($block->get('spans') as $span) {
-                if (!$span instanceof JsonObject) {
-                    continue;
+                if ($span instanceof JsonObject) {
+                    $locators[] = TextLocator::fromWire($span);
                 }
-                $spanKind = (string) $span->get('kind');
-                $start = (int) $span->get('byteStart');
-                $end = (int) $span->get('byteEnd');
-                $unitText = $spanKind === 'page'
-                    ? ($pageTexts[(string) $span->get('pageId')] ?? '')
-                    : ($segmentTexts[(string) $span->get('segmentId')] ?? '');
-                if ($unitText !== '' && $end > $start && $end <= strlen($unitText)) {
-                    $parts[] = substr($unitText, $start, $end - $start);
-                }
-                $locators[] = self::toLocator($span);
             }
             $blocks[] = [
-                'blockId' => $blockId,
-                'kind' => $kind,
-                'text' => implode('', $parts),
+                'blockId' => (string) $block->get('blockId'),
+                'kind' => (string) $block->get('kind'),
+                'text' => $index->sliceBlockText($block, ''),
                 'locators' => $locators,
             ];
         }
 
         return [
             'blocks' => $blocks,
-            'corpusText' => implode("\n", $corpusParts),
+            'corpusText' => $index->corpusText(),
         ];
-    }
-
-    private static function toLocator(JsonObject $span): TextLocator
-    {
-        if ((string) $span->get('kind') === 'page') {
-            $bboxWire = $span->has('bbox') ? $span->get('bbox') : null;
-            $bbox = $bboxWire instanceof JsonObject
-                ? new Bbox(
-                    (int) $bboxWire->get('x0'),
-                    (int) $bboxWire->get('y0'),
-                    (int) $bboxWire->get('x1'),
-                    (int) $bboxWire->get('y1'),
-                )
-                : null;
-            $printed = $span->get('printedLabel');
-            return TextLocator::page(
-                new LocalId((string) $span->get('pageId')),
-                (int) $span->get('physicalNo'),
-                is_string($printed) ? $printed : null,
-                new LocalId((string) $span->get('blockId')),
-                (int) $span->get('byteStart'),
-                (int) $span->get('byteEnd'),
-                $bbox,
-            );
-        }
-
-        return TextLocator::segment(
-            new LocalId((string) $span->get('segmentId')),
-            new LocalId((string) $span->get('blockId')),
-            (int) $span->get('byteStart'),
-            (int) $span->get('byteEnd'),
-        );
     }
 }

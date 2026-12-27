@@ -68,85 +68,35 @@ final class KnowKitServiceProvider extends ServiceProvider
 
     private function buildManager(): KnowKitManager
     {
-        $config = $this->config();
-        $defaultName = $config->get('knowkit.default');
-        if (!is_string($defaultName) || $defaultName === '') {
-            throw new DomainFailure(outcome: Outcome::Incompatible, errorCode: 'invalid_default_instance');
-        }
-        $rawInstances = $config->get('knowkit.instances');
-        if (!is_array($rawInstances)) {
-            throw new DomainFailure(outcome: Outcome::Incompatible, errorCode: 'invalid_instances_config');
-        }
+        $loaded = (new InstanceConfigLoader())->load(
+            $this->config(),
+            fn (): AdapterRegistry => $this->app->make(AdapterRegistry::class),
+        );
+        $defaultName = $loaded['defaultName'];
+        $configs = $loaded['instances'];
 
         $instanceRegistry = new InstanceRegistry();
-        $configs = [];
-
-        foreach ($rawInstances as $name => $raw) {
-            if (!is_string($name) || !is_array($raw)) {
-                throw new DomainFailure(outcome: Outcome::Incompatible, errorCode: 'invalid_instances_config');
+        foreach ($configs as $name => $instanceConfig) {
+            if ($instanceConfig->profile === null) {
+                continue;
             }
-            $instanceId = InstanceId::fromString($name);
-
-            $presetRaw = $raw['preset'] ?? IsolationPreset::SingleLocal->value;
-            if (!is_string($presetRaw)) {
-                throw new DomainFailure(outcome: Outcome::Incompatible, errorCode: 'invalid_isolation_preset');
+            $profile = $instanceConfig->profile;
+            $instanceRegistry->register(
+                id: $instanceConfig->id,
+                profile: $profile,
+                preset: $instanceConfig->preset,
+                factory: fn (): KnowledgeInstance => $this->resolveKnowledgeInstance(
+                    $name,
+                    $instanceConfig->id,
+                    $profile,
+                    $instanceConfig->preset,
+                    $defaultName,
+                ),
+            );
+            if ($name === $defaultName) {
+                $this->app->instance(abstract: HostProfile::class, instance: $profile);
+                AdapterBindings::register(container: $this->app, profile: $profile);
             }
-            $preset = IsolationPreset::tryFrom($presetRaw);
-            if ($preset === null) {
-                throw new DomainFailure(outcome: Outcome::Incompatible, errorCode: 'invalid_isolation_preset');
-            }
-
-            $credNames = $raw['credentials'] ?? [];
-            if (!is_array($credNames)) {
-                throw new DomainFailure(outcome: Outcome::Incompatible, errorCode: 'invalid_environment_reference');
-            }
-            $credentials = new EnvironmentCredentials($credNames);
-
-            $http = $raw['http'] ?? ['enabled' => false, 'registrar' => null];
-            if (!is_array($http) || !is_bool($http['enabled'] ?? false)) {
-                throw new DomainFailure(outcome: Outcome::Incompatible, errorCode: 'invalid_enable_flag');
-            }
-            $httpEnabled = (bool) ($http['enabled'] ?? false);
-
-            $jobs = $raw['jobs'] ?? ['enabled' => false];
-            if (!is_array($jobs) || !is_bool($jobs['enabled'] ?? false)) {
-                throw new DomainFailure(outcome: Outcome::Incompatible, errorCode: 'invalid_enable_flag');
-            }
-            $jobsEnabled = (bool) ($jobs['enabled'] ?? false);
-
-            $profileRaw = $raw['profile'] ?? null;
-            $validatedProfile = null;
-            if ($profileRaw !== null) {
-                if (!is_string($profileRaw)) {
-                    throw new DomainFailure(outcome: Outcome::Incompatible, errorCode: 'host_profile_invalid');
-                }
-                $validatedProfile = HostProfile::fromJson(
-                    json: $profileRaw,
-                    registry: $this->app->make(AdapterRegistry::class),
-                );
-                $instanceRegistry->register(
-                    id: $instanceId,
-                    profile: $validatedProfile,
-                    preset: $preset,
-                    factory: function () use ($name, $instanceId, $validatedProfile, $preset, $defaultName): KnowledgeInstance {
-                        return $this->resolveKnowledgeInstance($name, $instanceId, $validatedProfile, $preset, $defaultName);
-                    },
-                );
-                if ($name === $defaultName) {
-                    $this->app->instance(abstract: HostProfile::class, instance: $validatedProfile);
-                    AdapterBindings::register(container: $this->app, profile: $validatedProfile);
-                }
-            }
-
-            $configs[$name] = [
-                'id' => $instanceId,
-                'preset' => $preset,
-                'profile' => $validatedProfile,
-                'credentials' => $credentials,
-                'httpEnabled' => $httpEnabled,
-                'registrar' => $http['registrar'] ?? null,
-                'jobsEnabled' => $jobsEnabled,
-            ];
         }
 
         $instanceRegistry->boot();
@@ -156,16 +106,10 @@ final class KnowKitServiceProvider extends ServiceProvider
             defaultName: $defaultName,
             configs: $configs,
             jobsFactory: function (string $name, InstanceId $id) use ($defaultName): Jobs {
-                $identityKey = "knowkit.instances.{$name}.job_identity";
-                $handlerKey = "knowkit.instances.{$name}.job_handler";
-                $identity = $this->app->bound($identityKey)
-                    ? $this->app->make($identityKey)
-                    : ($name === $defaultName ? $this->app->make(JobIdentity::class)
-                        : throw new DomainFailure(Outcome::Incompatible, 'instance_not_found'));
-                $handler = $this->app->bound($handlerKey)
-                    ? $this->app->make($handlerKey)
-                    : ($name === $defaultName ? $this->app->make(JobHandler::class)
-                        : throw new DomainFailure(Outcome::Incompatible, 'instance_not_found'));
+                /** @var JobIdentity $identity */
+                $identity = $this->resolveInstanceBinding($name, 'job_identity', JobIdentity::class, $defaultName);
+                /** @var JobHandler $handler */
+                $handler = $this->resolveInstanceBinding($name, 'job_handler', JobHandler::class, $defaultName);
 
                 return new Jobs(
                     enabled: true,
@@ -176,16 +120,10 @@ final class KnowKitServiceProvider extends ServiceProvider
                 );
             },
             consoleFactory: function (string $name) use ($defaultName): ConsoleKernel {
-                $identityKey = "knowkit.instances.{$name}.host_identity";
-                $appKey = "knowkit.instances.{$name}.host_application";
-                $identity = $this->app->bound($identityKey)
-                    ? $this->app->make($identityKey)
-                    : ($name === $defaultName ? $this->app->make(HostIdentity::class)
-                        : throw new DomainFailure(Outcome::Incompatible, 'instance_not_found'));
-                $application = $this->app->bound($appKey)
-                    ? $this->app->make($appKey)
-                    : ($name === $defaultName ? $this->app->make(HostApplication::class)
-                        : throw new DomainFailure(Outcome::Incompatible, 'instance_not_found'));
+                /** @var HostIdentity $identity */
+                $identity = $this->resolveInstanceBinding($name, 'host_identity', HostIdentity::class, $defaultName);
+                /** @var HostApplication $application */
+                $application = $this->resolveInstanceBinding($name, 'host_application', HostApplication::class, $defaultName);
 
                 return new ConsoleKernel(
                     identity: $identity,
@@ -195,6 +133,25 @@ final class KnowKitServiceProvider extends ServiceProvider
         );
     }
 
+    private function resolveInstanceBinding(
+        string $name,
+        string $suffix,
+        string $defaultAbstract,
+        string $defaultName,
+        string $missingCode = 'instance_not_found',
+        bool $requireDefaultBound = false,
+    ): mixed {
+        $key = "knowkit.instances.{$name}.{$suffix}";
+        if ($this->app->bound($key)) {
+            return $this->app->make($key);
+        }
+        if ($name === $defaultName && (!$requireDefaultBound || $this->app->bound($defaultAbstract))) {
+            return $this->app->make($defaultAbstract);
+        }
+
+        throw new DomainFailure(outcome: Outcome::Incompatible, errorCode: $missingCode);
+    }
+
     private function resolveKnowledgeInstance(
         string $name,
         InstanceId $instanceId,
@@ -202,13 +159,14 @@ final class KnowKitServiceProvider extends ServiceProvider
         IsolationPreset $preset,
         string $defaultName,
     ): KnowledgeInstance {
-        $key = "knowkit.instances.{$name}.facade";
-        $facade = null;
-        if ($this->app->bound($key)) {
-            $facade = $this->app->make($key);
-        } elseif ($name === $defaultName && $this->app->bound(KnowledgeFacade::class)) {
-            $facade = $this->app->make(KnowledgeFacade::class);
-        }
+        $facade = $this->resolveInstanceBinding(
+            $name,
+            'facade',
+            KnowledgeFacade::class,
+            $defaultName,
+            'facade_unconfigured',
+            true,
+        );
         if (!$facade instanceof KnowledgeFacade) {
             throw new DomainFailure(outcome: Outcome::Incompatible, errorCode: 'facade_unconfigured');
         }
