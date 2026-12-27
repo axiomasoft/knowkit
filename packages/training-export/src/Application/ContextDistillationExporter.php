@@ -7,8 +7,9 @@ namespace KnowKit\TrainingExport\Application;
 use KnowKit\Domain\{DomainFailure, Outcome, SourceVersionRef};
 use KnowKit\Domain\Contract\Jcs;
 use KnowKit\TrainingExport\Domain\TrainingTraceRecord;
+use KnowKit\TrainingExport\Port\TraceExporter;
 
-final readonly class ContextDistillationExporter
+final readonly class ContextDistillationExporter implements TraceExporter
 {
     /** @return array<string, mixed> */
     public function exportRecord(TrainingTraceRecord $trace): array

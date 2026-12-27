@@ -64,15 +64,65 @@ final readonly class StrictRegexPiiRedactor implements PiiRedactor
         '/\b(?:тел(?:ефон)?|phone|mobile|mob|моб)\.?\s*[:#]?\s*\+?(?:[\s\-().]*\d){10,15}\b/ui',
     ];
 
+    public const DEFAULT_PROFILE_ID = 'strict-regex-v1';
+
+    private ProfileId $profileId;
+
+    /** @var array<string, string> */
+    private array $redactRules;
+
+    /** @var list<string> */
+    private array $residualPatterns;
+
+    /**
+     * @param array<string, string> $extraRedactRules Additional regex => replacement rules appended after built-in rules.
+     * @param list<string> $extraResidualPatterns Additional residual-PII regexes checked after built-in patterns.
+     */
+    public function __construct(
+        array $extraRedactRules = [],
+        array $extraResidualPatterns = [],
+        ?ProfileId $profileId = null,
+    ) {
+        $hasExtras = $extraRedactRules !== [] || $extraResidualPatterns !== [];
+        if ($hasExtras && ($profileId === null || $profileId->value === self::DEFAULT_PROFILE_ID)) {
+            throw new \InvalidArgumentException(
+                'Explicit custom ProfileId (not strict-regex-v1) required when supplying extra PII rules',
+            );
+        }
+
+        $rules = self::REDACT_RULES;
+        foreach ($extraRedactRules as $pattern => $replacement) {
+            /** @var int|string $pattern */
+            /** @var mixed $replacement */
+            if (!is_string($pattern) || !is_string($replacement) || @preg_match($pattern, '') === false) {
+                throw new \InvalidArgumentException('Valid regex pattern and string replacement required');
+            }
+            $rules[$pattern] = $replacement;
+        }
+
+        $residuals = self::RESIDUAL_PATTERNS;
+        foreach ($extraResidualPatterns as $pattern) {
+            /** @var mixed $pattern */
+            if (!is_string($pattern) || @preg_match($pattern, '') === false) {
+                throw new \InvalidArgumentException('Valid residual regex pattern required');
+            }
+            $residuals[] = $pattern;
+        }
+
+        $this->profileId = $profileId ?? new ProfileId(self::DEFAULT_PROFILE_ID);
+        $this->redactRules = $rules;
+        $this->residualPatterns = $residuals;
+    }
+
     public function id(): ProfileId
     {
-        return new ProfileId('strict-regex-v1');
+        return $this->profileId;
     }
 
     public function redact(string $utf8): string
     {
         $result = $utf8;
-        foreach (self::REDACT_RULES as $pattern => $replacement) {
+        foreach ($this->redactRules as $pattern => $replacement) {
             $replaced = preg_replace($pattern, $replacement, $result);
             if ($replaced === null) {
                 throw new DomainFailure(Outcome::Denied, 'pii_redaction_failed');
@@ -85,7 +135,7 @@ final readonly class StrictRegexPiiRedactor implements PiiRedactor
 
     public function containsResidualPii(string $utf8): bool
     {
-        foreach (self::RESIDUAL_PATTERNS as $pattern) {
+        foreach ($this->residualPatterns as $pattern) {
             if (preg_match($pattern, $utf8) !== 0) {
                 return true;
             }

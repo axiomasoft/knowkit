@@ -15,6 +15,8 @@ use KnowKit\Domain\{DocumentRevisionRef, DomainFailure, IrDocument, Outcome, Res
 /** Enriches R0 navigation outline nodes with 20-35 token semantic signatures under EgressPolicy. */
 final readonly class R0OutlineDistiller
 {
+    public const SMALL_DOCUMENT_FLOOR_BYTES = AtomMaskingCodec::SMALL_DOCUMENT_FLOOR_BYTES;
+
     private GatedDistillGateway $gateway;
 
     public function __construct(
@@ -22,7 +24,11 @@ final readonly class R0OutlineDistiller
         ContractValidator $validator,
         DistillModelTransport $transport,
         private DeterministicOutlineBuilder $outlineBuilder = new DeterministicOutlineBuilder(),
+        private int $smallDocumentFloorBytes = self::SMALL_DOCUMENT_FLOOR_BYTES,
     ) {
+        if ($smallDocumentFloorBytes < 0 || $smallDocumentFloorBytes > AtomMaskingCodec::MAX_SMALL_DOCUMENT_FLOOR_BYTES) {
+            throw new \InvalidArgumentException('smallDocumentFloorBytes must be 0..' . AtomMaskingCodec::MAX_SMALL_DOCUMENT_FLOOR_BYTES);
+        }
         $this->gateway = new GatedDistillGateway($policy, $validator, $transport);
     }
 
@@ -137,6 +143,7 @@ final readonly class R0OutlineDistiller
             max($decodedOutputBytes, $enrichedOutputBytes),
             $base->sourceByteLength,
             $profile->r0MaxRatioBps,
+            $this->smallDocumentFloorBytes,
         );
 
         return new NavigationTreeArtifact(
