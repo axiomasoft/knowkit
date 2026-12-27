@@ -68,5 +68,40 @@ final class JsonAndSchemaOptimizationTest extends TestCase
         } catch (ContractViolation $error) {
             self::assertSame('invalid_utf8', $error->errorCode);
         }
+
+        // NUL object key fallback and empty object vs empty array distinction.
+        $withNul = new JsonObject(["b" => [], "\x00a" => new JsonObject()]);
+        self::assertSame('{"\u0000a":{},"b":[]}', Jcs::canonicalize($withNul));
+    }
+
+    public function testStrictJsonFastPathDuplicateKeysDepthAndNumericKeys(): void
+    {
+        $valid = StrictJson::decode('{"a:b":"c:d","":0,"0":1,"01":2,"emptyObj":{},"emptyArr":[]}');
+        self::assertInstanceOf(JsonObject::class, $valid);
+        self::assertSame('{"":0,"0":1,"01":2,"a:b":"c:d","emptyArr":[],"emptyObj":{}}', Jcs::canonicalize($valid));
+
+        // Exact depth 64 succeeds; depth 65 fails with depth_exceeded.
+        $depth64 = str_repeat('[', 64) . '0' . str_repeat(']', 64);
+        self::assertIsArray(StrictJson::decode($depth64));
+
+        $rejectCases = [
+            ['{"a":1,"a":2}', 'duplicate_key'],
+            ['{"a:b":"c:d","a:b":"e"}', 'duplicate_key'],
+            ['{"a:b":"e","a:b":"c:d"}', 'duplicate_key'],
+            ['{"nested":[{"x":1,"x":2}]}', 'duplicate_key'],
+            ['{"0":1,"0":2}', 'duplicate_key'],
+            [str_repeat('[', 65) . '0' . str_repeat(']', 65), 'depth_exceeded'],
+            ['{"n":99999999999999999999}', 'unsafe_integer'],
+            ['{"n":0.0}', 'non_integer_number'],
+            ['{"n":1e0}', 'non_integer_number'],
+        ];
+        foreach ($rejectCases as [$input, $expectedCode]) {
+            try {
+                StrictJson::decode($input);
+                self::fail('Expected failure for input: ' . $input);
+            } catch (ContractViolation $error) {
+                self::assertSame($expectedCode, $error->errorCode, 'Wrong error code for: ' . $input);
+            }
+        }
     }
 }

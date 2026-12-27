@@ -203,48 +203,61 @@ final readonly class PdoLexicalIndex implements LexicalIndex
     public function search(D\AuthorizedSearchScope $scope, D\Query $query, int $k): D\CandidateList
     {
         if ($k < 1 || $k > 512) { throw new \InvalidArgumentException('Top-k must be 1..512'); }
+        if ($this->manifests->isEmpty() && !$this->db->pdo->inTransaction()) {
+            $this->warmManifest($scope);
+        }
         return $this->transaction->run(function () use ($scope, $query, $k): D\CandidateList {
             $this->transaction->lockTenant($scope->tenantId, D\LockMode::Share);
             $this->transaction->lockKb($scope->kbId, D\LockMode::Share);
-            $manifest = $this->manifest($scope);
+            $entry = $this->manifest($scope);
             $allowed = array_map(static fn(D\SourceVersionId $id): string => $id->value, $scope->allowedSourceVersionIds);
             if ($query->sourceVersionIds !== null) {
                 $allowed = array_values(array_intersect($allowed, array_map(static fn(D\SourceVersionId $id): string => $id->value, $query->sourceVersionIds)));
             }
-            $allowedSet = array_flip($allowed);
             $plan = new LiteralQuery($query->text());
             $needsLiteralCheck = $plan->phrases !== [] || $plan->literals !== [];
-            $profile = $manifest->get('profile');
-            $profileParserJcs = Jcs::canonicalize($profile->get('parserSignature'));
-            $profileChunkerJcs = Jcs::canonicalize($profile->get('chunkerSignature'));
+            $profileParserJcs = $entry['profileParserJcs'];
+            $profileChunkerJcs = $entry['profileChunkerJcs'];
+            $bySourceVersion = $entry['membersBySourceVersion'];
             $verified = [];
             $refs = [];
-            foreach ($manifest->get('members') as $member) {
-                if (!isset($allowedSet[$member->get('sourceVersionId')])) { continue; }
-                $result = $this->canonical->get($scope->tenantId, new D\ChunkSetId($member->get('chunkSetId')));
-                $set = $result->chunkSet; $revision = $set->revisionRef; $source = $revision->sourceRef;
-                if ($member->get('sourceId') !== $source->sourceId->value || $member->get('sourceVersionId') !== $source->sourceVersionId->value
-                    || $member->get('sourceDigest') !== $source->sourceDigest->value || $member->get('documentRevisionId') !== $revision->documentRevisionId->value
-                    || $member->get('irDigest') !== $revision->irDigest->value || $member->get('chunkSetDigest') !== $result->manifestDigest->value
-                    || $member->get('chunkCount') !== count($set->chunks)
-                    || $profileParserJcs !== Jcs::canonicalize($revision->parserSignature->toWire())
-                    || $profileChunkerJcs !== Jcs::canonicalize($set->chunkerSignature->toWire())) { self::invalid(); }
-                foreach ($set->chunks as $chunk) {
-                    $id = $chunk->ref->chunkId->value;
-                    if (isset($refs[$id])) { self::invalid(); }
-                    $scope->assertCandidate($chunk->ref); $refs[$id] = $chunk->ref;
-                    $verified[] = ['source_id' => $source->sourceId->value, 'source_version_id' => $source->sourceVersionId->value,
-                        'revision_id' => $revision->documentRevisionId->value, 'chunk_set_id' => $set->chunkSetId->value,
-                        'chunk_id' => $id, 'chunk_digest' => $chunk->ref->chunkDigest->value, 'source_digest' => $source->sourceDigest->value,
-                        'ir_digest' => $revision->irDigest->value, 'chunk_set_digest' => $result->manifestDigest->value,
-                        'literal_match' => $needsLiteralCheck ? $plan->matchesCanonical($chunk->text()) : true];
+            $seenSv = [];
+            foreach ($allowed as $svId) {
+                if (isset($seenSv[$svId]) || !isset($bySourceVersion[$svId])) { continue; }
+                $seenSv[$svId] = true;
+                foreach ($bySourceVersion[$svId] as $member) {
+                    $result = $this->canonical->get($scope->tenantId, new D\ChunkSetId($member->get('chunkSetId')));
+                    $set = $result->chunkSet; $revision = $set->revisionRef; $source = $revision->sourceRef;
+                    if ($member->get('sourceId') !== $source->sourceId->value || $member->get('sourceVersionId') !== $source->sourceVersionId->value
+                        || $member->get('sourceDigest') !== $source->sourceDigest->value || $member->get('documentRevisionId') !== $revision->documentRevisionId->value
+                        || $member->get('irDigest') !== $revision->irDigest->value || $member->get('chunkSetDigest') !== $result->manifestDigest->value
+                        || $member->get('chunkCount') !== count($set->chunks)
+                        || $profileParserJcs !== Jcs::canonicalize($revision->parserSignature->toWire())
+                        || $profileChunkerJcs !== Jcs::canonicalize($set->chunkerSignature->toWire())) { self::invalid(); }
+                    foreach ($set->chunks as $chunk) {
+                        $id = $chunk->ref->chunkId->value;
+                        if (isset($refs[$id])) { self::invalid(); }
+                        $scope->assertCandidate($chunk->ref); $refs[$id] = $chunk->ref;
+                        $verified[] = ['source_id' => $source->sourceId->value, 'source_version_id' => $source->sourceVersionId->value,
+                            'revision_id' => $revision->documentRevisionId->value, 'chunk_set_id' => $set->chunkSetId->value,
+                            'chunk_id' => $id, 'chunk_digest' => $chunk->ref->chunkDigest->value, 'source_digest' => $source->sourceDigest->value,
+                            'ir_digest' => $revision->irDigest->value, 'chunk_set_digest' => $result->manifestDigest->value,
+                            'literal_match' => $needsLiteralCheck ? $plan->matchesCanonical($chunk->text()) : true];
+                    }
                 }
             }
             $collections = $query->collectionIds === null ? null : json_encode(array_map(static fn(D\CollectionId $id): string => $id->value, $query->collectionIds), JSON_THROW_ON_ERROR);
             $values = [$scope->tenantId->value, $scope->kbId->value, $scope->snapshotId->value, $scope->generationId->value,
                 json_encode($allowed, JSON_THROW_ON_ERROR), $collections, json_encode($plan->identifiers, JSON_THROW_ON_ERROR),
                 json_encode($plan->ftsPhrases(), JSON_THROW_ON_ERROR), $plan->lexical, $plan->matchNone, json_encode($verified, JSON_THROW_ON_ERROR), $k];
-            $sql = SearchSql::select($this->db, $this->config, $plan->lexical !== '', $plan->identifiers !== []);
+            $sql = SearchSql::select(
+                $this->db,
+                $this->config,
+                $plan->lexical !== '',
+                $plan->identifiers !== [],
+                $query->collectionIds !== null,
+            );
+            $this->db->row("SELECT set_config('plan_cache_mode', 'force_custom_plan', true)");
             $stmt = $this->db->execute($sql, $values);
             $rows = $stmt->fetchAll(\PDO::FETCH_ASSOC);
             $stmt->closeCursor();
@@ -258,25 +271,88 @@ final readonly class PdoLexicalIndex implements LexicalIndex
             return new D\CandidateList($scope, $candidates);
         });
     }
-    private function manifest(D\AuthorizedSearchScope $scope): JsonObject
+
+    /**
+     * Best-effort pre-warm of the immutable schema-validation cache before acquiring
+     * transaction locks, so cold 16 MiB manifest parsing never inflates lock hold time.
+     * All authoritative checks and live digest verification still run inside the transaction.
+     */
+    private function warmManifest(D\AuthorizedSearchScope $scope): void
     {
-        $row = $this->db->row('SELECT g.* FROM ' . $this->db->table('index_generations') . ' g JOIN ' .
+        try {
+            $from = ' FROM ' . $this->db->table('index_generations') . ' g JOIN ' .
+                $this->db->table('snapshot_generations') . ' sg ON sg.tenant_id=g.tenant_id AND sg.kb_id=g.kb_id AND sg.generation_id=g.id AND sg.profile_id=g.profile_id JOIN ' .
+                $this->db->table('publication_snapshots') . ' s ON s.tenant_id=sg.tenant_id AND s.kb_id=sg.kb_id AND s.id=sg.snapshot_id
+                WHERE g.tenant_id=? AND g.kb_id=? AND g.id=? AND s.id=? AND s.sealed AND g.state IN (\'sealed\',\'active\',\'retired\')';
+            $row = $this->db->row(
+                "SELECT g.manifest_digest,g.manifest_json,pg_catalog.encode(pg_catalog.sha256(pg_catalog.jsonb_send(g.manifest_json)),'hex') raw_sha256" . $from,
+                [$scope->tenantId->value, $scope->kbId->value, $scope->generationId->value, $scope->snapshotId->value],
+            );
+            if ($row !== null && is_string($row['manifest_json']) && is_string($row['manifest_digest']) && is_string($row['raw_sha256'])) {
+                $this->manifests->loadIndexed(
+                    bytes: $row['manifest_json'],
+                    expectedDigest: $row['manifest_digest'],
+                    validator: $this->validator,
+                    rawDigest: $row['raw_sha256'],
+                );
+            }
+        } catch (\Throwable) {
+            // Authoritative error handling runs inside the transaction under tenant/KB locks.
+        }
+    }
+
+    /**
+     * @return array{
+     *     manifest: JsonObject,
+     *     membersBySourceVersion: array<string, list<JsonObject>>,
+     *     profileParserJcs: string,
+     *     profileChunkerJcs: string,
+     * }
+     */
+    private function manifest(D\AuthorizedSearchScope $scope): array
+    {
+        $from = ' FROM ' . $this->db->table('index_generations') . ' g JOIN ' .
             $this->db->table('snapshot_generations') . ' sg ON sg.tenant_id=g.tenant_id AND sg.kb_id=g.kb_id AND sg.generation_id=g.id AND sg.profile_id=g.profile_id JOIN ' .
             $this->db->table('publication_snapshots') . ' s ON s.tenant_id=sg.tenant_id AND s.kb_id=sg.kb_id AND s.id=sg.snapshot_id
-            WHERE g.tenant_id=? AND g.kb_id=? AND g.id=? AND s.id=? AND s.sealed AND g.state IN (\'sealed\',\'active\',\'retired\')',
-            [$scope->tenantId->value, $scope->kbId->value, $scope->generationId->value, $scope->snapshotId->value]);
-        if ($row === null) { throw new D\DomainFailure(D\Outcome::Unavailable, 'sealed_generation_unavailable'); }
-        try {
-            // Use the index-manifest schema's 16 MiB ceiling, not the generic
-            // 1 MiB decoder default. Keep full schema/semantic validation.
-            $manifest = $this->manifests->load(bytes: $row['manifest_json'], expectedDigest: $row['manifest_digest'], validator: $this->validator);
+            WHERE g.tenant_id=? AND g.kb_id=? AND g.id=? AND s.id=? AND s.sealed AND g.state IN (\'sealed\',\'active\',\'retired\')';
+        $params = [$scope->tenantId->value, $scope->kbId->value, $scope->generationId->value, $scope->snapshotId->value];
+
+        $entry = null;
+        if (!$this->manifests->isEmpty()) {
+            $meta = $this->db->row(
+                "SELECT g.profile_id,g.embedding_space_digest,g.manifest_digest,pg_catalog.encode(pg_catalog.sha256(pg_catalog.jsonb_send(g.manifest_json)),'hex') raw_sha256" . $from,
+                $params,
+            );
+            if ($meta === null) { throw new D\DomainFailure(D\Outcome::Unavailable, 'sealed_generation_unavailable'); }
+            if (is_string($meta['manifest_digest']) && is_string($meta['raw_sha256'])) {
+                $entry = $this->manifests->getVerified($meta['manifest_digest'], $meta['raw_sha256']);
+            }
+            $row = $meta;
         }
-        catch (\InvalidArgumentException | D\Contract\ContractViolation $error) { self::invalid(); }
+        if ($entry === null) {
+            $row = $this->db->row(
+                "SELECT g.profile_id,g.embedding_space_digest,g.manifest_digest,g.manifest_json,pg_catalog.encode(pg_catalog.sha256(pg_catalog.jsonb_send(g.manifest_json)),'hex') raw_sha256" . $from,
+                $params,
+            );
+            if ($row === null) { throw new D\DomainFailure(D\Outcome::Unavailable, 'sealed_generation_unavailable'); }
+            try {
+                // Use the index-manifest schema's 16 MiB ceiling, not the generic
+                // 1 MiB decoder default. Keep full schema/semantic validation.
+                $entry = $this->manifests->loadIndexed(
+                    bytes: (string) $row['manifest_json'],
+                    expectedDigest: (string) $row['manifest_digest'],
+                    validator: $this->validator,
+                    rawDigest: is_string($row['raw_sha256']) ? $row['raw_sha256'] : null,
+                );
+            }
+            catch (\InvalidArgumentException | D\Contract\ContractViolation $error) { self::invalid(); }
+        }
+        $manifest = $entry['manifest'];
         if ($row['profile_id'] !== $this->config->profileId || $row['embedding_space_digest'] !== null || $manifest->get('profile')->get('kind') !== 'lexical'
             || $manifest->get('profile')->get('id') !== $this->config->profileId || $manifest->get('embeddingSpaceDigest') !== null) { self::invalid('profile_incompatible'); }
         if ($manifest->get('tenantId') !== $scope->tenantId->value || $manifest->get('kbId') !== $scope->kbId->value
             || $manifest->get('generationId') !== $scope->generationId->value) { self::invalid(); }
-        return $manifest;
+        return $entry;
     }
     private static function invalid(string $code = 'manifest_mismatch'): never { throw new D\DomainFailure(D\Outcome::Incompatible, $code); }
     public function __debugInfo(): array { return ['profile' => $this->config->profileId]; }

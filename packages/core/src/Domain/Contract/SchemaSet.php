@@ -23,18 +23,18 @@ final class SchemaSet
         'x-knowkit-maxDocumentBytes', 'x-knowkit-schemaVersion',
     ];
 
-    private const NON_ASCII_BYTES =
-        "\x80\x81\x82\x83\x84\x85\x86\x87\x88\x89\x8a\x8b\x8c\x8d\x8e\x8f" .
-        "\x90\x91\x92\x93\x94\x95\x96\x97\x98\x99\x9a\x9b\x9c\x9d\x9e\x9f" .
-        "\xa0\xa1\xa2\xa3\xa4\xa5\xa6\xa7\xa8\xa9\xaa\xab\xac\xad\xae\xaf" .
-        "\xb0\xb1\xb2\xb3\xb4\xb5\xb6\xb7\xb8\xb9\xba\xbb\xbc\xbd\xbe\xbf" .
-        "\xc0\xc1\xc2\xc3\xc4\xc5\xc6\xc7\xc8\xc9\xca\xcb\xcc\xcd\xce\xcf" .
-        "\xd0\xd1\xd2\xd3\xd4\xd5\xd6\xd7\xd8\xd9\xda\xdb\xdc\xdd\xde\xdf" .
-        "\xe0\xe1\xe2\xe3\xe4\xe5\xe6\xe7\xe8\xe9\xea\xeb\xec\xed\xee\xef" .
-        "\xf0\xf1\xf2\xf3\xf4\xf5\xf6\xf7\xf8\xf9\xfa\xfb\xfc\xfd\xfe\xff";
+    private const LEAF_ULID = 1;
+    private const LEAF_SHA256 = 2;
+    private const LEAF_UINT32 = 3;
 
     /** @var array<string, array<string, array{0: mixed, 1: string}>> Pre-resolved $ref targets keyed by base schema ID then $ref string. */
     private array $refCache = [];
+
+    /** @var array<int, array<string, int>> Compiled fast-object leaf validators keyed by spl_object_id(JsonObject). */
+    private array $fastObjects = [];
+
+    /** @var array<int, array<string, true>> Pre-built evaluated key maps for fast-objects. */
+    private array $fastObjectsEvaluated = [];
 
     /**
      * Pre-extracted schema descriptors keyed by spl_object_id(JsonObject).
@@ -95,6 +95,7 @@ final class SchemaSet
             }
             $this->lint($schema, $id);
         }
+        $this->buildFastObjects();
     }
 
     /** @return list<string> */
@@ -418,6 +419,140 @@ final class SchemaSet
         $errors[] = ['code' => $code, 'path' => $path];
     }
 
+    private function buildFastObjects(): void
+    {
+        foreach ($this->compiled as $id => $node) {
+            if ($node['type'] !== 'object'
+                || !$node['unevaluatedFalse']
+                || $node['required'] === null
+                || $node['properties'] === null
+                || $node['ref'] !== null
+                || $node['hasConst']
+                || $node['enum'] !== null
+                || $node['hasAdditional']
+                || $node['hasPropertyNames']
+                || $node['minProperties'] !== null
+                || $node['maxProperties'] !== null
+                || $node['lessThan'] !== null
+                || $node['allOf'] !== null
+                || $node['hasIf']
+            ) {
+                continue;
+            }
+            $properties = $node['properties'];
+            $required = $node['required'];
+            if (count($required) !== count($properties)) {
+                continue;
+            }
+            $spec = [];
+            $evaluated = [];
+            $ok = true;
+            foreach ($required as $name) {
+                if (!array_key_exists($name, $properties)) {
+                    $ok = false;
+                    break;
+                }
+                $leaf = $this->resolveFastLeaf($properties[$name]);
+                if ($leaf === 0) {
+                    $ok = false;
+                    break;
+                }
+                $spec[$name] = $leaf;
+                $evaluated[$name] = true;
+            }
+            if ($ok && $spec !== []) {
+                $this->fastObjects[$id] = $spec;
+                $this->fastObjectsEvaluated[$id] = $evaluated;
+            }
+        }
+    }
+
+    private function resolveFastLeaf(mixed $schema): int
+    {
+        for ($hops = 0; $hops < 8; $hops++) {
+            if (!$schema instanceof JsonObject) {
+                return 0;
+            }
+            $id = spl_object_id($schema);
+            if (!isset($this->compiled[$id])) {
+                return 0;
+            }
+            $node = $this->compiled[$id];
+            if ($node['ref'] !== null) {
+                if ($node['type'] !== null || $node['hasConst'] || $node['enum'] !== null
+                    || $node['required'] !== null || $node['properties'] !== null
+                    || $node['hasAdditional'] || $node['hasPropertyNames']
+                    || $node['minProperties'] !== null || $node['maxProperties'] !== null
+                    || $node['lessThan'] !== null || $node['hasItems']
+                    || $node['minItems'] !== null || $node['maxItems'] !== null
+                    || $node['uniqueItems'] || $node['hasContains']
+                    || $node['uniqueBy'] !== null || $node['sortedBy'] !== null
+                    || $node['minLength'] !== null || $node['maxLength'] !== null
+                    || $node['pattern'] !== null || $node['decimalMax'] !== null
+                    || $node['minimum'] !== null || $node['maximum'] !== null
+                    || $node['allOf'] !== null || $node['hasIf'] || $node['unevaluatedFalse']
+                ) {
+                    return 0;
+                }
+                $schema = $node['ref'][0];
+                continue;
+            }
+            if ($node['hasConst'] || $node['enum'] !== null || $node['allOf'] !== null
+                || $node['hasIf'] || $node['decimalMax'] !== null
+                || $node['minLength'] !== null || $node['maxLength'] !== null
+            ) {
+                return 0;
+            }
+            if ($node['type'] === 'string' && $node['minimum'] === null && $node['maximum'] === null) {
+                if ($node['pattern'] === '#^[0-7][0-9A-HJKMNP-TV-Z]{25}$#Du') {
+                    return self::LEAF_ULID;
+                }
+                if ($node['pattern'] === '#^[0-9a-f]{64}$#Du') {
+                    return self::LEAF_SHA256;
+                }
+                return 0;
+            }
+            if ($node['type'] === 'integer' && $node['pattern'] === null
+                && $node['minimum'] === 0 && $node['maximum'] === 4294967295
+            ) {
+                return self::LEAF_UINT32;
+            }
+            return 0;
+        }
+        return 0;
+    }
+
+    /**
+     * @param array<string, int> $spec
+     * @param array<array-key, mixed> $members
+     */
+    private static function checkFastObject(array $spec, array $members): bool
+    {
+        if (count($members) !== count($spec)) {
+            return false;
+        }
+        foreach ($spec as $name => $kind) {
+            if (!isset($members[$name])) {
+                return false;
+            }
+            $val = $members[$name];
+            if ($kind === self::LEAF_ULID) {
+                if (!is_string($val) || strlen($val) !== 26 || $val[0] < '0' || $val[0] > '7'
+                    || strspn($val, '0123456789ABCDEFGHJKMNPQRSTVWXYZ', 1) !== 25
+                ) {
+                    return false;
+                }
+            } elseif ($kind === self::LEAF_SHA256) {
+                if (!is_string($val) || strlen($val) !== 64 || strspn($val, '0123456789abcdef') !== 64) {
+                    return false;
+                }
+            } elseif (!is_int($val) || $val < 0 || $val > 4294967295) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     /**
      * @param list<array{code: string, path: string}> $errors
      * @return array<string, true> evaluated member names
@@ -432,7 +567,13 @@ final class SchemaSet
             return [];
         }
         /** @var JsonObject $schema */
-        $node = $this->compiled[spl_object_id($schema)];
+        $schemaId = spl_object_id($schema);
+        if ($value instanceof JsonObject && isset($this->fastObjects[$schemaId])) {
+            if (self::checkFastObject($this->fastObjects[$schemaId], $value->members())) {
+                return $this->fastObjectsEvaluated[$schemaId];
+            }
+        }
+        $node = $this->compiled[$schemaId];
         if ($node['type'] !== null && !self::typeOk($node['type'], $value)) {
             $this->recordError($errors, 'type', $probeMode);
             return [];
@@ -597,10 +738,22 @@ final class SchemaSet
     {
         if ($node['hasItems']) {
             $itemsSchema = $node['items'];
-            foreach ($value as $index => $item) {
-                $this->pathSegments[] = (int) $index;
-                $this->evaluate($itemsSchema, $item, $base, $errors, $probeMode);
-                array_pop($this->pathSegments);
+            $fastSpec = $itemsSchema instanceof JsonObject ? ($this->fastObjects[spl_object_id($itemsSchema)] ?? null) : null;
+            if ($fastSpec !== null) {
+                foreach ($value as $index => $item) {
+                    if ($item instanceof JsonObject && self::checkFastObject($fastSpec, $item->members())) {
+                        continue;
+                    }
+                    $this->pathSegments[] = (int) $index;
+                    $this->evaluate($itemsSchema, $item, $base, $errors, $probeMode);
+                    array_pop($this->pathSegments);
+                }
+            } else {
+                foreach ($value as $index => $item) {
+                    $this->pathSegments[] = (int) $index;
+                    $this->evaluate($itemsSchema, $item, $base, $errors, $probeMode);
+                    array_pop($this->pathSegments);
+                }
             }
         }
         $count = count($value);
@@ -660,40 +813,41 @@ final class SchemaSet
         if ($node['sortedBy'] !== null) {
             /** @var list<string> $keys */
             $keys = $node['sortedBy'];
-            $previous = null;
+            $previousMembers = null;
             foreach ($value as $index => $item) {
                 if (!$item instanceof JsonObject) {
                     continue;
                 }
-                $current = [];
+                $members = $item->members();
+                $allStrings = true;
                 foreach ($keys as $field) {
-                    $fieldVal = $item->get($field);
-                    if (!is_string($fieldVal)) {
-                        continue 2;
+                    if (!isset($members[$field]) || !is_string($members[$field])) {
+                        $allStrings = false;
+                        break;
                     }
-                    $current[] = $fieldVal;
                 }
-                if ($previous !== null && self::compareTuples($previous, $current) >= 0) {
-                    $this->recordError($errors, 'unsorted_members', $probeMode, (int) $index);
+                if (!$allStrings) {
+                    continue;
                 }
-                $previous = $current;
+                if ($previousMembers !== null) {
+                    $cmp = 0;
+                    foreach ($keys as $field) {
+                        /** @var string $prevVal */
+                        $prevVal = $previousMembers[$field];
+                        /** @var string $curVal */
+                        $curVal = $members[$field];
+                        $cmp = strcmp($prevVal, $curVal);
+                        if ($cmp !== 0) {
+                            break;
+                        }
+                    }
+                    if ($cmp >= 0) {
+                        $this->recordError($errors, 'unsorted_members', $probeMode, (int) $index);
+                    }
+                }
+                $previousMembers = $members;
             }
         }
-    }
-
-    /**
-     * @param list<string> $left
-     * @param list<string> $right
-     */
-    private static function compareTuples(array $left, array $right): int
-    {
-        foreach ($left as $index => $item) {
-            $order = strcmp($item, $right[$index]);
-            if ($order !== 0) {
-                return $order;
-            }
-        }
-        return 0;
     }
 
     /**
@@ -709,9 +863,7 @@ final class SchemaSet
             if ($minLength === null && $byteLen <= $maxLength) {
                 // UTF-8 codepoint count is always <= byte length.
             } else {
-                $length = strcspn($value, self::NON_ASCII_BYTES) === $byteLen
-                    ? $byteLen
-                    : mb_strlen($value, 'UTF-8');
+                $length = mb_strlen($value, 'UTF-8');
                 if ($minLength !== null && $length < $minLength) {
                     $this->recordError($errors, 'min_length', $probeMode);
                 }
@@ -723,7 +875,7 @@ final class SchemaSet
         if ($node['pattern'] !== null && preg_match($node['pattern'], $value) !== 1) {
             $this->recordError($errors, 'pattern', $probeMode);
         }
-        if ($node['decimalMax'] !== null && $value !== '' && strspn($value, '0123456789') === strlen($value)) {
+        if ($node['decimalMax'] !== null && $value !== '' && ctype_digit($value)) {
             $valLen = strlen($value);
             $maxLen = $node['decimalMaxLen'];
             if ($valLen > $maxLen || ($valLen === $maxLen && strcmp($value, $node['decimalMax']) > 0)) {
