@@ -126,14 +126,14 @@ final class SearchSql
                 SQL;
         }
 
-        $permitted = self::permitted($db, $storageFormat);
+        $cte = self::permittedCte($db, $storageFormat);
         $castType = $storageFormat === 'halfvec' ? "$ext.halfvec" : "$ext.vector";
 
         return <<<SQL
-            WITH corpus AS MATERIALIZED ($permitted)
+            $cte
             SELECT chunk_id, embedding $operator CAST(? AS $castType) AS distance,
                 count(*) OVER () AS permitted_count
-            FROM corpus ORDER BY distance, chunk_id COLLATE "C" LIMIT CAST(? AS integer)
+            FROM permitted ORDER BY distance, chunk_id COLLATE "C" LIMIT CAST(? AS integer)
             SQL;
     }
 }

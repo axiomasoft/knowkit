@@ -5,6 +5,7 @@ namespace KnowKit\Bridge\Mcp\Server;
 
 use KnowKit\Domain\Contract\ContractViolation;
 use KnowKit\Domain\Contract\Jcs;
+use KnowKit\Domain\Contract\JsonObject;
 use KnowKit\Domain\Contract\StrictJson;
 use KnowKit\Domain\DomainFailure;
 use KnowKit\Domain\Outcome;
@@ -47,11 +48,11 @@ final readonly class StatelessMcpServer
         $id = null;
         try {
             $decoded = StrictJson::decode($rawJson);
-            if (!is_object($decoded)) {
+            if (!$decoded instanceof JsonObject) {
                 return Jcs::canonicalize($this->errorResponse(null, -32600, 'invalid_request'));
             }
             /** @var array<string, mixed> $request */
-            $request = json_decode(Jcs::canonicalize($decoded), true, 512, JSON_THROW_ON_ERROR);
+            $request = $decoded->toArray();
             $id = $request['id'] ?? null;
             if (!is_string($id) && !is_int($id) && $id !== null) {
                 $id = null;

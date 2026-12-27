@@ -96,9 +96,11 @@ final readonly class ToonCodec implements ContextFormatCodec
     private function normalizeRow(mixed $item, int $index): array
     {
         if ($item instanceof JsonObject) {
-            /** @var array<string, mixed> $arr */
-            $arr = iterator_to_array($item->getIterator());
-            return $arr;
+            $normalized = [];
+            foreach ($item->members() as $key => $value) {
+                $normalized[(string) $key] = $value;
+            }
+            return $normalized;
         }
         if (!is_array($item) || array_is_list($item)) {
             throw new \InvalidArgumentException('ToonCodec record #' . $index . ' must be an associative array');
@@ -167,7 +169,7 @@ final readonly class ToonCodec implements ContextFormatCodec
         $pos = 0;
 
         while ($pos < $len) {
-            if (substr($body, $pos, 2) !== '  ') {
+            if (substr_compare($body, '  ', $pos, 2) !== 0) {
                 throw new \InvalidArgumentException('TOON record must start with two spaces');
             }
             $pos += 2;
@@ -182,19 +184,22 @@ final readonly class ToonCodec implements ContextFormatCodec
                     $closed = false;
                     ++$pos;
                     while ($pos < $len) {
-                        $ch = $body[$pos];
-                        if ($ch === '"') {
-                            if ($pos + 1 < $len && $body[$pos + 1] === '"') {
-                                $value .= '"';
-                                $pos += 2;
-                                continue;
-                            }
-                            ++$pos;
-                            $closed = true;
+                        $span = strcspn($body, '"', $pos);
+                        if ($span > 0) {
+                            $value .= substr($body, $pos, $span);
+                            $pos += $span;
+                        }
+                        if ($pos >= $len) {
                             break;
                         }
-                        $value .= $ch;
+                        if ($pos + 1 < $len && $body[$pos + 1] === '"') {
+                            $value .= '"';
+                            $pos += 2;
+                            continue;
+                        }
                         ++$pos;
+                        $closed = true;
+                        break;
                     }
                     if (!$closed) {
                         throw new \InvalidArgumentException('Unterminated quoted string in TOON');
@@ -203,10 +208,19 @@ final readonly class ToonCodec implements ContextFormatCodec
                         throw new \InvalidArgumentException('Unexpected character after closing quote in TOON');
                     }
                 } else {
-                    while ($pos < $len && $body[$pos] !== ',' && $body[$pos] !== "\n" && !($body[$pos] === "\r" && $pos + 1 < $len && $body[$pos + 1] === "\n")) {
-                        $value .= $body[$pos];
+                    $start = $pos;
+                    while ($pos < $len) {
+                        $pos += strcspn($body, ",\r\n", $pos);
+                        if ($pos >= $len || $body[$pos] === ',' || $body[$pos] === "\n") {
+                            break;
+                        }
+                        // Stop on CRLF, but keep standalone CR inside unquoted cell (matching previous behavior).
+                        if ($pos + 1 < $len && $body[$pos + 1] === "\n") {
+                            break;
+                        }
                         ++$pos;
                     }
+                    $value = $pos === $start ? '' : substr($body, $start, $pos - $start);
                 }
 
                 $fields[] = $this->decodeCell($value, $wasQuoted);

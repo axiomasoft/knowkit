@@ -148,14 +148,19 @@ final readonly class StreamTransport implements Transport
     private function body(mixed $stream, int $deadline): string
     {
         $body = '';
+        $nextTimeoutUpdate = 0;
         while (!feof($stream)) {
-            $remaining = $deadline - hrtime(true);
+            $now = hrtime(true);
+            $remaining = $deadline - $now;
             if ($remaining <= 0) {
                 throw new TransportFailure(timedOut: true);
             }
-            $microseconds = max(1, (int) ceil($remaining / 1000));
-            stream_set_timeout($stream, intdiv($microseconds, 1000000), $microseconds % 1000000);
-            $part = @fread($stream, max(1, min(8192, self::MAX_RESPONSE_BYTES + 1 - strlen($body))));
+            if ($now >= $nextTimeoutUpdate || $remaining < 250_000_000) {
+                $microseconds = max(1, (int) ceil($remaining / 1000));
+                stream_set_timeout($stream, intdiv($microseconds, 1000000), $microseconds % 1000000);
+                $nextTimeoutUpdate = $now + 100_000_000;
+            }
+            $part = @fread($stream, max(1, min(65536, self::MAX_RESPONSE_BYTES + 1 - strlen($body))));
             $metadata = stream_get_meta_data($stream);
             if ($metadata['timed_out']) {
                 throw new TransportFailure(timedOut: true);

@@ -26,9 +26,6 @@ final readonly class PdoVectorSearch
         VectorPayload $vector,
         string $storageFormat = 'float32',
     ): SearchResult {
-        $this->db->execute("SELECT pg_catalog.set_config('hnsw.iterative_scan', ?, true)", [$this->policy->iterativeScan]);
-        $this->db->execute("SELECT pg_catalog.set_config('hnsw.max_scan_tuples', ?, true)", [(string) $this->policy->maxScanTuples]);
-
         $values = SearchSql::values($scope, $query, $view);
         $exactParams = $storageFormat === 'binary_quantized'
             ? [...$values, VectorStorageFormat::bitString($vector->values), $k, $this->policy->oversampleFactor, $vector->literal, $k]
@@ -83,10 +80,13 @@ final readonly class PdoVectorSearch
                 $ops = $metric->vectorOpsClass($ext);
                 $this->db->execute("CREATE INDEX ON $table USING hnsw (embedding $ops) WITH (m=$m,ef_construction=$efConstruction)");
             }
-            $this->db->execute("SELECT pg_catalog.set_config('hnsw.ef_search', ?, true)", [(string) $this->policy->efSearch]);
-            $this->db->execute("SELECT pg_catalog.set_config('hnsw.iterative_scan', ?, true)", [$this->policy->iterativeScan]);
-            $this->db->execute("SELECT pg_catalog.set_config('hnsw.max_scan_tuples', ?, true)", [(string) $this->policy->maxScanTuples]);
-            $this->db->execute("SELECT pg_catalog.set_config('enable_seqscan', 'off', true)");
+            $this->db->execute(
+                "SELECT pg_catalog.set_config('hnsw.ef_search', ?, true),"
+                . " pg_catalog.set_config('hnsw.iterative_scan', ?, true),"
+                . " pg_catalog.set_config('hnsw.max_scan_tuples', ?, true),"
+                . " pg_catalog.set_config('enable_seqscan', 'off', true)",
+                [(string) $this->policy->efSearch, $this->policy->iterativeScan, (string) $this->policy->maxScanTuples],
+            );
             if ($storageFormat === 'binary_quantized') {
                 $bits = VectorStorageFormat::bitString($vector->values);
                 $rows = $this->db->execute("WITH coarse AS (

@@ -120,7 +120,7 @@ final readonly class PromptCacheCompiler implements PromptCacheCompilerInterface
             $volatile[] = self::block('user', TrustTier::UntrustedEvidence, implode("\n\n", $evidenceLines));
         }
 
-        $canonicalTools = self::canonicalTools($tools);
+        [$canonicalTools, $canonicalToolsJson] = self::canonicalToolsWithJson($tools);
         $historyBlocks = [];
         foreach ($this->sanitizer->sanitize($history, $profile->stripPriorThinkingBlocks) as $message) {
             $role = $message['role'] ?? 'user';
@@ -133,11 +133,15 @@ final readonly class PromptCacheCompiler implements PromptCacheCompilerInterface
             );
         }
 
-        $prefixHash = new Sha256(hash('sha256', Jcs::canonicalize([
-            'tools' => $canonicalTools,
-            'system' => array_map(static fn(CompiledBlock $b): string => $b->contentDigest->value, $system),
-            'static' => array_map(static fn(CompiledBlock $b): string => $b->contentDigest->value, $static),
-        ])));
+        // RFC 8785 key order for ASCII keys: "static" < "system" < "tools".
+        $prefixPayload = '{"static":'
+            . Jcs::canonicalize(array_map(static fn(CompiledBlock $b): string => $b->contentDigest->value, $static))
+            . ',"system":'
+            . Jcs::canonicalize(array_map(static fn(CompiledBlock $b): string => $b->contentDigest->value, $system))
+            . ',"tools":'
+            . $canonicalToolsJson
+            . '}';
+        $prefixHash = new Sha256(hash('sha256', $prefixPayload));
 
         $base = new CompiledContextEnvelope(
             new Sha256(hash('sha256', Jcs::canonicalize([
@@ -163,6 +167,7 @@ final readonly class PromptCacheCompiler implements PromptCacheCompilerInterface
             0,
             0,
             false,
+            $canonicalToolsJson,
         );
         self::assertDynamicFreePrefix($base);
 
@@ -213,12 +218,17 @@ final readonly class PromptCacheCompiler implements PromptCacheCompilerInterface
 
     public static function assertDynamicFreePrefix(CompiledContextEnvelope $e): void
     {
-        foreach ([...$e->systemBlocks, ...$e->staticDataPrefixBlocks] as $b) {
+        foreach ($e->systemBlocks as $b) {
             if (preg_match(self::DYNAMIC_PATTERN, $b->content) === 1) {
                 throw new \LogicException('Dynamic value (date/UUID/ULID) above VolatileSuffix breaks prefix stability');
             }
         }
-        if (preg_match(self::DYNAMIC_PATTERN, Jcs::canonicalize($e->canonicalTools)) === 1) {
+        foreach ($e->staticDataPrefixBlocks as $b) {
+            if (preg_match(self::DYNAMIC_PATTERN, $b->content) === 1) {
+                throw new \LogicException('Dynamic value (date/UUID/ULID) above VolatileSuffix breaks prefix stability');
+            }
+        }
+        if (preg_match(self::DYNAMIC_PATTERN, $e->canonicalToolsJson()) === 1) {
             throw new \LogicException('Dynamic value (date/UUID/ULID) in tools breaks prefix stability');
         }
     }
@@ -311,17 +321,20 @@ final readonly class PromptCacheCompiler implements PromptCacheCompilerInterface
 
     /**
      * @param list<array<string, mixed>> $tools
-     * @return list<array<string, mixed>>
+     * @return array{0: list<array<string, mixed>>, 1: string}
      */
-    private static function canonicalTools(array $tools): array
+    private static function canonicalToolsWithJson(array $tools): array
     {
+        if ($tools === []) {
+            return [[], '[]'];
+        }
         $keyed = [];
         foreach ($tools as $tool) {
             $keyed[Jcs::canonicalize($tool)] = $tool;
         }
         ksort($keyed, SORT_STRING);
 
-        return array_values($keyed);
+        return [array_values($keyed), '[' . implode(',', array_keys($keyed)) . ']'];
     }
 
     private static function assertWireTenant(Scope $scope, mixed $tenantId): void
