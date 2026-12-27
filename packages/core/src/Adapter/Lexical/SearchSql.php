@@ -9,16 +9,39 @@ use KnowKit\Adapter\Postgres\Catalog\Connection;
  */
 final class SearchSql
 {
-    public static function select(Connection $db, ?LexicalProfileConfig $config = null): string
-    {
+    public static function select(
+        Connection $db,
+        ?LexicalProfileConfig $config = null,
+        ?bool $hasLexical = null,
+        ?bool $hasIdentifiers = null,
+    ): string {
         $profile = $config ?? new LexicalProfileConfig();
         $profileId = $profile->profileId;
         $regconfig = $profile->regconfig;
         $rankFn = $profile->rankFunction;
         $rankArgs = $profile->rankNormalization > 0
-            ? "p.simple_tsvector,websearch_to_tsquery('$regconfig',a.lexical),{$profile->rankNormalization}"
-            : "p.simple_tsvector,websearch_to_tsquery('$regconfig',a.lexical)";
+            ? "p.simple_tsvector,p.lexical_tsq,{$profile->rankNormalization}"
+            : 'p.simple_tsvector,p.lexical_tsq';
         $rankExpr = "{$rankFn}({$rankArgs})";
+
+        $identifierFilter = match ($hasIdentifiers) {
+            true => '   AND l.exact_tokens @> a.identifier_tokens',
+            false => '',
+            null => '   AND (NOT a.has_identifiers OR l.exact_tokens @> a.identifier_tokens)',
+        };
+        $lexicalFilter = match ($hasLexical) {
+            true => '   AND l.simple_tsvector @@ a.lexical_tsq',
+            false => '',
+            null => '   AND (a.lexical_tsq IS NULL OR l.simple_tsvector @@ a.lexical_tsq)',
+        };
+        $scoreExpr = $hasLexical === false
+            ? '1.0'
+            : ($hasLexical === true ? $rankExpr : "CASE WHEN p.lexical_tsq IS NULL THEN 1.0 ELSE $rankExpr END");
+        $exactMatchExpr = match ($hasIdentifiers) {
+            true => '1',
+            false => '0',
+            null => 'CASE WHEN p.has_identifiers THEN 1 ELSE 0 END',
+        };
 
         $t = $db->table('tenants'); $k = $db->table('knowledge_bases');
         $src = $db->table('sources'); $svs = $db->table('source_version_state');
@@ -28,17 +51,23 @@ final class SearchSql
         $m = $db->table('source_memberships');
         $cs = $db->table('chunk_sets'); $r = $db->table('document_revisions'); $sv = $db->table('source_versions');
         return <<<SQL
-WITH args AS MATERIALIZED (
+WITH raw_args AS NOT MATERIALIZED (
  SELECT CAST(? AS char(26)) tenant, CAST(? AS char(26)) kb, CAST(? AS char(26)) snapshot,
         CAST(? AS char(26)) generation, CAST(? AS jsonb) allowed, CAST(? AS jsonb) collections,
         CAST(? AS jsonb) identifiers, CAST(? AS jsonb) phrases, CAST(? AS text) lexical,
         CAST(? AS boolean) match_none
+), args AS NOT MATERIALIZED (
+ SELECT r.*,
+        ARRAY(SELECT value FROM jsonb_array_elements_text(r.identifiers)) AS identifier_tokens,
+        jsonb_array_length(r.identifiers) > 0 AS has_identifiers,
+        CASE WHEN r.lexical='' THEN NULL::tsquery ELSE websearch_to_tsquery('$regconfig',r.lexical) END AS lexical_tsq
+ FROM raw_args r
 ), verified AS MATERIALIZED (
  SELECT * FROM jsonb_to_recordset(CAST(? AS jsonb)) AS v(
  source_id text, source_version_id text, revision_id text, chunk_set_id text,
  chunk_id text, chunk_digest text, source_digest text, ir_digest text, chunk_set_digest text, literal_match boolean)
 ), permitted AS MATERIALIZED (
- SELECT l.chunk_id, l.simple_tsvector, l.exact_tokens, v.literal_match
+ SELECT l.chunk_id, l.simple_tsvector, a.lexical_tsq, a.has_identifiers
  FROM args a
  JOIN $t t ON t.id=a.tenant AND t.serving_state='ready'
  JOIN $k k ON k.tenant_id=t.id AND k.id=a.kb AND k.removed_at IS NULL
@@ -56,24 +85,22 @@ WITH args AS MATERIALIZED (
  JOIN $sv sv ON sv.tenant_id=i.tenant_id AND sv.id=i.source_version_id AND sv.source_id=s.source_id AND sv.source_digest=v.source_digest
  JOIN $l l ON l.tenant_id=i.tenant_id AND l.generation_id=i.generation_id AND l.chunk_id=i.chunk_id
    AND l.source_id=s.source_id AND l.source_version_id=i.source_version_id AND l.text_digest=i.chunk_digest
- WHERE s.profile_id='$profileId'
+ WHERE NOT a.match_none AND v.literal_match
+   AND s.profile_id='$profileId'
    AND s.source_version_id IN (SELECT value::char(26) FROM jsonb_array_elements_text(a.allowed))
    AND NOT EXISTS (SELECT 1 FROM $ts ts WHERE ts.tenant_id=s.tenant_id AND ts.source_id=s.source_id)
    AND EXISTS (
      SELECT 1 FROM $m m WHERE m.tenant_id=s.tenant_id AND m.kb_id=s.kb_id AND m.source_id=s.source_id
        AND (a.collections IS NULL OR m.collection_id IN (SELECT value::char(26) FROM jsonb_array_elements_text(a.collections))))
-), matched AS MATERIALIZED (
- SELECT p.chunk_id, CASE WHEN jsonb_array_length(a.identifiers)>0 THEN 1 ELSE 0 END exact_match,
-   CASE WHEN a.lexical='' THEN 1.0 ELSE $rankExpr END score
- FROM permitted p CROSS JOIN args a
- WHERE NOT a.match_none AND p.literal_match
-   AND p.exact_tokens @> ARRAY(SELECT value FROM jsonb_array_elements_text(a.identifiers))
+$identifierFilter
+$lexicalFilter
    AND NOT EXISTS (SELECT 1 FROM jsonb_array_elements_text(a.phrases) AS phrase(value)
-     WHERE NOT (p.simple_tsvector @@ phraseto_tsquery('$regconfig',phrase.value)))
-   AND (a.lexical='' OR (p.simple_tsvector @@ websearch_to_tsquery('$regconfig',a.lexical)
-     AND $rankExpr>0))
+     WHERE NOT (l.simple_tsvector @@ phraseto_tsquery('$regconfig',phrase.value)))
+), scored AS (
+ SELECT p.chunk_id, $exactMatchExpr AS exact_match, $scoreExpr AS score
+ FROM permitted p
 )
-SELECT chunk_id, score FROM matched ORDER BY exact_match DESC, score DESC, chunk_id COLLATE "C" LIMIT CAST(? AS integer)
+SELECT chunk_id, score FROM scored WHERE score>0 ORDER BY exact_match DESC, score DESC, chunk_id COLLATE "C" LIMIT CAST(? AS integer)
 SQL;
     }
 }

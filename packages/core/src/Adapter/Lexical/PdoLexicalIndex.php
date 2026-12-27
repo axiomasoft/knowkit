@@ -77,32 +77,127 @@ final readonly class PdoLexicalIndex implements LexicalIndex
                 || $row['payload_source'] !== $source->sourceId->value
                 || Jcs::canonicalize(StrictJson::decode($row['spans_json'])) !== Jcs::canonicalize($spans)) { self::invalid(); }
         }
-        foreach ($chunkSet->chunks as $chunk) { $this->writeChunk($generationId, $chunk); }
+        $this->writeChunksBatch($tenant->value, $generationId, $chunkSet->chunks);
         $this->db->execute('UPDATE ' . $this->db->table('index_generations') . ' g SET chunk_count=(SELECT count(*) FROM ' .
             $this->db->table('index_memberships') . ' i WHERE i.tenant_id=g.tenant_id AND i.generation_id=g.id) WHERE g.tenant_id=? AND g.id=?',
             [$tenant->value, $generationId->value]);
         return new D\IndexReceipt($tenant, $generationId, $chunkSet->chunkSetId, $canonical->manifestDigest, count($chunkSet->chunks));
     }
-    private function writeChunk(D\GenerationId $generation, D\Chunk $chunk): void
+
+    /** @param list<D\Chunk> $chunks */
+    private function writeChunksBatch(string $tenantId, D\GenerationId $generation, array $chunks): void
     {
-        $ref = $chunk->ref; $source = $ref->revisionRef->sourceRef;
-        $values = [$source->tenantId->value, $generation->value, $ref->chunkId->value];
-        $identity = [$ref->chunkDigest->value, $source->sourceVersionId->value, $ref->revisionRef->documentRevisionId->value, $ref->chunkSetId->value];
-        $i = $this->db->table('index_memberships'); $l = $this->db->table('lexical_documents');
+        if ($chunks === []) {
+            return;
+        }
+        $i = $this->db->table('index_memberships');
+        $l = $this->db->table('lexical_documents');
         $regconfig = $this->config->regconfig;
-        $insertedMembership = $this->db->execute("INSERT INTO $i (id,tenant_id,generation_id,chunk_id,chunk_digest,source_version_id,revision_id,chunk_set_id)
-            VALUES (?,?,?,?,?,?,?,?) ON CONFLICT (tenant_id,generation_id,chunk_id) DO NOTHING", [$this->ids->next()->value, ...$values, ...$identity]);
-        if ($insertedMembership->rowCount() !== 1 && $this->db->row("SELECT id FROM $i WHERE tenant_id=? AND generation_id=? AND chunk_id=? AND chunk_digest=? AND source_version_id=? AND revision_id=? AND chunk_set_id=?",
-            [...$values, ...$identity]) === null) { self::invalid('immutable_conflict'); }
-        $tokens = json_encode(LiteralQuery::identifiers($chunk->text()), JSON_THROW_ON_ERROR);
-        $insertedLexical = $this->db->execute("INSERT INTO $l (id,tenant_id,generation_id,chunk_id,source_id,source_version_id,simple_tsvector,exact_tokens,text_digest)
-            VALUES (?,?,?,?,?,?,to_tsvector('$regconfig',CAST(? AS text)),ARRAY(SELECT value FROM jsonb_array_elements_text(CAST(? AS jsonb))),?)
-            ON CONFLICT (tenant_id,generation_id,chunk_id) DO NOTHING",
-            [$this->ids->next()->value, ...$values, $source->sourceId->value, $source->sourceVersionId->value, $chunk->text(), $tokens, $ref->chunkDigest->value]);
-        if ($insertedLexical->rowCount() !== 1 && $this->db->row("SELECT id FROM $l WHERE tenant_id=? AND generation_id=? AND chunk_id=? AND source_id=? AND source_version_id=?
-            AND text_digest=? AND simple_tsvector=to_tsvector('$regconfig',CAST(? AS text))
-            AND exact_tokens=ARRAY(SELECT value FROM jsonb_array_elements_text(CAST(? AS jsonb)))",
-            [...$values, $source->sourceId->value, $source->sourceVersionId->value, $ref->chunkDigest->value, $chunk->text(), $tokens]) === null) { self::invalid('immutable_conflict'); }
+
+        $membershipRows = [];
+        $lexicalRows = [];
+        foreach ($chunks as $chunk) {
+            $ref = $chunk->ref;
+            $source = $ref->revisionRef->sourceRef;
+            $membershipRows[] = [
+                'id' => $this->ids->next()->value,
+                'chunk_id' => $ref->chunkId->value,
+                'chunk_digest' => $ref->chunkDigest->value,
+                'source_version_id' => $source->sourceVersionId->value,
+                'revision_id' => $ref->revisionRef->documentRevisionId->value,
+                'chunk_set_id' => $ref->chunkSetId->value,
+            ];
+            $lexicalRows[] = [
+                'id' => $this->ids->next()->value,
+                'chunk_id' => $ref->chunkId->value,
+                'source_id' => $source->sourceId->value,
+                'source_version_id' => $source->sourceVersionId->value,
+                'chunk_text' => $chunk->text(),
+                'tokens' => LiteralQuery::identifiers($chunk->text()),
+                'text_digest' => $ref->chunkDigest->value,
+            ];
+        }
+
+        $insertMembershipSql = "INSERT INTO $i (id,tenant_id,generation_id,chunk_id,chunk_digest,source_version_id,revision_id,chunk_set_id)
+            SELECT r.id,?,?,r.chunk_id,r.chunk_digest,r.source_version_id,r.revision_id,r.chunk_set_id
+            FROM jsonb_to_recordset(?::jsonb) AS r(id text,chunk_id text,chunk_digest text,source_version_id text,revision_id text,chunk_set_id text)
+            ON CONFLICT (tenant_id,generation_id,chunk_id) DO NOTHING RETURNING chunk_id";
+        foreach (array_chunk($membershipRows, 256) as $batch) {
+            $stmt = $this->db->execute($insertMembershipSql, [$tenantId, $generation->value, json_encode($batch, JSON_THROW_ON_ERROR)]);
+            $inserted = $stmt->fetchAll(\PDO::FETCH_COLUMN);
+            $stmt->closeCursor();
+            if (count($inserted) < count($batch)) {
+                $insertedSet = [];
+                foreach ($inserted as $chunkId) { $insertedSet[(string) $chunkId] = true; }
+                $conflicts = [];
+                $conflictIds = [];
+                foreach ($batch as $row) {
+                    if (!isset($insertedSet[$row['chunk_id']])) {
+                        $conflicts[] = $row;
+                        $conflictIds[$row['chunk_id']] = true;
+                    }
+                }
+                $existingStmt = $this->db->execute(
+                    "SELECT chunk_id,chunk_digest,source_version_id,revision_id,chunk_set_id FROM $i"
+                    . ' WHERE tenant_id=? AND generation_id=? AND chunk_id IN (SELECT value::text FROM jsonb_array_elements_text(?::jsonb))',
+                    [$tenantId, $generation->value, json_encode(array_keys($conflictIds), JSON_THROW_ON_ERROR)],
+                );
+                $existing = [];
+                foreach ($existingStmt->fetchAll(\PDO::FETCH_ASSOC) as $e) {
+                    $existing[(string) $e['chunk_id']] = $e;
+                }
+                $existingStmt->closeCursor();
+                foreach ($conflicts as $row) {
+                    $e = $existing[$row['chunk_id']] ?? null;
+                    if ($e === null || $e['chunk_digest'] !== $row['chunk_digest'] || $e['source_version_id'] !== $row['source_version_id']
+                        || $e['revision_id'] !== $row['revision_id'] || $e['chunk_set_id'] !== $row['chunk_set_id']) {
+                        self::invalid('immutable_conflict');
+                    }
+                }
+            }
+        }
+
+        $insertLexicalSql = "INSERT INTO $l (id,tenant_id,generation_id,chunk_id,source_id,source_version_id,simple_tsvector,exact_tokens,text_digest)
+            SELECT r.id,?,?,r.chunk_id,r.source_id,r.source_version_id,
+                to_tsvector('$regconfig',r.chunk_text),
+                ARRAY(SELECT value FROM jsonb_array_elements_text(r.tokens)),
+                r.text_digest
+            FROM jsonb_to_recordset(?::jsonb) AS r(id text,chunk_id text,source_id text,source_version_id text,chunk_text text,tokens jsonb,text_digest text)
+            ON CONFLICT (tenant_id,generation_id,chunk_id) DO NOTHING RETURNING chunk_id";
+        $verifyLexicalSql = "SELECT count(*) FROM jsonb_to_recordset(?::jsonb) AS r(chunk_id text,source_id text,source_version_id text,chunk_text text,tokens jsonb,text_digest text)
+            JOIN $l d ON d.tenant_id=? AND d.generation_id=? AND d.chunk_id=r.chunk_id
+                AND d.source_id=r.source_id AND d.source_version_id=r.source_version_id
+                AND d.text_digest=r.text_digest
+                AND d.simple_tsvector=to_tsvector('$regconfig',r.chunk_text)
+                AND d.exact_tokens=ARRAY(SELECT value FROM jsonb_array_elements_text(r.tokens))";
+        foreach (array_chunk($lexicalRows, 256) as $batch) {
+            $stmt = $this->db->execute($insertLexicalSql, [$tenantId, $generation->value, json_encode($batch, JSON_THROW_ON_ERROR)]);
+            $inserted = $stmt->fetchAll(\PDO::FETCH_COLUMN);
+            $stmt->closeCursor();
+            if (count($inserted) < count($batch)) {
+                $insertedSet = [];
+                foreach ($inserted as $chunkId) { $insertedSet[(string) $chunkId] = true; }
+                $conflicts = [];
+                foreach ($batch as $row) {
+                    if (!isset($insertedSet[$row['chunk_id']])) {
+                        $conflicts[] = [
+                            'chunk_id' => $row['chunk_id'],
+                            'source_id' => $row['source_id'],
+                            'source_version_id' => $row['source_version_id'],
+                            'chunk_text' => $row['chunk_text'],
+                            'tokens' => $row['tokens'],
+                            'text_digest' => $row['text_digest'],
+                        ];
+                    }
+                }
+                $verifyStmt = $this->db->execute($verifyLexicalSql, [json_encode($conflicts, JSON_THROW_ON_ERROR), $tenantId, $generation->value]);
+                $matched = (int) $verifyStmt->fetchColumn();
+                $verifyStmt->closeCursor();
+                if ($matched !== count($conflicts)) {
+                    self::invalid('immutable_conflict');
+                }
+            }
+        }
     }
 
     public function search(D\AuthorizedSearchScope $scope, D\Query $query, int $k): D\CandidateList
@@ -117,7 +212,13 @@ final readonly class PdoLexicalIndex implements LexicalIndex
                 $allowed = array_values(array_intersect($allowed, array_map(static fn(D\SourceVersionId $id): string => $id->value, $query->sourceVersionIds)));
             }
             $allowedSet = array_flip($allowed);
-            $plan = new LiteralQuery($query->text()); $verified = []; $refs = [];
+            $plan = new LiteralQuery($query->text());
+            $needsLiteralCheck = $plan->phrases !== [] || $plan->literals !== [];
+            $profile = $manifest->get('profile');
+            $profileParserJcs = Jcs::canonicalize($profile->get('parserSignature'));
+            $profileChunkerJcs = Jcs::canonicalize($profile->get('chunkerSignature'));
+            $verified = [];
+            $refs = [];
             foreach ($manifest->get('members') as $member) {
                 if (!isset($allowedSet[$member->get('sourceVersionId')])) { continue; }
                 $result = $this->canonical->get($scope->tenantId, new D\ChunkSetId($member->get('chunkSetId')));
@@ -126,8 +227,8 @@ final readonly class PdoLexicalIndex implements LexicalIndex
                     || $member->get('sourceDigest') !== $source->sourceDigest->value || $member->get('documentRevisionId') !== $revision->documentRevisionId->value
                     || $member->get('irDigest') !== $revision->irDigest->value || $member->get('chunkSetDigest') !== $result->manifestDigest->value
                     || $member->get('chunkCount') !== count($set->chunks)
-                    || Jcs::canonicalize($manifest->get('profile')->get('parserSignature')) !== Jcs::canonicalize($revision->parserSignature->toWire())
-                    || Jcs::canonicalize($manifest->get('profile')->get('chunkerSignature')) !== Jcs::canonicalize($set->chunkerSignature->toWire())) { self::invalid(); }
+                    || $profileParserJcs !== Jcs::canonicalize($revision->parserSignature->toWire())
+                    || $profileChunkerJcs !== Jcs::canonicalize($set->chunkerSignature->toWire())) { self::invalid(); }
                 foreach ($set->chunks as $chunk) {
                     $id = $chunk->ref->chunkId->value;
                     if (isset($refs[$id])) { self::invalid(); }
@@ -136,14 +237,17 @@ final readonly class PdoLexicalIndex implements LexicalIndex
                         'revision_id' => $revision->documentRevisionId->value, 'chunk_set_id' => $set->chunkSetId->value,
                         'chunk_id' => $id, 'chunk_digest' => $chunk->ref->chunkDigest->value, 'source_digest' => $source->sourceDigest->value,
                         'ir_digest' => $revision->irDigest->value, 'chunk_set_digest' => $result->manifestDigest->value,
-                        'literal_match' => $plan->matchesCanonical($chunk->text())];
+                        'literal_match' => $needsLiteralCheck ? $plan->matchesCanonical($chunk->text()) : true];
                 }
             }
             $collections = $query->collectionIds === null ? null : json_encode(array_map(static fn(D\CollectionId $id): string => $id->value, $query->collectionIds), JSON_THROW_ON_ERROR);
             $values = [$scope->tenantId->value, $scope->kbId->value, $scope->snapshotId->value, $scope->generationId->value,
                 json_encode($allowed, JSON_THROW_ON_ERROR), $collections, json_encode($plan->identifiers, JSON_THROW_ON_ERROR),
                 json_encode($plan->ftsPhrases(), JSON_THROW_ON_ERROR), $plan->lexical, $plan->matchNone, json_encode($verified, JSON_THROW_ON_ERROR), $k];
-            $rows = $this->db->execute(SearchSql::select($this->db, $this->config), $values)->fetchAll(\PDO::FETCH_ASSOC);
+            $sql = SearchSql::select($this->db, $this->config, $plan->lexical !== '', $plan->identifiers !== []);
+            $stmt = $this->db->execute($sql, $values);
+            $rows = $stmt->fetchAll(\PDO::FETCH_ASSOC);
+            $stmt->closeCursor();
             $candidates = [];
             foreach ($rows as $row) {
                 // Defense in depth after the SQL manifest join; never refill an invalid backend response.

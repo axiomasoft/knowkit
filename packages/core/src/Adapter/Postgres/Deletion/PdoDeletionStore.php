@@ -53,7 +53,17 @@ final readonly class PdoDeletionStore implements DeletionStore
     {
         $member = null;
         foreach ($frozen as $ref) { if ($ref->get('resourceId') === $r['id']) { $member = $ref; break; } }
-        if ($member === null || $r['source_id'] !== $t['source_id'] || $r['owner_kind'] !== 'owned') { self::fail('inventory_mismatch'); }
+        if ($member === null) { self::fail('inventory_mismatch'); }
+        return $this->targetFromMember($t, $r, $member);
+    }
+
+    /**
+     * @param array<string, mixed> $t
+     * @param array<string, mixed> $r
+     */
+    private function targetFromMember(array $t, array $r, JsonObject $member): D\DeletionTarget
+    {
+        if ($r['source_id'] !== $t['source_id'] || $r['owner_kind'] !== 'owned') { self::fail('inventory_mismatch'); }
         return new D\DeletionTarget($this->tenant, new D\SourceId($r['source_id']), new D\DeletionTaskId($t['id']),
             new D\ResourceId($r['id']), $r['storage_id'], $r['storage_key'], $r['object_version'], $r['staging_id'], $member->get('resourceClass'));
     }
@@ -177,31 +187,82 @@ final readonly class PdoDeletionStore implements DeletionStore
     public function aggregate(D\TenantId $tenant, D\DeletionTaskId $task): string
     {
         return $this->guarded($tenant, $task, function ($t, $s, $frozen) {
-            $states = []; $blocked = false;
+            $states = [];
+            $blocked = false;
+            $frozenById = [];
+            $resourceIds = [];
             foreach ($frozen as $ref) {
-                $r = $this->resource(new D\ResourceId($ref->get('resourceId'))); $this->target($t, $r, $frozen);
-                $a = $this->db->row('SELECT * FROM '.$this->db->table('deletion_attempts').
-                    ' WHERE tenant_id=? AND task_id=? AND resource_id=? ORDER BY attempt_sequence DESC LIMIT 1', [$this->tenant->value, $t['id'], $r['id']]);
-                $state = $a === null ? ($r['state'] === 'unknown' ? 'unknown' : 'pending') : ($a['result'] ?? 'unknown');
-                if (in_array($state, ['deleted','absent'], true) && (!$a['exact_version_proof'] || $r['state'] !== 'deleted'
-                    || $a['storage_key'] !== $r['storage_key'] || $a['object_version'] !== $r['object_version'])) { $state = 'unknown'; }
-                if ($s['retention_hold'] || $r['retention_hold'] || ($r['retention_until'] !== null
-                    && new \DateTimeImmutable($r['retention_until']) > new \DateTimeImmutable($this->clock->now()->value))) { $state = 'pending'; $blocked = true; }
-                if ($this->db->row('SELECT id FROM '.$this->db->table('resource_writers')." WHERE tenant_id=? AND resource_id=? AND state<>'closed' LIMIT 1",
-                    [$this->tenant->value, $r['id']]) !== null) { $state = 'unknown'; }
-                $states[] = $state;
+                $id = (string) $ref->get('resourceId');
+                $frozenById[$id] = $ref;
+                $resourceIds[] = $id;
             }
-            $late = $this->db->row('SELECT r.id FROM '.$this->db->table('resource_ledger').
-                " r WHERE r.tenant_id=? AND r.source_id=? AND r.owner_kind='owned' AND NOT EXISTS (SELECT 1 FROM ".$this->db->table('deletion_task_resources').
-                ' i WHERE i.tenant_id=r.tenant_id AND i.task_id=? AND i.resource_id=r.id) LIMIT 1', [$this->tenant->value, $t['source_id'], $t['id']]);
-            $work = $this->db->row('SELECT id FROM '.$this->db->table('jobs').
-                " WHERE tenant_id=? AND source_id=? AND (state IN ('pending','leased') OR uncertain_external_effect) LIMIT 1", [$this->tenant->value, $t['source_id']]);
-            $flight = $this->db->row('SELECT a.id FROM '.$this->db->table('deletion_attempts').' a JOIN '.$this->db->table('deletion_tasks').
-                ' t ON t.tenant_id=a.tenant_id AND t.id=a.task_id WHERE a.tenant_id=? AND t.source_id=? AND a.in_flight LIMIT 1', [$this->tenant->value, $t['source_id']]);
+            if ($resourceIds !== []) {
+                $idsJson = json_encode(array_values(array_unique($resourceIds)), JSON_THROW_ON_ERROR);
+                $resStmt = $this->db->execute(
+                    'SELECT * FROM ' . $this->db->table('resource_ledger')
+                    . ' WHERE tenant_id=? AND id IN (SELECT value::text FROM jsonb_array_elements_text(?::jsonb))'
+                    . ' ORDER BY id COLLATE "C" FOR UPDATE',
+                    [$this->tenant->value, $idsJson],
+                );
+                $resourcesById = [];
+                foreach ($resStmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+                    $resourcesById[(string) $row['id']] = $row;
+                }
+                $resStmt->closeCursor();
+
+                $attStmt = $this->db->execute(
+                    'SELECT DISTINCT ON (resource_id) * FROM ' . $this->db->table('deletion_attempts')
+                    . ' WHERE tenant_id=? AND task_id=? AND resource_id IN (SELECT value::text FROM jsonb_array_elements_text(?::jsonb))'
+                    . ' ORDER BY resource_id, attempt_sequence DESC',
+                    [$this->tenant->value, $t['id'], $idsJson],
+                );
+                $attemptsByResource = [];
+                foreach ($attStmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+                    $attemptsByResource[(string) $row['resource_id']] = $row;
+                }
+                $attStmt->closeCursor();
+
+                $writerStmt = $this->db->execute(
+                    'SELECT DISTINCT resource_id FROM ' . $this->db->table('resource_writers')
+                    . " WHERE tenant_id=? AND state<>'closed' AND resource_id IN (SELECT value::text FROM jsonb_array_elements_text(?::jsonb))",
+                    [$this->tenant->value, $idsJson],
+                );
+                $openWriters = [];
+                foreach ($writerStmt->fetchAll(\PDO::FETCH_COLUMN) as $openResourceId) {
+                    $openWriters[(string) $openResourceId] = true;
+                }
+                $writerStmt->closeCursor();
+
+                $now = null;
+                foreach ($resourceIds as $id) {
+                    $r = $resourcesById[$id] ?? null;
+                    if ($r === null) { self::fail('resource_missing'); }
+                    $member = $frozenById[$id];
+                    $this->targetFromMember($t, $r, $member);
+                    $a = $attemptsByResource[$id] ?? null;
+                    $state = $a === null ? ($r['state'] === 'unknown' ? 'unknown' : 'pending') : ($a['result'] ?? 'unknown');
+                    if (in_array($state, ['deleted', 'absent'], true) && (!$a['exact_version_proof'] || $r['state'] !== 'deleted'
+                        || $a['storage_key'] !== $r['storage_key'] || $a['object_version'] !== $r['object_version'])) { $state = 'unknown'; }
+                    if ($s['retention_hold'] || $r['retention_hold'] || ($r['retention_until'] !== null
+                        && new \DateTimeImmutable($r['retention_until']) > ($now ??= new \DateTimeImmutable($this->clock->now()->value)))) {
+                        $state = 'pending';
+                        $blocked = true;
+                    }
+                    if (isset($openWriters[$id])) { $state = 'unknown'; }
+                    $states[] = $state;
+                }
+            }
+            $late = $this->db->row('SELECT r.id FROM ' . $this->db->table('resource_ledger')
+                . " r WHERE r.tenant_id=? AND r.source_id=? AND r.owner_kind='owned' AND NOT EXISTS (SELECT 1 FROM " . $this->db->table('deletion_task_resources')
+                . ' i WHERE i.tenant_id=r.tenant_id AND i.task_id=? AND i.resource_id=r.id) LIMIT 1', [$this->tenant->value, $t['source_id'], $t['id']]);
+            $work = $this->db->row('SELECT id FROM ' . $this->db->table('jobs')
+                . " WHERE tenant_id=? AND source_id=? AND (state IN ('pending','leased') OR uncertain_external_effect) LIMIT 1", [$this->tenant->value, $t['source_id']]);
+            $flight = $this->db->row('SELECT a.id FROM ' . $this->db->table('deletion_attempts') . ' a JOIN ' . $this->db->table('deletion_tasks')
+                . ' t ON t.tenant_id=a.tenant_id AND t.id=a.task_id WHERE a.tenant_id=? AND t.source_id=? AND a.in_flight LIMIT 1', [$this->tenant->value, $t['source_id']]);
             if ($late !== null || $work !== null || $flight !== null) { $states[] = 'unknown'; }
             $status = $states === [] ? 'pending' : SemanticRules::deletionStatus($states);
             if ($status === 'done' && $blocked) { $status = 'pending'; }
-            $this->db->execute('UPDATE '.$this->db->table('deletion_tasks').' SET status=?,hold_reason=? WHERE tenant_id=? AND id=?',
+            $this->db->execute('UPDATE ' . $this->db->table('deletion_tasks') . ' SET status=?,hold_reason=? WHERE tenant_id=? AND id=?',
                 [$status, $s['retention_hold'] ? 'legal_hold' : null, $this->tenant->value, $t['id']]);
             return $status;
         });

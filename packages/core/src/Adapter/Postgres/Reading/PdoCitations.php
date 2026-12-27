@@ -15,10 +15,17 @@ use KnowKit\Domain\Reading\CitationRecord;
 /** Uses the pre-existing immutable resolver table; no new schema or latest pointer. */
 final readonly class PdoCitations
 {
-    private const INSERT_SQL = <<<'SQL'
+    private const INSERT_BATCH_SQL = <<<'SQL'
         INSERT INTO %s (tenant_id,id,usage_id,host_scope_hash,source_id,source_version_id,revision_id,document_id,
             chunk_set_id,chunk_id,content_digest,source_digest,ir_digest,locator_json,digests_json,payload_state)
-        VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?::jsonb,?::jsonb,'present')
+        SELECT r.tenant_id,r.id,?,?,r.source_id,r.source_version_id,r.revision_id,r.document_id,
+            r.chunk_set_id,r.chunk_id,r.content_digest,r.source_digest,r.ir_digest,
+            r.locator_json::jsonb,r.digests_json::jsonb,'present'
+        FROM jsonb_to_recordset(?::jsonb) AS r(
+            tenant_id text, id text, source_id text, source_version_id text, revision_id text, document_id text,
+            chunk_set_id text, chunk_id text, content_digest text, source_digest text, ir_digest text,
+            locator_json text, digests_json text
+        )
         SQL;
 
     private const LOOKUP_SQL = <<<'SQL'
@@ -38,19 +45,35 @@ final readonly class PdoCitations
             throw new \LogicException('Citation insertion belongs to Usage transaction');
         }
         $fragments = $prepared->evidence->toWire()->get('fragments');
+        if ($fragments === []) {
+            return;
+        }
         $refs = $prepared->usage->toWire()->get('fragmentRefs');
+        $records = [];
         foreach ($fragments as $index => $fragment) {
             $citation = $fragment->get('citation');
             $chunk = $refs[$index]->get('chunkRef');
-            $this->db->execute(sprintf(self::INSERT_SQL, $this->db->table('citations')), [
-                $citation->get('tenantId'), $citation->get('citationId'), $prepared->usage->id()->value,
-                $prepared->usage->hostScopeHash()->value, $citation->get('sourceId'), $citation->get('sourceVersionId'),
-                $citation->get('documentRevisionId'), $citation->get('documentId'), $chunk->get('chunkSetId'),
-                $chunk->get('chunkId'), $chunk->get('chunkDigest'), $citation->get('sourceDigest'), $citation->get('irDigest'),
-                Jcs::canonicalize($citation->get('spans')),
-                Jcs::canonicalize(new JsonObject(['citation' => $citation, 'joiner' => $fragment->get('joiner')])),
-            ]);
+            $records[] = [
+                'tenant_id' => $citation->get('tenantId'),
+                'id' => $citation->get('citationId'),
+                'source_id' => $citation->get('sourceId'),
+                'source_version_id' => $citation->get('sourceVersionId'),
+                'revision_id' => $citation->get('documentRevisionId'),
+                'document_id' => $citation->get('documentId'),
+                'chunk_set_id' => $chunk->get('chunkSetId'),
+                'chunk_id' => $chunk->get('chunkId'),
+                'content_digest' => $chunk->get('chunkDigest'),
+                'source_digest' => $citation->get('sourceDigest'),
+                'ir_digest' => $citation->get('irDigest'),
+                'locator_json' => Jcs::canonicalize($citation->get('spans')),
+                'digests_json' => Jcs::canonicalize(new JsonObject(['citation' => $citation, 'joiner' => $fragment->get('joiner')])),
+            ];
         }
+        $this->db->execute(sprintf(self::INSERT_BATCH_SQL, $this->db->table('citations')), [
+            $prepared->usage->id()->value,
+            $prepared->usage->hostScopeHash()->value,
+            json_encode($records, JSON_THROW_ON_ERROR),
+        ]);
     }
 
     public function get(D\Scope $scope, D\Ulid $id, ContractValidator $validator): CitationRecord

@@ -51,13 +51,13 @@ final class InvariantsTest extends TestCase
         (new DatabaseSandbox())->run(function ($sandbox) {
             $pdo = $sandbox->connection; $directory = dirname(__DIR__,3).'/packages/core/migrations/postgres';
             $migrate = new Migrate($pdo,$sandbox->schema); $migrate->apply($directory.'/001_metadata.sql');
-            self::assertSame(2,(int)$pdo->query('SELECT count(*) FROM schema_migrations')->fetchColumn());
+            self::assertSame(3,(int)$pdo->query('SELECT count(*) FROM schema_migrations')->fetchColumn());
             $pdo->prepare("INSERT INTO tenants(id,name) VALUES (?,'fixture')")->execute([Fixture::id(1)]);
             $pdo->prepare("INSERT INTO sources(tenant_id,id,owner_ref,origin,lifecycle_state) VALUES (?,?,'owner:fixture','host:upload','revoked')")->execute([Fixture::id(1),Fixture::id(2)]);
             $pdo->prepare("INSERT INTO deletion_tasks VALUES (?,?,?,'unknown','[]',0,?,NULL)")->execute([Fixture::id(1),Fixture::id(600),Fixture::id(2),str_repeat('a',64)]);
             $migrate->apply($directory.'/001_metadata.sql');
             self::assertSame('unknown',$pdo->query('SELECT status FROM deletion_tasks')->fetchColumn());
-            self::assertSame(2,(int)$pdo->query('SELECT count(*) FROM schema_migrations')->fetchColumn());
+            self::assertSame(3,(int)$pdo->query('SELECT count(*) FROM schema_migrations')->fetchColumn());
             self::assertSame(Fixture::id(600),$pdo->query('SELECT id FROM deletion_tasks')->fetchColumn());
         });
     }

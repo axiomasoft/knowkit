@@ -95,8 +95,8 @@ final readonly class PdoActivation implements SnapshotActivation
             }
             // Retired means absent from the pointer, while authorized pinned history stays available.
             $this->db->execute('UPDATE '.$this->db->table('index_generations')." SET state=CASE WHEN id=? THEN 'active' ELSE 'retired' END
-                WHERE tenant_id=? AND kb_id=? AND id IN (".implode(',',array_fill(0,count($affectedGenerations),'?')).')',
-                [$w->get('generationId'),$s->tenantId->value,$s->kbId->value,...$affectedGenerations]);
+                WHERE tenant_id=? AND kb_id=? AND id IN (SELECT value::text FROM jsonb_array_elements_text(?::jsonb))",
+                [$w->get('generationId'),$s->tenantId->value,$s->kbId->value,json_encode($affectedGenerations, JSON_THROW_ON_ERROR)]);
             $this->outbox->append($event);
             $receipt = new D\PublishReceipt(new JsonObject(['snapshotId'=>$snapshot->value,'manifestDigest'=>$digest->value,
                 'pointerVersion'=>$version->value,'eventId'=>$event->toWire()->get('eventId')]), $this->validator);
