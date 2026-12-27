@@ -5,11 +5,19 @@ declare(strict_types=1);
 namespace KnowKit\Application\Retrieval\Fusion;
 
 use KnowKit\Domain as D;
-use KnowKit\Port\RankFuser;
+use KnowKit\Port\MultiCorpusRankFuser;
 
 /** Adapted from AgenTools RRF. Explicit ranks replace donor raw-score sorting. */
-final class ReciprocalRankFusion implements RankFuser
+final readonly class ReciprocalRankFusion implements MultiCorpusRankFuser
 {
+    public function __construct(
+        private int $defaultK = 60,
+    ) {
+        if ($defaultK < 1) {
+            throw new \InvalidArgumentException('k must be positive');
+        }
+    }
+
     /** @param list<list<D\Candidate>> $rankings */
     public function fuse(D\SearchCorpus $corpus, array $rankings): D\CandidateList
     {
@@ -18,13 +26,14 @@ final class ReciprocalRankFusion implements RankFuser
             $rankings,
         );
 
-        return $this->fuseWeighted($corpus, $weighted);
+        return $this->fuseWeighted($corpus, $weighted, $this->defaultK);
     }
 
     /** @param list<D\WeightedRanking> $weightedRankings */
-    public function fuseWeighted(D\SearchCorpus $corpus, array $weightedRankings, int $k = 60): D\CandidateList
+    public function fuseWeighted(D\SearchCorpus $corpus, array $weightedRankings, ?int $k = null): D\CandidateList
     {
-        if ($k < 1) {
+        $effectiveK = $k ?? $this->defaultK;
+        if ($effectiveK < 1) {
             throw new \InvalidArgumentException('k must be positive');
         }
         D\ValueGuard::objects($weightedRankings, D\WeightedRanking::class, 256);
@@ -41,7 +50,77 @@ final class ReciprocalRankFusion implements RankFuser
             }
         }
 
-        // Exact scaled integer comparison (0 float nondeterminism) with deterministic chunkId tie-break.
+        [$ids, $displayScores] = $this->rankContributions($contributions, $effectiveK);
+
+        return $this->withoutOverlap($corpus, $ids, $refs, $displayScores);
+    }
+
+    /**
+     * Validate each ranking against its owning SearchCorpus before weighted RRF fusion,
+     * avoiding false scope/manifest rejections across mounted or multi-snapshot layers.
+     *
+     * @param list<array{corpus: D\SearchCorpus, ranking: D\WeightedRanking}> $entries
+     */
+    public function fuseAcrossCorpora(D\SearchCorpus $primaryCorpus, array $entries, ?int $k = null): D\CandidateList
+    {
+        $effectiveK = $k ?? $this->defaultK;
+        if ($effectiveK < 1) {
+            throw new \InvalidArgumentException('k must be positive');
+        }
+        if (count($entries) > 256) {
+            throw new \InvalidArgumentException('Too many layer rankings');
+        }
+
+        /** @var array<string, list<array{int, int}>> $contributions */
+        $contributions = [];
+        /** @var array<string, D\ChunkRef> $refs */
+        $refs = [];
+        /** @var array<string, D\SelectionUnit> $units */
+        $units = [];
+        /** @var list<D\AuthorizedSearchScope> $scopes */
+        $scopes = [];
+
+        foreach ($entries as $entry) {
+            $corpus = $entry['corpus'];
+            $weighted = $entry['ranking'];
+            $scopes[] = $corpus->scope;
+            $unique = $this->unique($corpus, $weighted->candidates);
+            foreach ($unique as $id => $candidate) {
+                if (isset($refs[$id]) && !$refs[$id]->equals($candidate->ref)) {
+                    throw new D\DomainFailure(D\Outcome::Incompatible, 'candidate_not_in_manifest');
+                }
+                $contributions[$id][] = [$weighted->weightBps, $candidate->rank];
+                $refs[$id] = $candidate->ref;
+                $units[$id] ??= $corpus->inventory->unit($candidate->ref);
+            }
+        }
+
+        [$ids, $displayScores] = $this->rankContributions($contributions, $effectiveK);
+
+        $selectedUnits = [];
+        $result = [];
+        foreach ($ids as $id) {
+            $unit = $units[$id];
+            foreach ($selectedUnits as $selected) {
+                if ($unit->overlaps($selected)) {
+                    continue 2;
+                }
+            }
+            $selectedUnits[] = $unit;
+            $result[] = new D\Candidate($refs[$id], count($result) + 1, $displayScores[$id]);
+        }
+
+        return new D\CandidateList($primaryCorpus->scope->withMergedAllowedVersions($scopes), $result);
+    }
+
+    /**
+     * Exact scaled integer comparison (0 float nondeterminism) with deterministic chunkId tie-break.
+     *
+     * @param array<string, list<array{int, int}>> $contributions
+     * @return array{0: list<string>, 1: array<string, float>}
+     */
+    private function rankContributions(array $contributions, int $k): array
+    {
         $scaledScores = [];
         $displayScores = [];
         foreach ($contributions as $id => $items) {
@@ -59,7 +138,7 @@ final class ReciprocalRankFusion implements RankFuser
         $ids = array_keys($scaledScores);
         usort($ids, static fn (string $a, string $b): int => ($scaledScores[$b] <=> $scaledScores[$a]) ?: strcmp($a, $b));
 
-        return $this->withoutOverlap($corpus, $ids, $refs, $displayScores);
+        return [$ids, $displayScores];
     }
 
     /**

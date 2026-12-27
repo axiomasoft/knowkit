@@ -7,10 +7,11 @@ namespace KnowKit\Distill\Application;
 use KnowKit\Application\Access\{AccessContext, PolicyChecks};
 use KnowKit\Application\Artifacts\AtomicSpanGuard;
 use KnowKit\Distill\Domain\{DistillJobKinds, DistillProfile, DistillRequest};
-use KnowKit\Distill\Port\DistillModelTransport;
+use KnowKit\Distill\Port\{DistillModelTransport, DistillPromptBuilder};
 use KnowKit\Domain\Artifacts\{DigestArtifact, DigestBlock, ProtectedAtom};
-use KnowKit\Domain\Contract\{ContractValidator, Jcs, JsonObject};
+use KnowKit\Domain\Contract\{ContractValidator, JsonObject};
 use KnowKit\Domain\{DocumentRevisionRef, DomainFailure, IrDocument, LocalId, Outcome, ResourceRef, Scope};
+use KnowKit\Port\AtomVerifier;
 
 /**
  * Distills R1 digest while protecting formula/code/table/atomic spans with collision-free
@@ -22,13 +23,22 @@ final readonly class R1DigestDistiller
 
     private GatedDistillGateway $gateway;
 
+    private DistillPromptBuilder $promptBuilder;
+
     public function __construct(
         PolicyChecks $policy,
         ContractValidator $validator,
         DistillModelTransport $transport,
         private AtomicSpanGuard $guard = new AtomicSpanGuard(),
+        private ?AtomVerifier $atomVerifier = null,
+        private int $smallDocumentFloorBytes = self::SMALL_DOCUMENT_FLOOR_BYTES,
+        ?DistillPromptBuilder $promptBuilder = null,
     ) {
+        if ($smallDocumentFloorBytes < 0 || $smallDocumentFloorBytes > AtomMaskingCodec::MAX_SMALL_DOCUMENT_FLOOR_BYTES) {
+            throw new \InvalidArgumentException('smallDocumentFloorBytes must be 0..' . AtomMaskingCodec::MAX_SMALL_DOCUMENT_FLOOR_BYTES);
+        }
         $this->gateway = new GatedDistillGateway($policy, $validator, $transport);
+        $this->promptBuilder = $promptBuilder ?? new DefaultDistillPromptBuilder();
     }
 
     /**
@@ -47,15 +57,12 @@ final readonly class R1DigestDistiller
         $extracted = DistillationOrchestrator::extractIrBlocks($ir);
         $masked = AtomMaskingCodec::maskBlocks($revisionRef, $atoms, $extracted);
 
-        $promptPayload = new JsonObject([
-            'job' => DistillJobKinds::DISTILL_R1_DIGEST,
-            'blocks' => $masked['maskedBlocks'],
-        ]);
+        $jobType = DistillJobKinds::r1Digest();
         $request = new DistillRequest(
-            DistillJobKinds::r1Digest(),
+            $jobType,
             $profile,
             $revisionRef,
-            Jcs::canonicalize($promptPayload),
+            $this->promptBuilder->build($jobType, $profile, $revisionRef, $masked['maskedBlocks']),
         );
 
         $decoded = $this->gateway->transmitJsonObject(
@@ -102,13 +109,14 @@ final readonly class R1DigestDistiller
             $nonAtomOutputBytes,
             $masked['sourceProseBytes'],
             $profile->r1MaxRatioBps,
+            $this->smallDocumentFloorBytes,
         );
 
         $artifact = new DigestArtifact(
             documentRevisionRef: $revisionRef,
             blocks: $digestBlocks,
         );
-        $this->guard->assertPreserved($ir, $artifact);
+        $this->guard->assertPreserved($ir, $artifact, $this->atomVerifier);
 
         return $artifact;
     }
@@ -146,7 +154,8 @@ final readonly class R1DigestDistiller
         int $nonAtomOutputBytes,
         int $sourceProseBytes,
         int $maxRatioBps,
+        int $smallDocumentFloorBytes = self::SMALL_DOCUMENT_FLOOR_BYTES,
     ): void {
-        AtomMaskingCodec::assertWithinRatioCeiling($nonAtomOutputBytes, $sourceProseBytes, $maxRatioBps);
+        AtomMaskingCodec::assertWithinRatioCeiling($nonAtomOutputBytes, $sourceProseBytes, $maxRatioBps, $smallDocumentFloorBytes);
     }
 }

@@ -10,8 +10,11 @@ use KnowKit\Answer\Domain as A;
 final class OpenAiRequest
 {
     /** @param list<ChatMessage> $messages */
-    public static function bytes(A\ResolvedModelBinding $binding, array $messages): string
+    public static function bytes(A\ResolvedModelBinding $binding, array $messages, int $maxRequestBytes = 32768): string
     {
+        if ($maxRequestBytes < 1 || $maxRequestBytes > 1048576) {
+            throw new \InvalidArgumentException('maxRequestBytes must be between 1 and 1048576');
+        }
         A\Guard::objects($messages, ChatMessage::class, 64);
         if ($messages === []) {
             throw new \InvalidArgumentException('Ordered messages required');
@@ -49,7 +52,7 @@ final class OpenAiRequest
             $extra[] = substr($encodedTail, 1, -1);
         }
         $bytes = $extra === [] ? $head : substr($head, 0, -1) . ',' . implode(',', $extra) . '}';
-        A\Guard::utf8($bytes, 32768, false);
+        A\Guard::utf8($bytes, $maxRequestBytes, false);
 
         return $bytes;
     }

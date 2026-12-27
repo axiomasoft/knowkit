@@ -14,16 +14,39 @@ use KnowKit\Domain\Ulid;
 use KnowKit\Port\AccessPolicy;
 use KnowKit\Port\Clock;
 
-final readonly class ResourceTemplateHandler
+final readonly class ResourceTemplateHandler implements McpResourceProvider
 {
     private McpPolicyGuard $policy;
 
+    /** @var array<string, McpResourceTemplate> */
+    private array $extraTemplates;
+
+    /** @param list<McpResourceTemplate> $extraTemplates */
     public function __construct(
         private McpBackend $backend,
-        ?AccessPolicy $accessPolicy = null,
-        ?Clock $clock = null,
+        private ?AccessPolicy $accessPolicy = null,
+        private ?Clock $clock = null,
+        array $extraTemplates = [],
     ) {
         $this->policy = new McpPolicyGuard($accessPolicy, $clock);
+        $indexed = [];
+        foreach ($extraTemplates as $template) {
+            if (isset($indexed[$template->kind])) {
+                throw new \InvalidArgumentException('Duplicate custom MCP resource template kind: ' . $template->kind);
+            }
+            $indexed[$template->kind] = $template;
+        }
+        $this->extraTemplates = $indexed;
+    }
+
+    public function withTemplate(McpResourceTemplate $template): self
+    {
+        return new self(
+            $this->backend,
+            $this->accessPolicy,
+            $this->clock,
+            [...array_values($this->extraTemplates), $template],
+        );
     }
 
     /**
@@ -31,7 +54,7 @@ final readonly class ResourceTemplateHandler
      */
     public function templates(): array
     {
-        return [
+        $templates = [
             [
                 'uriTemplate' => 'knowkit://{instance}/{kb}/outline/{revision}',
                 'name' => 'Document Outline (R0)',
@@ -51,6 +74,11 @@ final readonly class ResourceTemplateHandler
                 'mimeType' => 'application/json',
             ],
         ];
+        foreach ($this->extraTemplates as $custom) {
+            $templates[] = $custom->toDescriptor();
+        }
+
+        return $templates;
     }
 
     /**
@@ -68,13 +96,21 @@ final readonly class ResourceTemplateHandler
      */
     public function read(AuthenticatedMcpContext $context, string $uri): array
     {
-        if (preg_match('#^knowkit://([^/]+)/([^/]+)/(outline|digest|citation)/([^/]+)$#D', $uri, $matches) !== 1) {
+        if (preg_match('#^knowkit://([^/]+)/([^/]+)/([^/]+)/([^/]+)$#D', $uri, $matches) !== 1) {
             throw new DomainFailure(Outcome::Incompatible, 'invalid_resource_uri');
         }
 
         [, $instance, $kb, $kind, $id] = $matches;
         if ($instance !== $context->instanceId->value || $kb !== $context->scope->kbId->value) {
             throw new DomainFailure(Outcome::Denied, 'scope_mismatch');
+        }
+
+        if (isset($this->extraTemplates[$kind])) {
+            return $this->readCustom($context, $this->extraTemplates[$kind], $kb, $id);
+        }
+
+        if (!in_array($kind, ['outline', 'digest', 'citation'], true)) {
+            throw new DomainFailure(Outcome::Incompatible, 'invalid_resource_uri');
         }
 
         $tier = match ($kind) {
@@ -104,6 +140,37 @@ final readonly class ResourceTemplateHandler
 
         return [
             'contents' => [$payload],
+        ];
+    }
+
+    /**
+     * @return array{contents: list<array{uri: string, mimeType: string, text: string}>}
+     */
+    private function readCustom(
+        AuthenticatedMcpContext $context,
+        McpResourceTemplate $template,
+        string $kb,
+        string $id,
+    ): array {
+        $this->policy->assertDisclosureTier($context, $template->tier);
+        try {
+            $resource = ($template->resourceFactory)($context, $id);
+        } catch (\InvalidArgumentException) {
+            throw new DomainFailure(Outcome::Incompatible, 'invalid_resource_uri');
+        }
+        if (!$resource->tenantId->equals($context->scope->tenantId)) {
+            throw new DomainFailure(Outcome::Denied, 'scope_mismatch');
+        }
+        $this->policy->authorizeResource(
+            $context,
+            $resource,
+            $template->operation,
+            $template->tier,
+            requireDirectRead: $template->requireDirectRead,
+        );
+
+        return [
+            'contents' => [($template->reader)($context, $kb, $id)],
         ];
     }
 }

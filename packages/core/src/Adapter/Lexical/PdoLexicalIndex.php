@@ -17,11 +17,24 @@ final readonly class PdoLexicalIndex implements LexicalIndex
 {
     public const PROFILE = 'postgres-fts-simple-v1';
     private SealedManifest $manifests;
-    public function __construct(private Connection $db, private PdoCatalogTransaction $transaction,
-        private ContractValidator $validator, private CanonicalChunkSets $canonical, private IdGenerator $ids)
-    {
+    private LexicalProfileConfig $config;
+
+    public function __construct(
+        private Connection $db,
+        private PdoCatalogTransaction $transaction,
+        private ContractValidator $validator,
+        private CanonicalChunkSets $canonical,
+        private IdGenerator $ids,
+        ?LexicalProfileConfig $config = null,
+    ) {
         if ($transaction->db !== $db) { throw new \InvalidArgumentException('One bound catalog connection required'); }
         $this->manifests = new SealedManifest();
+        $this->config = $config ?? new LexicalProfileConfig();
+    }
+
+    public function profileConfig(): LexicalProfileConfig
+    {
+        return $this->config;
     }
 
     /** Caller owns transaction and tenant update guard; buffers are loaded before entering it.
@@ -37,7 +50,7 @@ final readonly class PdoLexicalIndex implements LexicalIndex
             ' WHERE tenant_id=? AND id=? FOR UPDATE', [$tenant->value, $generationId->value]);
         if ($g === null) { self::invalid('generation_missing'); }
         if ($g['state'] !== 'building') { self::invalid('generation_sealed'); }
-        if ($g['profile_id'] !== self::PROFILE || $g['embedding_space_digest'] !== null) { self::invalid('profile_incompatible'); }
+        if ($g['profile_id'] !== $this->config->profileId || $g['embedding_space_digest'] !== null) { self::invalid('profile_incompatible'); }
         $set = $this->db->row('SELECT cs.manifest_digest,cs.chunker_signature,r.*,v.source_id,v.source_digest FROM ' . $this->db->table('chunk_sets') .
             ' cs JOIN ' . $this->db->table('document_revisions') . ' r ON r.tenant_id=cs.tenant_id AND r.id=cs.revision_id JOIN ' .
             $this->db->table('source_versions') . ' v ON v.tenant_id=r.tenant_id AND v.id=r.source_version_id WHERE cs.tenant_id=? AND cs.id=?',
@@ -76,17 +89,18 @@ final readonly class PdoLexicalIndex implements LexicalIndex
         $values = [$source->tenantId->value, $generation->value, $ref->chunkId->value];
         $identity = [$ref->chunkDigest->value, $source->sourceVersionId->value, $ref->revisionRef->documentRevisionId->value, $ref->chunkSetId->value];
         $i = $this->db->table('index_memberships'); $l = $this->db->table('lexical_documents');
+        $regconfig = $this->config->regconfig;
         $insertedMembership = $this->db->execute("INSERT INTO $i (id,tenant_id,generation_id,chunk_id,chunk_digest,source_version_id,revision_id,chunk_set_id)
             VALUES (?,?,?,?,?,?,?,?) ON CONFLICT (tenant_id,generation_id,chunk_id) DO NOTHING", [$this->ids->next()->value, ...$values, ...$identity]);
         if ($insertedMembership->rowCount() !== 1 && $this->db->row("SELECT id FROM $i WHERE tenant_id=? AND generation_id=? AND chunk_id=? AND chunk_digest=? AND source_version_id=? AND revision_id=? AND chunk_set_id=?",
             [...$values, ...$identity]) === null) { self::invalid('immutable_conflict'); }
         $tokens = json_encode(LiteralQuery::identifiers($chunk->text()), JSON_THROW_ON_ERROR);
         $insertedLexical = $this->db->execute("INSERT INTO $l (id,tenant_id,generation_id,chunk_id,source_id,source_version_id,simple_tsvector,exact_tokens,text_digest)
-            VALUES (?,?,?,?,?,?,to_tsvector('pg_catalog.simple',CAST(? AS text)),ARRAY(SELECT value FROM jsonb_array_elements_text(CAST(? AS jsonb))),?)
+            VALUES (?,?,?,?,?,?,to_tsvector('$regconfig',CAST(? AS text)),ARRAY(SELECT value FROM jsonb_array_elements_text(CAST(? AS jsonb))),?)
             ON CONFLICT (tenant_id,generation_id,chunk_id) DO NOTHING",
             [$this->ids->next()->value, ...$values, $source->sourceId->value, $source->sourceVersionId->value, $chunk->text(), $tokens, $ref->chunkDigest->value]);
         if ($insertedLexical->rowCount() !== 1 && $this->db->row("SELECT id FROM $l WHERE tenant_id=? AND generation_id=? AND chunk_id=? AND source_id=? AND source_version_id=?
-            AND text_digest=? AND simple_tsvector=to_tsvector('pg_catalog.simple',CAST(? AS text))
+            AND text_digest=? AND simple_tsvector=to_tsvector('$regconfig',CAST(? AS text))
             AND exact_tokens=ARRAY(SELECT value FROM jsonb_array_elements_text(CAST(? AS jsonb)))",
             [...$values, $source->sourceId->value, $source->sourceVersionId->value, $ref->chunkDigest->value, $chunk->text(), $tokens]) === null) { self::invalid('immutable_conflict'); }
     }
@@ -129,7 +143,7 @@ final readonly class PdoLexicalIndex implements LexicalIndex
             $values = [$scope->tenantId->value, $scope->kbId->value, $scope->snapshotId->value, $scope->generationId->value,
                 json_encode($allowed, JSON_THROW_ON_ERROR), $collections, json_encode($plan->identifiers, JSON_THROW_ON_ERROR),
                 json_encode($plan->ftsPhrases(), JSON_THROW_ON_ERROR), $plan->lexical, $plan->matchNone, json_encode($verified, JSON_THROW_ON_ERROR), $k];
-            $rows = $this->db->execute(SearchSql::select($this->db), $values)->fetchAll(\PDO::FETCH_ASSOC);
+            $rows = $this->db->execute(SearchSql::select($this->db, $this->config), $values)->fetchAll(\PDO::FETCH_ASSOC);
             $candidates = [];
             foreach ($rows as $row) {
                 // Defense in depth after the SQL manifest join; never refill an invalid backend response.
@@ -154,12 +168,12 @@ final readonly class PdoLexicalIndex implements LexicalIndex
             $manifest = $this->manifests->load(bytes: $row['manifest_json'], expectedDigest: $row['manifest_digest'], validator: $this->validator);
         }
         catch (\InvalidArgumentException | D\Contract\ContractViolation $error) { self::invalid(); }
-        if ($row['profile_id'] !== self::PROFILE || $row['embedding_space_digest'] !== null || $manifest->get('profile')->get('kind') !== 'lexical'
-            || $manifest->get('profile')->get('id') !== self::PROFILE || $manifest->get('embeddingSpaceDigest') !== null) { self::invalid('profile_incompatible'); }
+        if ($row['profile_id'] !== $this->config->profileId || $row['embedding_space_digest'] !== null || $manifest->get('profile')->get('kind') !== 'lexical'
+            || $manifest->get('profile')->get('id') !== $this->config->profileId || $manifest->get('embeddingSpaceDigest') !== null) { self::invalid('profile_incompatible'); }
         if ($manifest->get('tenantId') !== $scope->tenantId->value || $manifest->get('kbId') !== $scope->kbId->value
             || $manifest->get('generationId') !== $scope->generationId->value) { self::invalid(); }
         return $manifest;
     }
     private static function invalid(string $code = 'manifest_mismatch'): never { throw new D\DomainFailure(D\Outcome::Incompatible, $code); }
-    public function __debugInfo(): array { return ['profile' => self::PROFILE]; }
+    public function __debugInfo(): array { return ['profile' => $this->config->profileId]; }
 }

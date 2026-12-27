@@ -14,9 +14,15 @@ final class Connection
     /** @var array<string, \PDOStatement> */
     private array $statements = [];
 
-    public function __construct(public readonly PDO $pdo, public readonly string $schema)
-    {
+    public function __construct(
+        public readonly PDO $pdo,
+        public readonly string $schema,
+        public readonly int $statementCacheLimit = self::STATEMENT_CACHE_LIMIT,
+    ) {
         self::schema($schema);
+        if ($statementCacheLimit < 0) {
+            throw new \InvalidArgumentException('Statement cache limit must be >= 0');
+        }
         if ($pdo->getAttribute(PDO::ATTR_DRIVER_NAME) !== 'pgsql') {
             throw new \InvalidArgumentException('PostgreSQL required');
         }
@@ -114,7 +120,7 @@ final class Connection
 
     private function statement(string $sql, bool $useCache = true): \PDOStatement
     {
-        if (str_contains($sql, 'pg_temp.') || str_starts_with($sql, 'CREATE TEMP TABLE')) {
+        if ($this->statementCacheLimit === 0 || str_contains($sql, 'pg_temp.') || str_starts_with($sql, 'CREATE TEMP TABLE')) {
             return $this->pdo->prepare($sql);
         }
         if ($useCache && isset($this->statements[$sql])) {
@@ -124,7 +130,7 @@ final class Connection
             $this->statements[$sql] = $statement;
             return $statement;
         }
-        if (count($this->statements) >= self::STATEMENT_CACHE_LIMIT) {
+        if (count($this->statements) >= $this->statementCacheLimit) {
             $oldestKey = array_key_first($this->statements);
             $this->statements[$oldestKey]->closeCursor();
             unset($this->statements[$oldestKey]);

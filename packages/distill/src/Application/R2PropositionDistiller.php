@@ -7,23 +7,35 @@ namespace KnowKit\Distill\Application;
 use KnowKit\Application\Access\{AccessContext, PolicyChecks};
 use KnowKit\Application\Artifacts\AtomicSpanGuard;
 use KnowKit\Distill\Domain\{DistillJobKinds, DistillProfile, DistillRequest};
-use KnowKit\Distill\Port\DistillModelTransport;
+use KnowKit\Distill\Port\{DistillModelTransport, DistillPromptBuilder};
 use KnowKit\Domain\Artifacts\{PropositionItem, PropositionSetArtifact};
-use KnowKit\Domain\Contract\{ContractValidator, Jcs, JsonObject};
+use KnowKit\Domain\Contract\{ContractValidator, JsonObject};
 use KnowKit\Domain\{DocumentRevisionRef, DomainFailure, IrDocument, LocalId, Outcome, ResourceRef, Scope};
+use KnowKit\Port\AtomVerifier;
 
 /** Distills R2 atomic propositions with a 15-25 token context header and exact R3 TextLocator bindings. */
 final readonly class R2PropositionDistiller
 {
+    public const SMALL_DOCUMENT_FLOOR_BYTES = AtomMaskingCodec::SMALL_DOCUMENT_FLOOR_BYTES;
+
     private GatedDistillGateway $gateway;
+
+    private DistillPromptBuilder $promptBuilder;
 
     public function __construct(
         PolicyChecks $policy,
         ContractValidator $validator,
         DistillModelTransport $transport,
         private AtomicSpanGuard $guard = new AtomicSpanGuard(),
+        private ?AtomVerifier $atomVerifier = null,
+        private int $smallDocumentFloorBytes = self::SMALL_DOCUMENT_FLOOR_BYTES,
+        ?DistillPromptBuilder $promptBuilder = null,
     ) {
+        if ($smallDocumentFloorBytes < 0 || $smallDocumentFloorBytes > AtomMaskingCodec::MAX_SMALL_DOCUMENT_FLOOR_BYTES) {
+            throw new \InvalidArgumentException('smallDocumentFloorBytes must be 0..' . AtomMaskingCodec::MAX_SMALL_DOCUMENT_FLOOR_BYTES);
+        }
         $this->gateway = new GatedDistillGateway($policy, $validator, $transport);
+        $this->promptBuilder = $promptBuilder ?? new DefaultDistillPromptBuilder();
     }
 
     /**
@@ -42,16 +54,12 @@ final readonly class R2PropositionDistiller
         $extracted = DistillationOrchestrator::extractIrBlocks($ir);
         $masked = AtomMaskingCodec::maskBlocks($revisionRef, $atoms, $extracted);
 
-        $promptPayload = new JsonObject([
-            'job' => DistillJobKinds::DISTILL_R2_PROPOSITIONS,
-            'contextHeaderTokens' => '15-25',
-            'blocks' => $masked['maskedBlocks'],
-        ]);
+        $jobType = DistillJobKinds::r2Propositions();
         $request = new DistillRequest(
-            DistillJobKinds::r2Propositions(),
+            $jobType,
             $profile,
             $revisionRef,
-            Jcs::canonicalize($promptPayload),
+            $this->promptBuilder->build($jobType, $profile, $revisionRef, $masked['maskedBlocks']),
         );
 
         $decoded = $this->gateway->transmitJsonObject(
@@ -109,13 +117,14 @@ final readonly class R2PropositionDistiller
             $nonAtomOutputBytes,
             $masked['sourceProseBytes'],
             $profile->r2MaxRatioBps,
+            $this->smallDocumentFloorBytes,
         );
 
         $artifact = new PropositionSetArtifact(
             documentRevisionRef: $revisionRef,
             propositions: $items,
         );
-        $this->guard->assertPreserved($ir, $artifact);
+        $this->guard->assertPreserved($ir, $artifact, $this->atomVerifier);
 
         return $artifact;
     }

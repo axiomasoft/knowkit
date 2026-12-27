@@ -18,23 +18,43 @@ use KnowKit\Domain\{
 use KnowKit\Domain\Contract\ContractValidator;
 use KnowKit\TrainingExport\Domain\{
     ExportShardReceipt,
+    ShardPolicy,
     TrainingExportManifest,
     TrainingFormat,
     TrainingTraceRecord,
 };
+use KnowKit\TrainingExport\Port\TraceExporter;
 
 final readonly class TrainingExportJobHandler
 {
+    /** @var array<string, TraceExporter> */
+    private array $customExporters;
+
+    /**
+     * @param array<string, TraceExporter> $customExporters Optional overrides keyed by TrainingFormat->value.
+     */
     public function __construct(
         private ExportAdmissionGate $admissionGate,
         private ProfileId $piiRedactorId,
-        private ContextDistillationExporter $distillExporter = new ContextDistillationExporter(),
-        private GroundedSftExporter $sftExporter = new GroundedSftExporter(),
-        private GrpoTaskExporter $grpoExporter = new GrpoTaskExporter(),
+        private TraceExporter $distillExporter = new ContextDistillationExporter(),
+        private TraceExporter $sftExporter = new GroundedSftExporter(),
+        private TraceExporter $grpoExporter = new GrpoTaskExporter(),
+        array $customExporters = [],
+        private ?ShardPolicy $shardPolicy = null,
     ) {
         if ($piiRedactorId->value !== $admissionGate->redactorId()->value) {
             throw new \InvalidArgumentException('piiRedactorId must be the id of the redactor that admits traces');
         }
+        $validated = [];
+        foreach ($customExporters as $formatKey => $exporter) {
+            /** @var int|string $formatKey */
+            /** @var mixed $exporter */
+            if (!is_string($formatKey) || TrainingFormat::tryFrom($formatKey) === null || !$exporter instanceof TraceExporter) {
+                throw new \InvalidArgumentException('Custom trace exporters must be keyed by valid TrainingFormat values');
+            }
+            $validated[$formatKey] = $exporter;
+        }
+        $this->customExporters = $validated;
     }
 
     public static function jobType(): JobType
@@ -62,6 +82,7 @@ final readonly class TrainingExportJobHandler
         $sortedTraces = $traces;
         usort($sortedTraces, static fn (TrainingTraceRecord $a, TrainingTraceRecord $b): int => strcmp($a->traceId->value, $b->traceId->value));
 
+        $exporter = $this->exporterFor($format);
         $lines = [];
         $excludedCounts = [];
         $auditExcluded = [];
@@ -87,11 +108,7 @@ final readonly class TrainingExportJobHandler
                 if (!$admitted->scope->tenantId->equals($tenantId)) {
                     throw new DomainFailure(Outcome::Denied, 'scope_mismatch');
                 }
-                $lines[] = match ($format) {
-                    TrainingFormat::DistillPairsV1 => $this->distillExporter->exportJsonlLine($admitted),
-                    TrainingFormat::GroundedSftV1 => $this->sftExporter->exportJsonlLine($admitted),
-                    TrainingFormat::GrpoTasksV1 => $this->grpoExporter->exportJsonlLine($admitted),
-                };
+                $lines[] = $exporter->exportJsonlLine($admitted);
                 foreach ($admitted->snapshotRefs as $snap) {
                     if (!$snap->tenantId->equals($tenantId)) {
                         throw new DomainFailure(Outcome::Denied, 'scope_mismatch');
@@ -114,15 +131,7 @@ final readonly class TrainingExportJobHandler
         ksort($layerStackDigests, SORT_STRING);
         ksort($snapshotRefs, SORT_STRING);
 
-        $shardPath = rtrim($shardDir, '/') . '/' . $format->value . '-0001.jsonl';
-        $jsonlBytes = $lines === [] ? '' : implode("\n", $lines) . "\n";
-
-        $shard = new ExportShardReceipt(
-            path: $shardPath,
-            recordCount: count($lines),
-            sha256: new Sha256(hash('sha256', $jsonlBytes)),
-            byteLength: strlen($jsonlBytes),
-        );
+        [$shards, $shardsContent] = $this->partitionShards($lines, $format, $shardDir);
 
         $manifest = TrainingExportManifest::create(
             exportId: $exportId,
@@ -131,7 +140,7 @@ final readonly class TrainingExportJobHandler
             createdAt: $createdAt,
             layerStackDigests: array_values($layerStackDigests),
             snapshotRefs: array_values($snapshotRefs),
-            shards: [$shard],
+            shards: $shards,
             includedCount: count($lines),
             excludedCountsByReason: $excludedCounts,
             piiRedactorId: $this->piiRedactorId,
@@ -140,8 +149,83 @@ final readonly class TrainingExportJobHandler
 
         return [
             'manifest' => $manifest,
-            'shardsContent' => [$shardPath => $jsonlBytes],
+            'shardsContent' => $shardsContent,
             'auditExcluded' => $auditExcluded,
         ];
+    }
+
+    private function exporterFor(TrainingFormat $format): TraceExporter
+    {
+        return $this->customExporters[$format->value] ?? match ($format) {
+            TrainingFormat::DistillPairsV1 => $this->distillExporter,
+            TrainingFormat::GroundedSftV1 => $this->sftExporter,
+            TrainingFormat::GrpoTasksV1 => $this->grpoExporter,
+        };
+    }
+
+    /**
+     * @param list<string> $lines
+     * @return array{0: list<ExportShardReceipt>, 1: array<string, string>}
+     */
+    private function partitionShards(array $lines, TrainingFormat $format, string $shardDir): array
+    {
+        $prefix = rtrim($shardDir, '/') . '/' . $format->value;
+        if ($lines === [] || $this->shardPolicy === null || !$this->shardPolicy->isMultiShard()) {
+            $path = sprintf('%s-%04d.jsonl', $prefix, 1);
+            $bytes = $lines === [] ? '' : implode("\n", $lines) . "\n";
+
+            return [
+                [
+                    new ExportShardReceipt(
+                        path: $path,
+                        recordCount: count($lines),
+                        sha256: new Sha256(hash('sha256', $bytes)),
+                        byteLength: strlen($bytes),
+                    ),
+                ],
+                [$path => $bytes],
+            ];
+        }
+
+        $maxRecords = $this->shardPolicy->maxRecordsPerShard;
+        $maxBytes = $this->shardPolicy->maxBytesPerShard;
+        /** @var list<list<string>> $groups */
+        $groups = [];
+        $current = [];
+        $currentBytes = 0;
+
+        foreach ($lines as $line) {
+            $lineBytes = strlen($line) + 1;
+            if (
+                $current !== []
+                && (
+                    ($maxRecords !== null && count($current) >= $maxRecords)
+                    || ($maxBytes !== null && $currentBytes + $lineBytes > $maxBytes)
+                )
+            ) {
+                $groups[] = $current;
+                $current = [];
+                $currentBytes = 0;
+            }
+            $current[] = $line;
+            $currentBytes += $lineBytes;
+        }
+        $groups[] = $current;
+
+        $receipts = [];
+        $content = [];
+        foreach ($groups as $index => $group) {
+            $path = sprintf('%s-%04d.jsonl', $prefix, $index + 1);
+            $bytes = implode("\n", $group) . "\n";
+            $receipts[] = new ExportShardReceipt(
+                path: $path,
+                recordCount: count($group),
+                sha256: new Sha256(hash('sha256', $bytes)),
+                byteLength: strlen($bytes),
+            );
+            $content[$path] = $bytes;
+        }
+
+        return [$receipts, $content];
     }
 }

@@ -17,6 +17,7 @@ use KnowKit\Answer\Domain\ModelCallIdentity;
 use KnowKit\Answer\Domain\ProfileRef;
 use KnowKit\Answer\Domain\ResolvedModelBinding;
 use KnowKit\Answer\Domain\TransportRequest;
+use KnowKit\Answer\Port\WireRequestEncoder;
 use KnowKit\Domain\Sha256;
 
 final readonly class GroundingPrompt
@@ -32,8 +33,11 @@ final readonly class GroundingPrompt
         public array $messages,
         public array $items,
         public DependencyManifest $dependencies,
+        ?WireRequestEncoder $encoder = null,
     ) {
-        $this->bytes = OpenAiRequest::bytes($binding, $messages);
+        $this->bytes = $encoder !== null
+            ? $encoder->encode($binding, $messages)
+            : OpenAiRequest::bytes($binding, $messages);
     }
 
     public function request(InvocationRef $ref, EgressDecisionRef $egress, DateTimeImmutable $deadline): TransportRequest

@@ -134,12 +134,18 @@ final readonly class AtomMaskingCodec
         return ['text' => $text, 'atoms' => $usedAtoms];
     }
 
+    public const MAX_SMALL_DOCUMENT_FLOOR_BYTES = 1048576;
+
     public static function assertWithinRatioCeiling(
         int $nonAtomOutputBytes,
         int $sourceProseBytes,
         int $maxRatioBps,
+        int $smallDocumentFloorBytes = self::SMALL_DOCUMENT_FLOOR_BYTES,
     ): void {
-        if ($sourceProseBytes <= self::SMALL_DOCUMENT_FLOOR_BYTES) {
+        if ($smallDocumentFloorBytes < 0 || $smallDocumentFloorBytes > self::MAX_SMALL_DOCUMENT_FLOOR_BYTES) {
+            throw new \InvalidArgumentException('smallDocumentFloorBytes must be 0..' . self::MAX_SMALL_DOCUMENT_FLOOR_BYTES);
+        }
+        if ($sourceProseBytes <= $smallDocumentFloorBytes) {
             return;
         }
         if ($nonAtomOutputBytes * 10000 > $sourceProseBytes * $maxRatioBps) {

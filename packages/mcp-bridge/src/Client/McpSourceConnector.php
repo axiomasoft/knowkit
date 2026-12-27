@@ -18,17 +18,26 @@ use KnowKit\Domain\Sources\InventoryReceipt;
 use KnowKit\Domain\Sources\VerifiedDownload;
 use KnowKit\Domain\Uint64;
 use KnowKit\Domain\UtcInstant;
+use KnowKit\Port\Clock;
 use KnowKit\Port\SourceConnector;
 
 final readonly class McpSourceConnector implements SourceConnector
 {
-    private const MAX_PAGES = 1000;
+    public const DEFAULT_MAX_PAGES = 1000;
 
     public function __construct(
         private AdapterId $connectorId,
         private McpTransport $transport,
         private int $maxDownloadBytes = 8388608,
+        private int $maxPages = self::DEFAULT_MAX_PAGES,
+        private ?Clock $clock = null,
     ) {
+        if ($maxDownloadBytes < 1 || $maxDownloadBytes > 67108864) {
+            throw new \InvalidArgumentException('maxDownloadBytes must be between 1 and 67108864');
+        }
+        if ($maxPages < 1 || $maxPages > 100000) {
+            throw new \InvalidArgumentException('maxPages must be between 1 and 100000');
+        }
     }
 
     public function describe(): ConnectorCapabilities
@@ -55,7 +64,7 @@ final readonly class McpSourceConnector implements SourceConnector
         $pageCount = 0;
         try {
             do {
-                if (++$pageCount > self::MAX_PAGES) {
+                if (++$pageCount > $this->maxPages) {
                     $allPages = false;
                     $capped = true;
                     $failures[] = 'pagination_incomplete';
@@ -231,7 +240,7 @@ final readonly class McpSourceConnector implements SourceConnector
             $uniqueFailures,
             0,
             $placeholderDigest,
-            new UtcInstant(gmdate('Y-m-d\TH:i:s\Z')),
+            $this->clock !== null ? $this->clock->now() : new UtcInstant(gmdate('Y-m-d\TH:i:s\Z')),
         );
 
         return InventoryReceipt::seal(

@@ -6,6 +6,7 @@ Docling's pinned TSV/OSD implementation; no OCR engine is reimplemented here.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import redirect_stderr, redirect_stdout
 from decimal import Decimal, ROUND_HALF_EVEN
 from io import BytesIO
@@ -15,7 +16,7 @@ import subprocess
 import tempfile
 from typing import Any
 
-from ..models import ParsedDocument
+from ..models import ParsedDocument, Profile
 from ..parsers.pdf.engine import converter, map_document, preflight
 from ..parsers.pdf.ir_finalize import (
     compute_coverage_counts,
@@ -27,6 +28,17 @@ from ..protocol import Envelope, Refusal, canonical, sha256
 from ..rendering.pdf import bbox, dimensions, inspect_objects, open_pdf, page_png
 from ..runtime import offline_environment
 from .metadata import OcrMetadata
+from .profile import (
+    DEFAULT_OCR_CONFIDENCE_THRESHOLD,
+    DEFAULT_OCR_PSM,
+    DEFAULT_OCR_SCALE,
+    DEFAULT_OCR_THREADS,
+    OcrLanguageRegistry,
+    OcrLanguageSpec,
+    OcrTuning,
+    resolve_language_spec,
+    tuning_from_options,
+)
 from .qualification import NATIVE, verify_native
 
 
@@ -61,30 +73,46 @@ def regions(page: Any) -> list[tuple[float, float, float, float]]:
     return sorted(result, key=lambda box: (box[1], box[0], box[3], box[2]))
 
 
-def cli_model(language: str, root: Path) -> Any:
+def cli_model(
+    language: str,
+    root: Path,
+    *,
+    scale: int = DEFAULT_OCR_SCALE,
+    psm: int = DEFAULT_OCR_PSM,
+    threads: int = DEFAULT_OCR_THREADS,
+) -> Any:
     try:
         from docling.datamodel.accelerator_options import AcceleratorDevice, AcceleratorOptions
         from docling.datamodel.pipeline_options import OcrMode, TesseractCliOcrOptions
         from docling.models.stages.ocr.tesseract_ocr_cli_model import TesseractOcrCliModel
 
         options = TesseractCliOcrOptions(lang=[language], path=str(root / "tessdata"),
-                                         tesseract_cmd=str(root / "bin/tesseract"), psm=3,
-                                         scale=3, mode=OcrMode.DEFAULT, replace_broken_text_layer=False)
-        if (options.lang != [language] or options.psm != 3 or options.scale != 3
+                                         tesseract_cmd=str(root / "bin/tesseract"), psm=psm,
+                                         scale=scale, mode=OcrMode.DEFAULT, replace_broken_text_layer=False)
+        if (options.lang != [language] or options.psm != psm or options.scale != scale
                 or options.mode != OcrMode.DEFAULT or options.replace_broken_text_layer
                 or options.path != str(root / "tessdata")
                 or options.tesseract_cmd != str(root / "bin/tesseract")):
             raise Refusal("ocr_options_incompatible")
         return TesseractOcrCliModel(True, None, options,
-                                   AcceleratorOptions(device=AcceleratorDevice.CPU, num_threads=2))
+                                   AcceleratorOptions(device=AcceleratorDevice.CPU, num_threads=threads))
     except (ImportError, AttributeError, TypeError, ValueError):
         raise Refusal("ocr_options_incompatible") from None
 
 
-def recognize(model: Any, image: Any, language: str, temp_bytes: int) -> tuple[list[Any], int, str | None]:
+def recognize(
+    model: Any,
+    image: Any,
+    language: str,
+    temp_bytes: int,
+    *,
+    expected_script: str | None = None,
+    languages: OcrLanguageRegistry | Mapping[str, OcrLanguageSpec] | None = None,
+) -> tuple[list[Any], int, str | None]:
     """OSD checks script/orientation, never chooses an engine or language."""
     from docling.models.stages.ocr.tesseract_ocr_cli_model import _parse_orientation
 
+    script_name = expected_script if expected_script is not None else resolve_language_spec(language, languages).expected_script
     orientation, verified = 0, False
     encoded = BytesIO()
     image.save(encoded, format="PNG", dpi=(216, 216))
@@ -97,7 +125,7 @@ def recognize(model: Any, image: Any, language: str, temp_bytes: int) -> tuple[l
             osd = model._perform_osd(temporary.name)
             script = osd.loc[osd["key"] == "Script", "value"].tolist()
             orientation = _parse_orientation(osd)
-            verified = bool(script) and script[0].strip() == {"eng": "Latin", "rus": "Cyrillic"}[language]
+            verified = bool(script) and script[0].strip() == script_name
             if script and not verified:
                 return [], orientation, "ocr_language_mismatch"
         except subprocess.CalledProcessError:
@@ -129,6 +157,7 @@ def append_word(
     fingerprint: str,
     *,
     source_boxes: list[dict[str, Any]] | None = None,
+    confidence_threshold: int = DEFAULT_OCR_CONFIDENCE_THRESHOLD,
 ) -> bool:
     confidence = Decimal(str(row.conf))
     if not confidence.is_finite() or not 0 <= confidence <= 100:
@@ -160,7 +189,7 @@ def append_word(
         pageId=page["pageId"], physicalNo=page["physicalNo"], printedLabel=page["printedLabel"],
         byteStart=start, byteEnd=start + len(text.encode()), bbox=box)],
         provenance=dict(kind="verbatim", supportingRefs=[f"page-preview-{page['physicalNo']}"])))
-    return confidence_tenths < 700
+    return confidence_tenths < confidence_threshold
 
 
 def overlaps(a: dict[str, int], b: dict[str, int]) -> bool:
@@ -177,9 +206,14 @@ def process_regions(
     root: Path,
     job: dict[str, Any],
     fingerprint: str,
+    *,
+    options: Mapping[str, Any] | None = None,
+    languages: OcrLanguageRegistry | Mapping[str, OcrLanguageSpec] | None = None,
 ) -> None:
     from PIL import Image
 
+    tuning = tuning_from_options(options)
+    expected_script = resolve_language_spec(language, languages).expected_script
     try:
         verify_native(root)
     except Refusal as refusal:
@@ -189,23 +223,28 @@ def process_regions(
             if meta["raster"]:
                 diagnostic(ir, page["pageId"], "ocr_assets_missing")
         return
-    model = cli_model(language, root)
+    model = cli_model(language, root, scale=tuning.scale, psm=tuning.psm, threads=tuning.threads)
     for index, (page, meta) in enumerate(zip(ir["pages"], metadata)):
         if not meta["raster"] or index >= job["limits"]["maxPages"]:
             continue
         native = document[index]
         try:
             boxes = regions(native)
-            if len(boxes) > 128:
+            if len(boxes) > tuning.max_regions_per_page:
                 raise Refusal("ocr_region_limit")
             if len(boxes) > 1:
                 diagnostic(ir, page["pageId"], "ocr_region_order_unverified")
-            dimensions(*native.get_size(), 3)
-            image = Image.open(BytesIO(page_png(native, 3)))
+            dimensions(*native.get_size(), tuning.scale)
+            image = Image.open(BytesIO(page_png(native, tuning.scale)))
             try:
                 for coordinates in boxes:
-                    process_region(ir, page, image, coordinates, native.get_size(), model, language,
-                                   int(job["limits"]["tempBytes"]), fingerprint)
+                    process_region(
+                        ir, page, image, coordinates, native.get_size(), model, language,
+                        int(job["limits"]["tempBytes"]), fingerprint,
+                        confidence_threshold=tuning.confidence_threshold,
+                        expected_script=expected_script,
+                        languages=languages,
+                    )
                     if len(canonical(ir)) > int(job["limits"]["maxOutputBytes"]):
                         raise Refusal("output_limit")
             finally:
@@ -224,11 +263,19 @@ def process_region(
     language: str,
     temp_bytes: int,
     fingerprint: str,
+    *,
+    confidence_threshold: int = DEFAULT_OCR_CONFIDENCE_THRESHOLD,
+    expected_script: str | None = None,
+    languages: OcrLanguageRegistry | Mapping[str, OcrLanguageSpec] | None = None,
 ) -> None:
     crop_box = tuple(round(value * image.size[i % 2] / size[i % 2]) for i, value in enumerate(coordinates))
     crop = image.crop(crop_box)
     try:
-        rows, _orientation, issue = recognize(model, crop, language, temp_bytes)
+        rows, _orientation, issue = recognize(
+            model, crop, language, temp_bytes,
+            expected_script=expected_script,
+            languages=languages,
+        )
         low_confidence = False
         source_boxes = _source_boxes(ir, page["pageId"])
         for row in rows:
@@ -237,6 +284,7 @@ def process_region(
             low_confidence |= append_word(
                 ir, page, row, crop_box, image.size, crop.size, language, fingerprint,
                 source_boxes=source_boxes,
+                confidence_threshold=confidence_threshold,
             )
     except subprocess.CalledProcessError:
         rows, issue = [], "ocr_backend_failed"
@@ -297,9 +345,19 @@ def parse(
     language: str,
     native_root: Path,
     model_root: Path,
+    profile: Profile | None = None,
+    languages: OcrLanguageRegistry | Mapping[str, OcrLanguageSpec] | None = None,
 ) -> ParsedDocument:
     with offline_environment(native_root):
-        return _parse(source, envelope, language=language, native_root=native_root, model_root=model_root)
+        return _parse(
+            source,
+            envelope,
+            language=language,
+            native_root=native_root,
+            model_root=model_root,
+            profile=profile,
+            languages=languages,
+        )
 
 
 def _parse(
@@ -309,15 +367,17 @@ def _parse(
     language: str,
     native_root: Path,
     model_root: Path,
+    profile: Profile | None = None,
+    languages: OcrLanguageRegistry | Mapping[str, OcrLanguageSpec] | None = None,
 ) -> ParsedDocument:
     from docling.datamodel.base_models import DocumentStream
     from .profile import descriptor
 
-    profile = descriptor(language)
+    active_profile = descriptor(language, languages=languages) if profile is None else profile
     job = verify_envelope_and_assets(
         source,
         envelope,
-        profile,
+        active_profile,
         model_root,
         check_dependencies=verify_dependencies,
         check_models=verify_models,
@@ -337,7 +397,18 @@ def _parse(
             for index in range(limit, len(metadata)):
                 ir["pages"].append(dict(pageId=f"page-{index + 1}", physicalNo=index + 1,
                     printedLabel=metadata[index]["label"], text="", textDigest=sha256(b""), status="skipped"))
-            process_regions(ir, document, metadata, language, native_root, job, profile.options["modelFingerprint"])
+            if tuning_from_options(active_profile.options) == OcrTuning() and languages is None:
+                process_regions(
+                    ir, document, metadata, language, native_root, job,
+                    active_profile.options["modelFingerprint"],
+                )
+            else:
+                process_regions(
+                    ir, document, metadata, language, native_root, job,
+                    active_profile.options["modelFingerprint"],
+                    options=active_profile.options,
+                    languages=languages,
+                )
             finalize(ir, metadata, job)
             if len(canonical(ir)) + sum(len(a.data) for a in parsed.assets) > int(job["limits"]["maxOutputBytes"]):
                 raise Refusal("output_limit")

@@ -7,9 +7,10 @@ namespace KnowKit\TrainingExport\Application;
 use KnowKit\Domain\{DomainFailure, Outcome};
 use KnowKit\Domain\Contract\Jcs;
 use KnowKit\TrainingExport\Domain\TrainingTraceRecord;
+use KnowKit\TrainingExport\Port\TraceExporter;
 use KnowKit\TrainingExport\Rewards\InvariantComplianceVerifier;
 
-final readonly class GroundedSftExporter
+final readonly class GroundedSftExporter implements TraceExporter
 {
     public function __construct(
         private InvariantComplianceVerifier $invariants = new InvariantComplianceVerifier(),

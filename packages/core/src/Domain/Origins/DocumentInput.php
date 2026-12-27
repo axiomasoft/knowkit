@@ -24,16 +24,32 @@ final class DocumentInput
         }
     }
 
-    public static function assertMime(#[\SensitiveParameter] string $bytes, string $mediaType): void
-    {
+    /**
+     * @param array<string, \Closure(string): bool> $extraValidators Optional custom validators keyed by MIME type.
+     */
+    public static function assertMime(
+        #[\SensitiveParameter] string $bytes,
+        string $mediaType,
+        array $extraValidators = [],
+    ): void {
         self::assertSupported($bytes);
         $mime = strtolower(trim(explode(';', $mediaType, 2)[0]));
         $valid = match ($mime) {
             'application/pdf' => str_starts_with($bytes, '%PDF-'),
             'text/plain', 'text/markdown' => preg_match('//u', $bytes) === 1 && !str_contains($bytes, "\0")
                 && preg_match('/\A\s*(?:%PDF-|<|PK\x03\x04)/i', $bytes) !== 1,
-            default => false,
+            default => null,
         };
+        if ($valid === null) {
+            $validator = null;
+            foreach ($extraValidators as $type => $candidate) {
+                if (strtolower(trim(explode(';', $type, 2)[0])) === $mime) {
+                    $validator = $candidate;
+                    break;
+                }
+            }
+            $valid = $validator !== null && $validator($bytes);
+        }
         if (!$valid) {
             throw new DomainFailure(Outcome::Incompatible, 'origin_media_type');
         }

@@ -5,13 +5,15 @@ namespace KnowKit\Application\Runtime;
 
 use KnowKit\Application\Access\{AccessContext, HostIdentity};
 use KnowKit\Application\Lifecycle\LifecycleCommands;
+use KnowKit\Application\Observability\TelemetryFactory;
 use KnowKit\Application\Retrieval\Disclosure\Disclosures;
 use KnowKit\Application\Retrieval\Queries\Normalizer;
 use KnowKit\Application\Retrieval\Selection\Selections;
 use KnowKit\Application\SourceNavigation;
-use KnowKit\Domain\{DisclosureOutcome, DisclosureRequest, DocumentRevisionRef, DomainFailure, EffectiveProfile, GenerationId, IdempotencyKey, LockMode, Outcome, ProfileId, PublicationSnapshot, PublishReceipt, Query, QueryBinding, Result, Revocation, Scope, Selection, SelectionLimits, SelectionToken, SnapshotRef, SnapshotSelector, SourceId, SourceVersionId, Ulid};
+use KnowKit\Domain\{DisclosureOutcome, DisclosureReplay, DisclosureRequest, DocumentRevisionRef, DomainFailure, EffectiveProfile, EvidenceSet, GenerationId, IdempotencyKey, LockMode, Outcome, ProfileId, PublicationSnapshot, PublishReceipt, Query, QueryBinding, Result, Revocation, Scope, Selection, SelectionLimits, SelectionToken, SnapshotRef, SnapshotSelector, SourceId, SourceVersionId, Ulid};
 use KnowKit\Domain\Contract\{ContractValidator, JsonObject};
-use KnowKit\Domain\Navigation\StructureOutline;
+use KnowKit\Domain\Navigation\{StructureOutline, UnitDisclosure};
+use KnowKit\Domain\Observability as O;
 use KnowKit\Port\{CatalogRepository, CatalogTransaction, IdGenerator, QueryNormalizer};
 
 /**
@@ -29,6 +31,7 @@ final readonly class KnowledgeFacade
      * @param \Closure(Scope): list<SourceVersionId> $eligibleVersions
      * @param \Closure(Scope): JsonObject $policyBinding
      * @param (\Closure(PublicationSnapshot): GenerationId)|null $generationSelector
+     * @param (\Closure(Scope): SnapshotSelector)|null $snapshotSelector
      */
     public function __construct(
         private HostIdentity $host,
@@ -47,6 +50,9 @@ final readonly class KnowledgeFacade
         private \Closure $policyBinding,
         ?QueryNormalizer $normalizer = null,
         private ?\Closure $generationSelector = null,
+        private ?SelectionLimits $defaultLimits = null,
+        private ?\Closure $snapshotSelector = null,
+        private ?TelemetryFactory $telemetry = null,
     ) {
         $this->normalizer = $normalizer ?? new Normalizer();
     }
@@ -81,18 +87,22 @@ final readonly class KnowledgeFacade
         Query $query,
         ?SelectionLimits $limits = null,
     ): DisclosureOutcome {
+        $started = hrtime(true);
         try {
             if (!$scope->equals($context->scope())) {
                 throw new DomainFailure(Outcome::Denied, 'scope_mismatch');
             }
-            $snapshot = $this->transaction->run(function () use ($scope): ?PublicationSnapshot {
+            $selector = $this->snapshotSelector !== null
+                ? ($this->snapshotSelector)($scope)
+                : SnapshotSelector::active();
+            $snapshot = $this->transaction->run(function () use ($scope, $selector): ?PublicationSnapshot {
                 $this->transaction->lockTenant($scope->tenantId, LockMode::Share);
                 $this->transaction->lockKb($scope->kbId, LockMode::Share);
 
                 return $this->catalog->resolveSnapshot(
                     $scope->tenantId,
                     $scope->kbId,
-                    SnapshotSelector::active(),
+                    $selector,
                     $this->searchProfileId,
                 );
             });
@@ -102,7 +112,7 @@ final readonly class KnowledgeFacade
             $bound = $this->normalizer->bind(
                 $query,
                 $this->effectiveProfile,
-                $limits ?? SelectionLimits::profile('compact'),
+                $limits ?? $this->defaultLimits ?? SelectionLimits::profile('compact'),
             );
             $generationId = $this->selectGeneration($snapshot);
             $retrieval = $this->selections()->retrieve(
@@ -116,11 +126,13 @@ final readonly class KnowledgeFacade
             $selection = $retrieval->result->data;
             if (!$selection instanceof Selection || $retrieval->token === null) {
                 if ($retrieval->result->outcome === Outcome::Empty) {
-                    return new DisclosureOutcome(Result::empty(
+                    $outcome = new DisclosureOutcome(Result::empty(
                         $retrieval->result->effectiveProfile,
                         $retrieval->result->warnings,
                         $retrieval->result->degraded,
                     ));
+                    $this->observeDisclosure($scope, $outcome, $started);
+                    return $outcome;
                 }
                 throw new DomainFailure(
                     $retrieval->result->outcome,
@@ -136,9 +148,13 @@ final readonly class KnowledgeFacade
                 'disclosureAttemptId' => $this->ids->next()->value,
             ]), $this->validator);
 
-            return $this->disclosures()->disclose($context, $retrieval->token, $bound, $snapshot->ref, $request);
+            $outcome = $this->disclosures()->disclose($context, $retrieval->token, $bound, $snapshot->ref, $request);
+            $this->observeDisclosure($scope, $outcome, $started);
+            return $outcome;
         } catch (DomainFailure $failure) {
-            return new DisclosureOutcome(Result::failure($failure));
+            $outcome = new DisclosureOutcome(Result::failure($failure));
+            $this->observeDisclosure($scope, $outcome, $started);
+            return $outcome;
         }
     }
 
@@ -166,6 +182,7 @@ final readonly class KnowledgeFacade
         SnapshotRef $snapshot,
         DisclosureRequest $request,
     ): DisclosureOutcome {
+        $started = hrtime(true);
         try {
             if (!$scope->equals($context->scope())
                 || !$scope->tenantId->equals($snapshot->tenantId)
@@ -173,10 +190,39 @@ final readonly class KnowledgeFacade
                 throw new DomainFailure(Outcome::Denied, 'scope_mismatch');
             }
 
-            return $this->disclosures()->disclose($context, $token, $query, $snapshot, $request);
+            $outcome = $this->disclosures()->disclose($context, $token, $query, $snapshot, $request);
+            $this->observeDisclosure($scope, $outcome, $started);
+            return $outcome;
         } catch (DomainFailure $failure) {
-            return new DisclosureOutcome(Result::failure($failure));
+            $outcome = new DisclosureOutcome(Result::failure($failure));
+            $this->observeDisclosure($scope, $outcome, $started);
+            return $outcome;
         }
+    }
+
+    private function observeDisclosure(Scope $scope, DisclosureOutcome $outcome, int $started): void
+    {
+        if ($this->telemetry === null) {
+            return;
+        }
+        $telemetry = $this->telemetry->start($this->ids->next(), $scope);
+        $data = $outcome->result->data;
+        if ($data instanceof EvidenceSet) {
+            $telemetry = $telemetry->withUsage($data->usageRef());
+        } elseif ($data instanceof DisclosureReplay) {
+            $telemetry = $telemetry->withUsage($data->usageRef);
+        } elseif ($data instanceof UnitDisclosure) {
+            $telemetry = $telemetry->withUsage($data->usageRef);
+        }
+        $telemetry->emit(
+            event: O\Event::Disclosure,
+            stage: O\Stage::Disclose,
+            outcome: $outcome->result->outcome,
+            reason: $outcome->result->outcome === Outcome::Denied
+                ? O\Reason::AccessDenied
+                : O\Reason::forError($outcome->result->errorCode),
+            measurements: new O\Measurements(durationMs: intdiv(hrtime(true) - $started, 1000000)),
+        );
     }
 
     private function selectGeneration(PublicationSnapshot $snapshot): GenerationId

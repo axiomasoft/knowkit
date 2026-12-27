@@ -17,6 +17,8 @@ use KnowKit\Domain\InstanceId;
 use KnowKit\Domain\IsolationPreset;
 use KnowKit\Domain\Outcome;
 use KnowKit\Laravel\Http\AuthenticateContext;
+use KnowKit\Laravel\Http\ContextFactory;
+use KnowKit\Laravel\Http\HttpIdentity;
 use KnowKit\Laravel\Http\RouteRegistrar;
 use KnowKit\Laravel\Jobs\JobHandler;
 use KnowKit\Laravel\Jobs\JobIdentity;
@@ -36,6 +38,19 @@ final class KnowKitServiceProvider extends ServiceProvider
                 $registry->boot();
 
                 return $registry;
+            });
+        }
+        if (!$this->app->bound(ContextFactory::class)) {
+            $this->app->bind(abstract: ContextFactory::class, concrete: function (): ContextFactory {
+                $guard = $this->config()->get('knowkit.http.guard');
+                if ($guard !== null && (!is_string($guard) || trim($guard) === '')) {
+                    throw new DomainFailure(outcome: Outcome::Incompatible, errorCode: 'invalid_http_guard');
+                }
+
+                return new ContextFactory(
+                    identity: $this->app->make(HttpIdentity::class),
+                    guard: $guard,
+                );
             });
         }
 
@@ -62,7 +77,7 @@ final class KnowKitServiceProvider extends ServiceProvider
         }
         $manager = $this->app->make(KnowKitManager::class);
         foreach ($manager->enabledHttpRegistrars() as $entry) {
-            $this->registerRoutes($entry['id'], $entry['registrar']);
+            $this->registerRoutes($entry['id'], $entry['registrar'], $entry['guard']);
         }
     }
 
@@ -70,7 +85,7 @@ final class KnowKitServiceProvider extends ServiceProvider
     {
         $loaded = (new InstanceConfigLoader())->load(
             $this->config(),
-            fn (): AdapterRegistry => $this->app->make(AdapterRegistry::class),
+            fn (string $name): AdapterRegistry => $this->resolveAdapterRegistry($name),
         );
         $defaultName = $loaded['defaultName'];
         $configs = $loaded['instances'];
@@ -81,21 +96,27 @@ final class KnowKitServiceProvider extends ServiceProvider
                 continue;
             }
             $profile = $instanceConfig->profile;
+            $registry = $instanceConfig->adapterRegistry ?? $this->resolveAdapterRegistry($name);
             $instanceRegistry->register(
                 id: $instanceConfig->id,
                 profile: $profile,
                 preset: $instanceConfig->preset,
                 factory: fn (): KnowledgeInstance => $this->resolveKnowledgeInstance(
                     $name,
-                    $instanceConfig->id,
+                    $instanceConfig,
                     $profile,
-                    $instanceConfig->preset,
                     $defaultName,
                 ),
             );
+            AdapterBindings::registerForInstance(
+                container: $this->app,
+                instanceId: $instanceConfig->id,
+                profile: $profile,
+                registry: $registry,
+            );
             if ($name === $defaultName) {
                 $this->app->instance(abstract: HostProfile::class, instance: $profile);
-                AdapterBindings::register(container: $this->app, profile: $profile);
+                AdapterBindings::register(container: $this->app, profile: $profile, registry: $registry);
             }
         }
 
@@ -133,6 +154,21 @@ final class KnowKitServiceProvider extends ServiceProvider
         );
     }
 
+    private function resolveAdapterRegistry(string $name): AdapterRegistry
+    {
+        $key = "knowkit.instances.{$name}.adapter_registry";
+        if ($this->app->bound($key)) {
+            $resolved = $this->app->make($key);
+            if (!$resolved instanceof AdapterRegistry) {
+                throw new DomainFailure(outcome: Outcome::Incompatible, errorCode: 'invalid_adapter_registry');
+            }
+
+            return $resolved;
+        }
+
+        return $this->app->make(AdapterRegistry::class);
+    }
+
     private function resolveInstanceBinding(
         string $name,
         string $suffix,
@@ -154,9 +190,8 @@ final class KnowKitServiceProvider extends ServiceProvider
 
     private function resolveKnowledgeInstance(
         string $name,
-        InstanceId $instanceId,
+        InstanceConfig $instanceConfig,
         HostProfile $profile,
-        IsolationPreset $preset,
         string $defaultName,
     ): KnowledgeInstance {
         $facade = $this->resolveInstanceBinding(
@@ -172,18 +207,56 @@ final class KnowKitServiceProvider extends ServiceProvider
         }
 
         return new KnowledgeInstance(
-            id: $instanceId,
+            id: $instanceConfig->id,
             profile: $profile,
-            preset: $preset,
+            preset: $instanceConfig->preset,
             facade: $facade,
-            readiness: new ReadinessReport(
+            readiness: $this->resolveReadiness($name, $instanceConfig, $profile),
+        );
+    }
+
+    private function resolveReadiness(
+        string $name,
+        InstanceConfig $instanceConfig,
+        HostProfile $profile,
+    ): ReadinessReport {
+        $resolver = $instanceConfig->readinessResolver;
+        $resolverKey = "knowkit.instances.{$name}.readiness_resolver";
+        if ($resolver === null && $this->app->bound($resolverKey)) {
+            $bound = $this->app->make($resolverKey);
+            if (!$bound instanceof \Closure) {
+                throw new DomainFailure(outcome: Outcome::Incompatible, errorCode: 'invalid_readiness_resolver');
+            }
+            $resolver = $bound;
+        }
+        if ($resolver !== null) {
+            $report = $resolver($instanceConfig->id, $profile);
+            if (!$report instanceof ReadinessReport) {
+                throw new DomainFailure(outcome: Outcome::Incompatible, errorCode: 'invalid_readiness_resolver');
+            }
+
+            return $report;
+        }
+        if ($instanceConfig->verifiedProfileDigest !== null) {
+            $verified = hash_equals($instanceConfig->verifiedProfileDigest, $profile->digest()->value);
+
+            return new ReadinessReport(
                 installed: true,
                 enabled: true,
                 configured: true,
-                verified: true,
-                failed: false,
+                verified: $verified,
+                failed: !$verified,
                 unknown: false,
-            ),
+            );
+        }
+
+        return new ReadinessReport(
+            installed: true,
+            enabled: true,
+            configured: true,
+            verified: true,
+            failed: false,
+            unknown: false,
         );
     }
 
@@ -213,7 +286,7 @@ final class KnowKitServiceProvider extends ServiceProvider
         );
     }
 
-    private function registerRoutes(InstanceId $instanceId, mixed $class): void
+    private function registerRoutes(InstanceId $instanceId, mixed $class, ?string $guard = null): void
     {
         if (!is_string($class) || !is_a($class, RouteRegistrar::class, true)) {
             throw new DomainFailure(outcome: Outcome::Incompatible, errorCode: 'http_registrar_required');
@@ -235,6 +308,9 @@ final class KnowKitServiceProvider extends ServiceProvider
             }
             $seen[$id] = true;
             $route->defaults['knowkit_instance'] = $instanceId->value;
+            if ($guard !== null) {
+                $route->defaults['knowkit_guard'] = $guard;
+            }
             $route->middleware(AuthenticateContext::class);
         }
         if (!in_array(AuthenticateContext::class, $router->middlewarePriority, true)) {

@@ -82,6 +82,11 @@ final class HostProfile
         return new self($this->input->toWire()->with('quotas', $quotas), $registry, $validator);
     }
 
+    public function toBuilder(): HostProfileBuilder
+    {
+        return HostProfileBuilder::fromDocument($this->input->toWire());
+    }
+
     /** @return array{digest: string} */
     public function __debugInfo(): array
     {

@@ -3,11 +3,15 @@ declare(strict_types=1);
 
 namespace KnowKit\ContextCompilers\Compiler;
 
+use KnowKit\ContextCompilers\Codec\CodecRegistry;
+use KnowKit\ContextCompilers\Codec\ContextFormatCodec;
 use KnowKit\ContextCompilers\Compiler\Strategy\CompactNoCacheStrategy;
 use KnowKit\ContextCompilers\Compiler\Strategy\ExplicitBreakpointsStrategy;
 use KnowKit\ContextCompilers\Compiler\Strategy\ExplicitServerObjectStrategy;
 use KnowKit\ContextCompilers\Compiler\Strategy\ImplicitPrefixStrategy;
 use KnowKit\ContextCompilers\Compiler\Strategy\LocalRadixPrefixStrategy;
+use KnowKit\ContextCompilers\Contracts\CacheCompilationStrategy;
+use KnowKit\ContextCompilers\Contracts\HistorySanitizer;
 use KnowKit\ContextCompilers\Contracts\PromptCacheCompilerInterface;
 use KnowKit\ContextCompilers\Domain\CacheProfile;
 use KnowKit\ContextCompilers\Domain\CacheSemantics;
@@ -32,10 +36,35 @@ final readonly class PromptCacheCompiler implements PromptCacheCompilerInterface
 {
     private const DYNAMIC_PATTERN = '/[0-7][0-9A-HJKMNP-TV-Z]{25}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}|\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}/';
 
+    private HistorySanitizer $sanitizer;
+
+    /** @var array<string, CacheCompilationStrategy> */
+    private array $strategies;
+
+    /**
+     * @param array<string, CacheCompilationStrategy> $strategies Optional strategy overrides keyed by CacheSemantics->value.
+     */
     public function __construct(
-        private ThinkingBlockStripper $stripper = new ThinkingBlockStripper(),
+        ?HistorySanitizer $stripper = null,
         private CompactNoCacheStrategy $compact = new CompactNoCacheStrategy(),
+        array $strategies = [],
+        private ?CodecRegistry $codecs = null,
     ) {
+        $this->sanitizer = $stripper ?? new ThinkingBlockStripper();
+        $resolved = [
+            CacheSemantics::ExplicitServerObject->value => new ExplicitServerObjectStrategy(),
+            CacheSemantics::ExplicitBreakpoints->value => new ExplicitBreakpointsStrategy(),
+            CacheSemantics::ImplicitPrefix->value => new ImplicitPrefixStrategy(),
+            CacheSemantics::LocalRadixPrefix->value => new LocalRadixPrefixStrategy(),
+            CacheSemantics::CompactNoCache->value => $this->compact,
+        ];
+        foreach ($strategies as $key => $strategy) {
+            if (!array_key_exists($key, $resolved)) {
+                throw new \InvalidArgumentException('Unknown CacheSemantics strategy key: ' . $key);
+            }
+            $resolved[$key] = $strategy;
+        }
+        $this->strategies = $resolved;
     }
 
     public function compile(
@@ -59,11 +88,13 @@ final readonly class PromptCacheCompiler implements PromptCacheCompilerInterface
             throw new \InvalidArgumentException('expectedCohortCallsPerHour must be >= 0');
         }
 
+        $codec = $this->codecs?->resolve($profile->preferredCodec);
+
         $system = [];
         $static = [];
         $volatile = [];
         foreach ($stack->nodes as $node) {
-            $this->route($node, $system, $static, $volatile);
+            $this->route($node, $system, $static, $volatile, $codec);
         }
         $aliasMap = CitationAliasMap::fromEvidenceSet($evidence);
         $evidenceLines = [];
@@ -91,7 +122,7 @@ final readonly class PromptCacheCompiler implements PromptCacheCompilerInterface
 
         $canonicalTools = self::canonicalTools($tools);
         $historyBlocks = [];
-        foreach ($this->stripper->strip($history, $profile->stripPriorThinkingBlocks) as $message) {
+        foreach ($this->sanitizer->sanitize($history, $profile->stripPriorThinkingBlocks) as $message) {
             $role = $message['role'] ?? 'user';
             $content = $message['content'] ?? '';
             $text = is_string($content) ? $content : Jcs::canonicalize($content);
@@ -144,20 +175,15 @@ final readonly class PromptCacheCompiler implements PromptCacheCompilerInterface
             $envelope = $envelope->with(routingHints: $hints);
         }
 
+        self::assertDynamicFreePrefix($envelope);
         self::assertTrustBoundary($envelope);
 
         return $envelope;
     }
 
-    private function strategyFor(CacheSemantics $semantics): \KnowKit\ContextCompilers\Contracts\CacheCompilationStrategy
+    private function strategyFor(CacheSemantics $semantics): CacheCompilationStrategy
     {
-        return match ($semantics) {
-            CacheSemantics::ExplicitServerObject => new ExplicitServerObjectStrategy(),
-            CacheSemantics::ExplicitBreakpoints => new ExplicitBreakpointsStrategy(),
-            CacheSemantics::ImplicitPrefix => new ImplicitPrefixStrategy(),
-            CacheSemantics::LocalRadixPrefix => new LocalRadixPrefixStrategy(),
-            CacheSemantics::CompactNoCache => $this->compact,
-        };
+        return $this->strategies[$semantics->value];
     }
 
     /** ARCH-UNTRUSTED invariant, enforced on every strategy output. */
@@ -241,9 +267,14 @@ final readonly class PromptCacheCompiler implements PromptCacheCompilerInterface
      * @param list<CompiledBlock> $static
      * @param list<CompiledBlock> $volatile
      */
-    private function route(LayerNode $node, array &$system, array &$static, array &$volatile): void
-    {
-        $content = Jcs::canonicalize($node->ruleValues);
+    private function route(
+        LayerNode $node,
+        array &$system,
+        array &$static,
+        array &$volatile,
+        ?ContextFormatCodec $codec = null,
+    ): void {
+        $content = $codec !== null ? $codec->encode($node->ruleValues) : Jcs::canonicalize($node->ruleValues);
         $pinned = $node->deliveryMode === DeliveryMode::PinnedPrefix || $node->deliveryMode === DeliveryMode::SessionPinned;
         switch ($node->trustTier) {
             case TrustTier::TrustedDirective:

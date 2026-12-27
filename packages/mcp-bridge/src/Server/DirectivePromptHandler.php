@@ -13,7 +13,7 @@ use KnowKit\Domain\ValueGuard;
 use KnowKit\Port\AccessPolicy;
 use KnowKit\Port\Clock;
 
-final readonly class DirectivePromptHandler
+final readonly class DirectivePromptHandler implements McpPromptProvider
 {
     /** @var list<DirectiveArtifact> */
     private array $directives;
@@ -22,15 +22,30 @@ final readonly class DirectivePromptHandler
 
     /**
      * @param list<DirectiveArtifact> $directives
+     * @param (\Closure(AuthenticatedMcpContext): list<DirectiveArtifact>)|null $resolver
      */
     public function __construct(
         array $directives = [],
         ?AccessPolicy $accessPolicy = null,
         ?Clock $clock = null,
+        private ?\Closure $resolver = null,
     ) {
         ValueGuard::objects($directives, DirectiveArtifact::class);
         $this->directives = $directives;
         $this->policy = new McpPolicyGuard($accessPolicy, $clock);
+    }
+
+    /**
+     * Load directives dynamically per authenticated tenant/scope while preserving McpPolicyGuard enforcement.
+     *
+     * @param \Closure(AuthenticatedMcpContext): list<DirectiveArtifact> $resolver
+     */
+    public static function fromResolver(
+        \Closure $resolver,
+        ?AccessPolicy $accessPolicy = null,
+        ?Clock $clock = null,
+    ): self {
+        return new self([], $accessPolicy, $clock, $resolver);
     }
 
     /**
@@ -41,7 +56,7 @@ final readonly class DirectivePromptHandler
         $this->policy->authorizeKb($context, Operation::Navigate);
 
         $prompts = [];
-        foreach ($this->directives as $directive) {
+        foreach ($this->directivesFor($context) as $directive) {
             if (!$directive->tenantId->equals($context->scope->tenantId)) {
                 continue;
             }
@@ -72,7 +87,7 @@ final readonly class DirectivePromptHandler
     {
         $this->policy->authorizeKb($context, Operation::Navigate);
 
-        foreach ($this->directives as $directive) {
+        foreach ($this->directivesFor($context) as $directive) {
             if (!$directive->tenantId->equals($context->scope->tenantId)) {
                 continue;
             }
@@ -106,6 +121,18 @@ final readonly class DirectivePromptHandler
         }
 
         throw new DomainFailure(Outcome::Denied, 'prompt_not_found');
+    }
+
+    /** @return list<DirectiveArtifact> */
+    private function directivesFor(AuthenticatedMcpContext $context): array
+    {
+        if ($this->resolver === null) {
+            return $this->directives;
+        }
+        $resolved = ($this->resolver)($context);
+        ValueGuard::objects($resolved, DirectiveArtifact::class);
+
+        return $resolved;
     }
 
     private function promptName(DirectiveArtifact $directive): string

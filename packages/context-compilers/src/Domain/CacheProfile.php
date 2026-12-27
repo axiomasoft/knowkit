@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace KnowKit\ContextCompilers\Domain;
 
+use KnowKit\ContextCompilers\Codec\CodecRegistry;
 use KnowKit\Domain\Contract\ContractValidator;
 use KnowKit\Domain\Contract\ContractViolation;
 use KnowKit\Domain\Contract\HashDomain;
@@ -11,7 +12,7 @@ use KnowKit\Domain\Sha256;
 
 final readonly class CacheProfile
 {
-    private const CODECS = ['toon', 'compact_markdown', 'canonical_json'];
+    public const BUILTIN_CODECS = ['toon', 'compact_markdown', 'canonical_json'];
 
     public function __construct(
         public string $profileId,
@@ -26,6 +27,7 @@ final readonly class CacheProfile
         public bool $discountsToolTokens,
         public bool $stripPriorThinkingBlocks,
         public string $preferredCodec,
+        ?CodecRegistry $codecs = null,
     ) {
         if (preg_match('/^[a-z][a-z0-9-]{0,62}[a-z0-9]$/D', $profileId) !== 1) {
             throw new \InvalidArgumentException('Invalid cache profileId');
@@ -36,13 +38,25 @@ final readonly class CacheProfile
         self::assertRange($writeCostBps, 10000, 50000, 'writeCostBps');
         self::assertRange($hourlyStorageBps, 0, 100000, 'hourlyStorageBps');
         self::assertRange($ttlSeconds, 0, 86400, 'ttlSeconds');
-        if (!in_array($preferredCodec, self::CODECS, true)) {
+        if ($codecs !== null) {
+            if (!self::isValidCodecId($preferredCodec) || !$codecs->has($preferredCodec)) {
+                throw new \InvalidArgumentException('Invalid preferredCodec');
+            }
+        } elseif (!in_array($preferredCodec, self::BUILTIN_CODECS, true)) {
             throw new \InvalidArgumentException('Invalid preferredCodec');
         }
     }
 
-    public static function fromWire(JsonObject $wire, ?ContractValidator $validator = null): self
+    public static function isValidCodecId(string $codecId): bool
     {
+        return preg_match('/^[a-z][a-z0-9_-]{0,63}$/D', $codecId) === 1;
+    }
+
+    public static function fromWire(
+        JsonObject $wire,
+        ?ContractValidator $validator = null,
+        ?CodecRegistry $codecs = null,
+    ): self {
         if ($validator !== null) {
             $errors = $validator->validateValue($wire, 'urn:knowkit:schema:cache-profile:1.0');
             if ($errors !== []) {
@@ -95,6 +109,7 @@ final readonly class CacheProfile
             discountsToolTokens: $discountsToolTokens,
             stripPriorThinkingBlocks: $stripPriorThinkingBlocks,
             preferredCodec: $preferredCodec,
+            codecs: $codecs,
         );
     }
 

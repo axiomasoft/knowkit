@@ -6,11 +6,11 @@ namespace KnowKit\Application\Retrieval\Rerank;
 
 use KnowKit\Application\Access\AccessContext;
 use KnowKit\Application\Access\PolicyChecks;
-use KnowKit\Application\Retrieval\Selection\BoundedSelector;
 use KnowKit\Domain as D;
 use KnowKit\Domain\Contract\ContractValidator;
 use KnowKit\Domain\Contract\Jcs;
 use KnowKit\Domain\Contract\JsonObject;
+use KnowKit\Port\ReferenceSelector;
 use KnowKit\Port\RerankTransport;
 
 /** Processing permission and provider consent are separate from later fresh disclosure. */
@@ -19,7 +19,7 @@ final readonly class ConstrainedRerank
     public function __construct(
         private RerankTransport $transport,
         private PolicyChecks $policy,
-        private BoundedSelector $selector,
+        private ReferenceSelector $selector,
         private ContractValidator $validator,
     ) {}
 
@@ -39,12 +39,73 @@ final readonly class ConstrainedRerank
         if ($documents === []) {
             return new D\CandidateList($input->scope, []);
         }
+
+        return $this->transmitAndSubset($context, $input->scope, $query, $documents, $profile, $currentBinding);
+    }
+
+    /**
+     * Multi-corpus variant verifying each candidate against its owning SearchCorpus before bounded rerank egress.
+     *
+     * @param array<string, D\SearchCorpus> $corporaByChunkId
+     */
+    public function applyMultiCorpus(
+        AccessContext $context,
+        array $corporaByChunkId,
+        D\CandidateList $input,
+        D\QueryBinding $query,
+        D\RerankProfile $profile,
+        \Closure $currentBinding,
+    ): D\CandidateList {
+        $documents = [];
+        $bytes = 0;
+        $assets = [];
+        foreach ($input->candidates as $candidate) {
+            $id = $candidate->ref->chunkId->value;
+            $corpus = $corporaByChunkId[$id]
+                ?? throw new D\DomainFailure(D\Outcome::Incompatible, 'candidate_not_in_manifest');
+            $corpus->assertBinding($context->scope());
+            $corpus->scope->assertCandidate($candidate->ref);
+            $unit = $corpus->inventory->unit($candidate->ref);
+            $text = $unit->budgetText();
+            $textLen = strlen($text);
+            $nextAssets = $assets;
+            foreach ($unit->assetKeys as $key) {
+                $nextAssets[$key] = true;
+            }
+            if (
+                count($documents) >= $query->limits->maxFragments
+                || $textLen > $query->limits->maxBytesPerFragment
+                || $bytes + $textLen > $query->limits->maxBytes
+                || count($nextAssets) > $query->limits->maxAssets
+            ) {
+                continue;
+            }
+            $documents[] = new D\RerankDocument($candidate->ref, $unit->chunk->text());
+            $bytes += $textLen;
+            $assets = $nextAssets;
+        }
+        if ($documents === []) {
+            return new D\CandidateList($input->scope, []);
+        }
+
+        return $this->transmitAndSubset($context, $input->scope, $query, $documents, $profile, $currentBinding);
+    }
+
+    /** @param list<D\RerankDocument> $documents */
+    private function transmitAndSubset(
+        AccessContext $context,
+        D\AuthorizedSearchScope $scope,
+        D\QueryBinding $query,
+        array $documents,
+        D\RerankProfile $profile,
+        \Closure $currentBinding,
+    ): D\CandidateList {
         $request = $this->request($query->original, $documents, $profile);
         $contents = [$query->original->text(), ...array_map(static fn (D\RerankDocument $doc): string => $doc->text(), $documents)];
         $output = $this->policy->transmit($context, $request, $contents, $currentBinding,
             fn (): array => $this->transport->rerank($query->original, $documents, $profile));
 
-        return $this->subset(new D\CandidateList($input->scope, array_map(
+        return $this->subset(new D\CandidateList($scope, array_map(
             static fn (D\RerankDocument $doc, int $index): D\Candidate => new D\Candidate($doc->ref, $index + 1),
             $documents, array_keys($documents),
         )), $output);

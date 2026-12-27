@@ -36,6 +36,11 @@ final readonly class UtcInstant implements \Stringable
         return new self($this->instant->modify(sprintf('%+d seconds', $seconds))->format('Y-m-d\TH:i:s.u\Z'));
     }
 
+    public function unixTimestamp(): int
+    {
+        return $this->instant->getTimestamp();
+    }
+
     public function __toString(): string
     {
         return $this->value;

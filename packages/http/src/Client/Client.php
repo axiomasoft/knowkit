@@ -12,12 +12,16 @@ use KnowKit\Http\Server\Response as WireResponse;
 
 final readonly class Client
 {
+    private RetryPolicy $retryPolicy;
+
     public function __construct(
         private Transport $transport,
         private Time $time = new SystemTime(),
         private Options $options = new Options(),
         private Contract $contract = new Contract(),
-    ) {}
+    ) {
+        $this->retryPolicy = $options->effectiveRetryPolicy();
+    }
 
     public function execute(Call $call): Response
     {
@@ -26,12 +30,13 @@ final readonly class Client
         $deadline = $this->time->milliseconds() + $this->options->timeoutMs;
         for ($attempt = 1; ; ++$attempt) {
             try {
-                [$response, $delay] = $this->exchange(request: $request, call: $call, deadline: $deadline);
+                [$response, $delay] = $this->exchange(request: $request, call: $call, deadline: $deadline, attempt: $attempt);
             } catch (TransportFailure $failure) {
-                if (!$this->canRetry(call: $call, attempt: $attempt, deadline: $deadline, delay: $this->options->retryDelayMs)) {
+                $retryDelay = $this->retryPolicy->delayMs($attempt);
+                if (!$this->canRetry(call: $call, attempt: $attempt, deadline: $deadline, delay: $retryDelay)) {
                     throw $failure;
                 }
-                $this->time->sleep($this->options->retryDelayMs);
+                $this->time->sleep($retryDelay);
                 continue;
             }
             if (!$this->retryResponse($response) || $delay === null
@@ -43,7 +48,7 @@ final readonly class Client
     }
 
     /** @return array{Response, ?int} */
-    private function exchange(Request $request, Call $call, int $deadline): array
+    private function exchange(Request $request, Call $call, int $deadline, int $attempt): array
     {
         $remaining = $deadline - $this->time->milliseconds();
         if ($remaining <= 0) {
@@ -58,7 +63,7 @@ final readonly class Client
             throw new VersionMismatch();
         }
 
-        return [$response, $this->retryDelay($wire)];
+        return [$response, $this->retryDelay($wire, $attempt)];
     }
 
     public function search(D\Query $query, D\Limit $limit, D\Ulid $requestId): Response
@@ -100,16 +105,16 @@ final readonly class Client
         return $response->status === 429 || ($response->status === 503 && $response->retryable);
     }
 
-    private function retryDelay(WireResponse $response): ?int
+    private function retryDelay(WireResponse $response, int $attempt): ?int
     {
         $after = Response::header(wire: $response, name: 'Retry-After');
         if ($after === null) {
-            return $this->options->retryDelayMs;
+            return $this->retryPolicy->delayMs($attempt);
         }
         if (preg_match('/^[0-9]{1,5}$/D', $after) !== 1 || (int) $after > 60) {
             return null;
         }
 
-        return max($this->options->retryDelayMs, (int) $after * 1000);
+        return $this->retryPolicy->delayMs($attempt, (int) $after * 1000);
     }
 }

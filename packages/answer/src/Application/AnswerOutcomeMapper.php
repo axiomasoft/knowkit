@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace KnowKit\Answer\Application;
 
 use KnowKit\Answer\Domain as A;
+use KnowKit\Answer\Port\OutputVerifier;
 use KnowKit\Domain as D;
 use KnowKit\Domain\Contract\JsonObject;
 use KnowKit\Domain\Contract\StrictJson;
@@ -15,6 +16,7 @@ final readonly class AnswerOutcomeMapper
     public function __construct(
         private CitationValidator $citations,
         private ?Tokenizer $tokenizer = null,
+        private ?OutputVerifier $outputVerifier = null,
     ) {
     }
 
@@ -91,9 +93,20 @@ final readonly class AnswerOutcomeMapper
             return $this->refused($request, $result, $usageRef, A\RefusalReason::InvalidCitation);
         }
 
+        $answered = new A\AnsweredContent($wire->get('text'), $citations, $binding->bindingDigest, $evidence->set->digest());
+        if ($this->outputVerifier !== null) {
+            try {
+                $refusal = $this->outputVerifier->verify($request, $evidence, $answered);
+            } catch (\Throwable) {
+                return $this->refused($request, $result, $usageRef, A\RefusalReason::InvalidOutput);
+            }
+            if ($refusal !== null) {
+                return $this->refused($request, $result, $usageRef, $refusal);
+            }
+        }
+
         return new A\AnswerOutcome(A\OutcomeCode::Answered, $request->invocationRef(), A\DispatchCertainty::Sent,
-            $result->observedModelRef, $usageRef, $result->fixture,
-            new A\AnsweredContent($wire->get('text'), $citations, $binding->bindingDigest, $evidence->set->digest()));
+            $result->observedModelRef, $usageRef, $result->fixture, $answered);
     }
 
     private function refused(A\AnswerRequest $request, A\TransportResult $result, string $usageRef, A\RefusalReason $reason): A\AnswerOutcome
