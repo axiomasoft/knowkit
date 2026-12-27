@@ -68,8 +68,9 @@ def text_for(ir: dict, span: dict, block_id: str) -> str:
     lo, hi = span["byteStart"], span["byteEnd"]
     if not 0 <= lo < hi <= len(raw):
         raise Refusal("structure_text_mismatch")
+    if (raw[lo] & 0xC0) == 0x80 or (hi < len(raw) and (raw[hi] & 0xC0) == 0x80):
+        raise Refusal("structure_utf8_boundary")
     try:
-        raw[:lo].decode("utf-8")
         return raw[lo:hi].decode("utf-8")
     except UnicodeError:
         raise Refusal("structure_utf8_boundary") from None

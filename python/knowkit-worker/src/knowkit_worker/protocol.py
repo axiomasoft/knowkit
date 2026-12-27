@@ -10,7 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -165,7 +165,10 @@ def _canonical(value: Any) -> bytes:
         return json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
     if isinstance(value, list):
         return b"[" + b",".join(_canonical(item) for item in value) + b"]"
-    keys = sorted(value, key=lambda key: key.encode("utf-16-be"))
+    if all(key.isascii() for key in value):
+        keys = sorted(value)
+    else:
+        keys = sorted(value, key=lambda key: key.encode("utf-16-be"))
     return b"{" + b",".join(_canonical(key) + b":" + _canonical(value[key]) for key in keys) + b"}"
 
 
@@ -187,20 +190,26 @@ class Contracts:
         schemas = [decode(p.read_bytes()) for p in sorted(directory.glob("*.schema.json"))]
         self.schemas = {s["$id"]: s for s in schemas}
         self.registry = Registry().with_resources((s["$id"], Resource.from_contents(s)) for s in schemas)
-        self._validators = {s["$id"]: Draft202012Validator(s, registry=self.registry) for s in schemas}
+        self._validators: dict[str, Draft202012Validator] = {}
 
     def validate(self, value: dict[str, Any], name: str) -> None:
         schema_id = f"urn:knowkit:schema:{name}:1.0"
         schema = self.schemas[schema_id]
         if value.get("schemaVersion") != schema["x-knowkit-schemaVersion"]:
             raise Refusal("unsupported_schema_version")
-        if not self._validators[schema_id].is_valid(value):
+        validator = self._validators.get(schema_id)
+        if validator is None:
+            validator = Draft202012Validator(schema, registry=self.registry)
+            self._validators[schema_id] = validator
+        if not validator.is_valid(value):
             raise Refusal("schema_mismatch")
 
 
 @dataclass(frozen=True)
 class Envelope:
     value: dict[str, Any]
+    _verified_source: bytes | None = field(default=None, repr=False, compare=False)
+    _verified_source_digest: str | None = field(default=None, repr=False, compare=False)
 
     @classmethod
     def parse(cls, data: bytes, contracts: Contracts) -> Envelope:
@@ -225,14 +234,30 @@ class Envelope:
             raise Refusal("stale_lease", "denied")
         return cls(value)
 
-    def result(self, ir: dict[str, Any], ir_bytes: bytes) -> dict[str, Any]:
+    def verify_source(self, source: bytes, *, outcome: str = "incompatible") -> Envelope:
+        expected = self.value["inputDigest"]
+        if self._verified_source is source and self._verified_source_digest == expected:
+            return self
+        if sha256(source) != expected:
+            raise Refusal("input_digest_mismatch", outcome)
+        return Envelope(self.value, _verified_source=source, _verified_source_digest=expected)
+
+    def assert_input_digest(self, source: bytes, *, outcome: str = "incompatible") -> None:
+        expected = self.value["inputDigest"]
+        if self._verified_source is source and self._verified_source_digest == expected:
+            return
+        if sha256(source) != expected:
+            raise Refusal("input_digest_mismatch", outcome)
+
+    def result(self, ir: dict[str, Any], ir_bytes: bytes, *, compute_digest: bool = True) -> dict[str, Any]:
         fields = ("jobId", "attemptId", "tenantId", "sourceId", "sourceVersionId",
                   "fence", "sourceEpoch", "profileFingerprint")
         result = {k: self.value[k] for k in fields}
         result.update(schemaVersion="worker-result-1.0", status=ir["coverage"]["state"],
                       irPath="ir.json", irDigest=sha256(ir_bytes), irByteLength=str(len(ir_bytes)),
                       assets=[], coverage=ir["coverage"], diagnostics=[])
-        result["resultDigest"] = fingerprint("knowkit:worker-result:v1", result)
+        if compute_digest:
+            result["resultDigest"] = fingerprint("knowkit:worker-result:v1", result)
         return result
 
 

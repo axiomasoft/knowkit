@@ -85,14 +85,31 @@ def diagnostic(code: str, severity: str = "warning") -> dict[str, Any]:
 def preflight(document: Any) -> list[dict[str, Any]]:
     import pypdfium2 as pdfium
 
+    cached_scans = getattr(document, "_knowkit_page_scan", None)
+    use_cached = isinstance(cached_scans, list) and len(cached_scans) == len(document)
     pages: list[dict[str, Any]] = []
     for index in range(len(document)):
         page = document[index]
         try:
-            objects, truncated = inspect_objects(page)
-            raster: bool | None = any(obj.type == pdfium.raw.FPDF_PAGEOBJ_IMAGE for obj in objects)
-            if truncated and not raster:
-                raster = None  # Absence cannot be established for unvisited descendants.
+            if use_cached:
+                scan = cached_scans[index]
+                size = scan["size"]
+                rotation = scan["rotation"]
+                has_objects = scan["has_objects"]
+                raster: bool | None = scan["raster"]
+                truncated = scan["truncated"]
+                visuals_non_text = scan["visuals_non_text"]
+                image_bounds = scan["image_bounds"]
+            else:
+                objects, truncated = inspect_objects(page)
+                has_objects = bool(objects)
+                raster = any(obj.type == pdfium.raw.FPDF_PAGEOBJ_IMAGE for obj in objects)
+                if truncated and not raster:
+                    raster = None  # Absence cannot be established for unvisited descendants.
+                visuals_non_text = any(obj.type != pdfium.raw.FPDF_PAGEOBJ_TEXT for obj in objects)
+                size = page.get_size()
+                rotation = page.get_rotation()
+                image_bounds = None
             textpage = page.get_textpage()
             try:
                 native_text = textpage.get_text_range()
@@ -102,11 +119,16 @@ def preflight(document: Any) -> list[dict[str, Any]]:
             annotations = pdfium.raw.FPDFPage_GetAnnotCount(page) > 0
             if label is not None and len(label) > 64:
                 raise Refusal("invalid_page_label")
-            pages.append(dict(size=page.get_size(), rotation=page.get_rotation(),
-                              objects=bool(objects) or annotations, raster=raster, truncated=truncated,
-                              visuals=annotations or any(obj.type != pdfium.raw.FPDF_PAGEOBJ_TEXT for obj in objects),
-                              nativeText=bool(native_text.strip()),
-                              label=label))
+            entry: dict[str, Any] = dict(
+                size=size, rotation=rotation,
+                objects=has_objects or annotations, raster=raster, truncated=truncated,
+                visuals=annotations or visuals_non_text,
+                nativeText=bool(native_text.strip()),
+                label=label,
+            )
+            if image_bounds is not None:
+                entry["imageBounds"] = image_bounds
+            pages.append(entry)
         finally:
             page.close()
     return pages
@@ -124,29 +146,58 @@ def _map_native_items(
     item_mappers: Sequence[ItemMapper] = (),
 ) -> None:
     text_bytes = 0
-    # UTF-8 length of each page, kept outside the IR. Pages start empty.
+    # UTF-8 length and string buffers per page, kept outside the IR. Pages start empty.
     page_bytes = [0] * len(pages)
+    page_parts: list[list[str]] = [[] for _ in pages]
+
+    def flush_page(idx: int) -> None:
+        if page_parts[idx]:
+            existing = pages[idx]["text"]
+            pages[idx]["text"] = existing + "".join(page_parts[idx]) if existing else "".join(page_parts[idx])
+            page_parts[idx].clear()
+
+    def flush_all() -> None:
+        for idx in range(len(pages)):
+            if page_parts[idx]:
+                flush_page(idx)
+
     for item, level in native.iterate_items():
-        handled_by_custom = False
-        for mapper in item_mappers:
-            if mapper(item, level, pages, metadata, blocks, max_output_bytes, missing, diagnostics, structured):
-                page_bytes = [len(p["text"].encode("utf-8")) for p in pages]
-                text_bytes = sum(page_bytes)
-                if text_bytes > max_output_bytes:
-                    raise Refusal("output_limit")
-                handled_by_custom = True
-                break
-        if handled_by_custom:
-            continue
-        if structured and str(item.label) == "table" and map_table(
-                item, pages, metadata, blocks, max_output_bytes, missing, diagnostics):
-            # Pinned Docling cells do not report explicit unit/note/header
-            # associations or cross-item continuity. Do not invent them.
-            page_no = item.prov[0].page_no - 1
-            page_bytes[page_no] = len(pages[page_no]["text"].encode("utf-8"))
-            missing.update(("table_header_associations", "table_units", "table_notes", "table_continuity"))
-            diagnostics.append(diagnostic("table_associations_unavailable"))
-            continue
+        if item_mappers:
+            flush_all()
+            handled_by_custom = False
+            for mapper in item_mappers:
+                if mapper(item, level, pages, metadata, blocks, max_output_bytes, missing, diagnostics, structured):
+                    page_bytes = [len(p["text"].encode("utf-8")) for p in pages]
+                    text_bytes = sum(page_bytes)
+                    if text_bytes > max_output_bytes:
+                        raise Refusal("output_limit")
+                    handled_by_custom = True
+                    break
+            if handled_by_custom:
+                continue
+        if structured and str(item.label) == "table":
+            prov_list = getattr(item, "prov", None)
+            if prov_list and len(prov_list) == 1 and 1 <= prov_list[0].page_no <= len(pages):
+                table_page_idx = prov_list[0].page_no - 1
+                flush_page(table_page_idx)
+                t_page_bytes: int | None = page_bytes[table_page_idx]
+                t_other_bytes: int | None = text_bytes - page_bytes[table_page_idx]
+            else:
+                t_page_bytes = None
+                t_other_bytes = None
+            if map_table(
+                    item, pages, metadata, blocks, max_output_bytes, missing, diagnostics,
+                    page_byte_len=t_page_bytes, other_bytes=t_other_bytes):
+                # Pinned Docling cells do not report explicit unit/note/header
+                # associations or cross-item continuity. Do not invent them.
+                page_no = item.prov[0].page_no - 1
+                old_len = page_bytes[page_no]
+                new_len = len(pages[page_no]["text"].encode("utf-8"))
+                page_bytes[page_no] = new_len
+                text_bytes += new_len - old_len
+                missing.update(("table_header_associations", "table_units", "table_notes", "table_continuity"))
+                diagnostics.append(diagnostic("table_associations_unavailable"))
+                continue
         text = getattr(item, "text", "")
         if not text:
             if str(item.label) == "table":
@@ -165,8 +216,9 @@ def _map_native_items(
         for prov in item.prov:
             if not 1 <= prov.page_no <= len(pages):
                 raise Refusal("native_page_mismatch")
-            page = pages[prov.page_no - 1]
-            width, height = metadata[prov.page_no - 1]["size"]
+            page_idx = prov.page_no - 1
+            page = pages[page_idx]
+            width, height = metadata[page_idx]["size"]
             coordinates = prov.bbox.to_top_left_origin(height).as_tuple()
             geometry = bbox(coordinates, width, height)
             lo, hi = prov.charspan
@@ -177,9 +229,10 @@ def _map_native_items(
             text_bytes += len(encoded) + 1
             if text_bytes > max_output_bytes:
                 raise Refusal("output_limit")
-            start = page_bytes[prov.page_no - 1]
-            page_bytes[prov.page_no - 1] = start + len(encoded) + 1
-            page["text"] += piece
+            start = page_bytes[page_idx]
+            page_bytes[page_idx] = start + len(encoded) + 1
+            page_parts[page_idx].append(piece)
+            page_parts[page_idx].append("\n")
             block_id = f"block-{len(blocks) + 1}"
             span = dict(kind="page", blockId=block_id, pageId=page["pageId"],
                         physicalNo=page["physicalNo"], printedLabel=page["printedLabel"],
@@ -192,7 +245,7 @@ def _map_native_items(
             blocks.append(dict(blockId=block_id, kind=block_kind, parentId=None,
                                order=len(blocks), origin="source", spans=[span],
                                provenance=dict(kind="verbatim", supportingRefs=[])))
-            page["text"] += "\n"
+    flush_all()
 
 
 def _finalize_pages_and_previews(
@@ -310,10 +363,11 @@ def _assemble_ir(
         raise Refusal("profile_mismatch")
     if len(ir["coverage"]["diagnostics"]) > 1024:
         ir["coverage"]["diagnostics"] = ir["coverage"]["diagnostics"][:1024]
+    ir_bytes = canonical(ir)
     if (len(assets) > job["limits"]["maxAssets"]
-            or len(canonical(ir)) + sum(len(a.data) for a in assets) > int(job["limits"]["maxOutputBytes"])):
+            or len(ir_bytes) + sum(len(a.data) for a in assets) > int(job["limits"]["maxOutputBytes"])):
         raise Refusal("output_limit")
-    return ParsedDocument(ir, tuple(assets))
+    return ParsedDocument(ir, tuple(assets), ir_bytes=ir_bytes)
 
 
 def map_document(

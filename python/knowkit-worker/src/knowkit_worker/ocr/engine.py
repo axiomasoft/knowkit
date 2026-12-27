@@ -46,20 +46,15 @@ def diagnostic(ir: dict[str, Any], page_id: str, code: str, severity: str = "war
     ir["coverage"]["diagnostics"].append(dict(segmentId=page_id, code=code, severity=severity))
 
 
-def regions(page: Any) -> list[tuple[float, float, float, float]]:
-    """PDFium object coordinates -> displayed top-left coordinates, once."""
-    import pypdfium2 as pdfium
-
-    width, height = page.get_size()
-    rotation = page.get_rotation()
+def _regions_from_bounds(
+    image_bounds: list[tuple[float, float, float, float]],
+    width: float,
+    height: float,
+    rotation: int,
+) -> list[tuple[float, float, float, float]]:
     result: list[tuple[float, float, float, float]] = []
-    objects, truncated = inspect_objects(page)
-    if truncated:
-        raise Refusal("page_object_depth_limit")
-    for obj in objects:
-        if obj.type != pdfium.raw.FPDF_PAGEOBJ_IMAGE:
-            continue
-        left, bottom, right, top = obj.get_bounds()
+    seen: set[tuple[float, float, float, float]] = set()
+    for left, bottom, right, top in image_bounds:
         coordinates = {
             0: (left, height - top, right, height - bottom),
             90: (bottom, left, top, right),
@@ -68,9 +63,27 @@ def regions(page: Any) -> list[tuple[float, float, float, float]]:
         }[rotation]
         # A clipped/out-of-page raster cannot certify full region coverage.
         bbox(coordinates, width, height)
-        if coordinates not in result:
+        if coordinates not in seen:
+            seen.add(coordinates)
             result.append(coordinates)
     return sorted(result, key=lambda box: (box[1], box[0], box[3], box[2]))
+
+
+def regions(page: Any) -> list[tuple[float, float, float, float]]:
+    """PDFium object coordinates -> displayed top-left coordinates, once."""
+    import pypdfium2 as pdfium
+
+    width, height = page.get_size()
+    rotation = page.get_rotation()
+    objects, truncated = inspect_objects(page)
+    if truncated:
+        raise Refusal("page_object_depth_limit")
+    image_bounds = [
+        obj.get_bounds()
+        for obj in objects
+        if obj.type == pdfium.raw.FPDF_PAGEOBJ_IMAGE
+    ]
+    return _regions_from_bounds(image_bounds, width, height, rotation)
 
 
 def cli_model(
@@ -158,6 +171,8 @@ def append_word(
     *,
     source_boxes: list[dict[str, Any]] | None = None,
     confidence_threshold: int = DEFAULT_OCR_CONFIDENCE_THRESHOLD,
+    page_parts: list[str] | None = None,
+    page_byte_len: list[int] | None = None,
 ) -> bool:
     confidence = Decimal(str(row.conf))
     if not confidence.is_finite() or not 0 <= confidence <= 100:
@@ -182,12 +197,19 @@ def append_word(
     text = str(row.text)
     if not text.strip():
         return False
-    start = len(page["text"].encode())
-    page["text"] += text + "\n"
+    encoded_len = len(text.encode())
+    if page_parts is not None and page_byte_len is not None:
+        start = page_byte_len[0]
+        page_parts.append(text)
+        page_parts.append("\n")
+        page_byte_len[0] = start + encoded_len + 1
+    else:
+        start = len(page["text"].encode())
+        page["text"] += text + "\n"
     ir["blocks"].append(dict(blockId=block_id, kind="text", parentId=None,
         order=len(ir["blocks"]), origin="ocr", spans=[dict(kind="page", blockId=block_id,
         pageId=page["pageId"], physicalNo=page["physicalNo"], printedLabel=page["printedLabel"],
-        byteStart=start, byteEnd=start + len(text.encode()), bbox=box)],
+        byteStart=start, byteEnd=start + encoded_len, bbox=box)],
         provenance=dict(kind="verbatim", supportingRefs=[f"page-preview-{page['physicalNo']}"])))
     return confidence_tenths < confidence_threshold
 
@@ -224,29 +246,51 @@ def process_regions(
                 diagnostic(ir, page["pageId"], "ocr_assets_missing")
         return
     model = cli_model(language, root, scale=tuning.scale, psm=tuning.psm, threads=tuning.threads)
+    max_output_bytes = int(job["limits"]["maxOutputBytes"])
+    approx_bytes: int | None = None
     for index, (page, meta) in enumerate(zip(ir["pages"], metadata)):
         if not meta["raster"] or index >= job["limits"]["maxPages"]:
             continue
+        if approx_bytes is None:
+            approx_bytes = len(canonical(ir))
         native = document[index]
         try:
-            boxes = regions(native)
+            image_bounds = meta.get("imageBounds")
+            if image_bounds is not None and not meta.get("truncated", False):
+                boxes = _regions_from_bounds(image_bounds, *meta["size"], meta["rotation"])
+            else:
+                boxes = regions(native)
             if len(boxes) > tuning.max_regions_per_page:
                 raise Refusal("ocr_region_limit")
             if len(boxes) > 1:
                 diagnostic(ir, page["pageId"], "ocr_region_order_unverified")
-            dimensions(*native.get_size(), tuning.scale)
+                approx_bytes += 256
+            size = meta["size"] if "size" in meta else native.get_size()
+            dimensions(*size, tuning.scale)
             image = Image.open(BytesIO(page_png(native, tuning.scale)))
             try:
                 for coordinates in boxes:
+                    text_before = len(page["text"])
+                    blocks_before = len(ir["blocks"])
+                    diags_before = len(ir["coverage"]["diagnostics"])
                     process_region(
-                        ir, page, image, coordinates, native.get_size(), model, language,
+                        ir, page, image, coordinates, size, model, language,
                         int(job["limits"]["tempBytes"]), fingerprint,
                         confidence_threshold=tuning.confidence_threshold,
                         expected_script=expected_script,
                         languages=languages,
                     )
-                    if len(canonical(ir)) > int(job["limits"]["maxOutputBytes"]):
-                        raise Refusal("output_limit")
+                    added_chars = len(page["text"]) - text_before
+                    added_blocks = len(ir["blocks"]) - blocks_before
+                    added_diags = len(ir["coverage"]["diagnostics"]) - diags_before
+                    # Conservative upper bound: each char <= 6 JSON bytes (\uXXXX),
+                    # each OCR block < 1024 bytes, each diagnostic < 256 bytes, status delta <= 16.
+                    approx_bytes += added_chars * 6 + added_blocks * 1024 + added_diags * 256 + 16
+                    if approx_bytes > max_output_bytes:
+                        exact_bytes = len(canonical(ir))
+                        if exact_bytes > max_output_bytes:
+                            raise Refusal("output_limit")
+                        approx_bytes = exact_bytes
             finally:
                 image.close()
         finally:
@@ -270,12 +314,18 @@ def process_region(
 ) -> None:
     crop_box = tuple(round(value * image.size[i % 2] / size[i % 2]) for i, value in enumerate(coordinates))
     crop = image.crop(crop_box)
+    page_parts: list[str] = [page["text"]] if page["text"] else []
+    initial_parts = len(page_parts)
+    page_byte_len = [len(page["text"].encode())]
     try:
-        rows, _orientation, issue = recognize(
-            model, crop, language, temp_bytes,
-            expected_script=expected_script,
-            languages=languages,
-        )
+        if expected_script is None and languages is None:
+            rows, _orientation, issue = recognize(model, crop, language, temp_bytes)
+        else:
+            rows, _orientation, issue = recognize(
+                model, crop, language, temp_bytes,
+                expected_script=expected_script,
+                languages=languages,
+            )
         low_confidence = False
         source_boxes = _source_boxes(ir, page["pageId"])
         for row in rows:
@@ -285,11 +335,15 @@ def process_region(
                 ir, page, row, crop_box, image.size, crop.size, language, fingerprint,
                 source_boxes=source_boxes,
                 confidence_threshold=confidence_threshold,
+                page_parts=page_parts,
+                page_byte_len=page_byte_len,
             )
     except subprocess.CalledProcessError:
         rows, issue = [], "ocr_backend_failed"
         low_confidence = False
     finally:
+        if len(page_parts) > initial_parts:
+            page["text"] = "".join(page_parts)
         crop.close()
     if issue:
         diagnostic(ir, page["pageId"], issue)
@@ -410,6 +464,7 @@ def _parse(
                     languages=languages,
                 )
             finalize(ir, metadata, job)
-            if len(canonical(ir)) + sum(len(a.data) for a in parsed.assets) > int(job["limits"]["maxOutputBytes"]):
+            ir_bytes = canonical(ir)
+            if len(ir_bytes) + sum(len(a.data) for a in parsed.assets) > int(job["limits"]["maxOutputBytes"]):
                 raise Refusal("output_limit")
-            return parsed
+            return ParsedDocument(ir, parsed.assets, ir_bytes=ir_bytes)

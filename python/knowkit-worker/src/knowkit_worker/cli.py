@@ -24,8 +24,7 @@ def run_job(path: str, profiles: Mapping[str, Profile] | ProfileRegistry, contra
     envelope = Envelope.parse(read_regular(Path("/input"), "job.json", 65536, True), contracts)
     job = envelope.value
     source = read_regular(Path("/input"), job["inputPath"][len("/input/"):], MAX_INPUT, True)
-    if sha256(source) != job["inputDigest"]:
-        raise Refusal("input_digest_mismatch")
+    envelope = envelope.verify_source(source)
     profile = lookup(job["parserProfile"], job["parserSignature"], profiles)
     parsed = profile.parse(source, envelope)
     ir = parsed.ir
@@ -39,8 +38,8 @@ def run_job(path: str, profiles: Mapping[str, Profile] | ProfileRegistry, contra
         raise Refusal("output_limit")
     if ir["coverage"]["state"] not in ("complete", "partial"):
         raise Refusal("incomplete_result")
-    ir_bytes = canonical(ir)
-    result = envelope.result(ir, ir_bytes)
+    ir_bytes = parsed.ir_bytes if parsed.ir_bytes is not None else canonical(ir)
+    result = envelope.result(ir, ir_bytes, compute_digest=False)
     result["diagnostics"] = ir["coverage"]["diagnostics"]
     paths = {"ir.json", "result.json"}
     for asset in parsed.assets:

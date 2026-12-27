@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any, Callable
 
-from ...protocol import Envelope, Refusal, sha256
+from ...protocol import Envelope, Refusal
 from .qualification import verify_dependencies, verify_models
 
 
@@ -22,8 +22,7 @@ def verify_envelope_and_assets(
     job: dict[str, Any] = envelope.value
     if job["parserProfile"] != profile.id or job["parserSignature"] != profile.signature:
         raise Refusal("profile_mismatch")
-    if sha256(source) != job["inputDigest"]:
-        raise Refusal("input_digest_mismatch", "denied")
+    envelope.assert_input_digest(source, outcome="denied")
     check_dependencies()
     check_models(model_root)
     return job
