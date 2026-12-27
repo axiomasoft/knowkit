@@ -3,6 +3,7 @@ declare(strict_types=1);
 namespace KnowKit\Adapter\Postgres\Deletion;
 
 use KnowKit\Adapter\Postgres\Catalog\{Connection, PdoCatalogTransaction};
+use KnowKit\Adapter\Postgres\Support\{PgTime, TenantTxRunner};
 use KnowKit\Domain as D;
 use KnowKit\Domain\Contract\{ContractValidator, HashDomain, Jcs, JsonObject, SemanticRules, StrictJson};
 use KnowKit\Port\{Clock, DeletionStore};
@@ -10,9 +11,14 @@ use KnowKit\Port\{Clock, DeletionStore};
 /** AgenTools durable-attempt pattern adapted to the KnowKit tenant/source ledger and frozen inventory. */
 final readonly class PdoDeletionStore implements DeletionStore
 {
+    private TenantTxRunner $runner;
+
     public function __construct(private Connection $db, private PdoCatalogTransaction $tx, private D\TenantId $tenant,
         private Clock $clock, private ContractValidator $validator)
-    { if ($db !== $tx->db) { throw new \InvalidArgumentException('Shared transaction required'); } }
+    {
+        if ($db !== $tx->db) { throw new \InvalidArgumentException('Shared transaction required'); }
+        $this->runner = new TenantTxRunner($tx, $tenant);
+    }
 
     private function scoped(D\TenantId $tenant): void
     { if (!$tenant->equals($this->tenant)) { throw new D\DomainFailure(D\Outcome::Denied, 'scope_mismatch'); } }
@@ -22,8 +28,7 @@ final readonly class PdoDeletionStore implements DeletionStore
     private function guarded(D\TenantId $tenant, D\DeletionTaskId $task, \Closure $effect): mixed
     {
         $this->scoped($tenant);
-        return $this->tx->run(function () use ($task, $effect) {
-            $this->tx->lockTenant($this->tenant, D\LockMode::Update);
+        return $this->runner->write(function () use ($task, $effect) {
             $t = $this->db->row('SELECT * FROM '.$this->db->table('deletion_tasks').' WHERE tenant_id=? AND id=?', [$this->tenant->value, $task->value]);
             if ($t === null) { self::fail('deletion_task_missing'); }
             $this->tx->lockSources([new D\SourceId($t['source_id'])], D\LockMode::Update);
@@ -80,9 +85,7 @@ final readonly class PdoDeletionStore implements DeletionStore
 
     private static function instant(?string $value): ?string
     {
-        if ($value === null) { return null; }
-        $date = (new \DateTimeImmutable($value))->setTimezone(new \DateTimeZone('UTC'));
-        return $date->format('Y-m-d\TH:i:s').($date->format('u') === '000000' ? '' : '.'.$date->format('u')).'Z';
+        return PgTime::formatCompact($value);
     }
 
     public function beginAttempt(D\TenantId $tenant, D\DeletionTaskId $task, D\ResourceId $resource, D\AttemptId $attempt): D\DeletionStart

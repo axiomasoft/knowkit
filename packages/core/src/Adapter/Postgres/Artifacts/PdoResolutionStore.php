@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace KnowKit\Adapter\Postgres\Artifacts;
 
 use KnowKit\Adapter\Postgres\Catalog\{Connection, PdoCatalogTransaction};
+use KnowKit\Adapter\Postgres\Support\TenantTxRunner;
 use KnowKit\Domain\{DomainFailure, LockMode, Outcome, TenantId, Ulid};
 use KnowKit\Domain\Artifacts\{DerivedArtifactRef, ResolutionManifest};
 use KnowKit\Domain\Contract\{Jcs, JsonObject, StrictJson};
@@ -149,13 +150,6 @@ final readonly class PdoResolutionStore implements ResolutionStore
      */
     private function inTx(TenantId $tenantId, LockMode $mode, \Closure $fn): mixed
     {
-        if ($this->db->pdo->inTransaction()) {
-            $this->tx->requireTenant($tenantId, $mode === LockMode::Update);
-            return $fn();
-        }
-        return $this->tx->run(function () use ($tenantId, $mode, $fn): mixed {
-            $this->tx->lockTenant($tenantId, $mode);
-            return $fn();
-        });
+        return (new TenantTxRunner($this->tx, $tenantId))->inTx($mode, $fn);
     }
 }

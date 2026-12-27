@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace KnowKit\Adapter\Postgres\Layers;
 
 use KnowKit\Adapter\Postgres\Catalog\{Connection, PdoCatalogTransaction};
+use KnowKit\Adapter\Postgres\Support\TenantTxRunner;
 use KnowKit\Domain\{
     ActorId,
     DomainFailure,
@@ -243,14 +244,7 @@ final readonly class PdoLayerStore implements LayerStore
      */
     private function inTx(TenantId $tenantId, LockMode $mode, \Closure $fn): mixed
     {
-        if ($this->db->pdo->inTransaction()) {
-            $this->tx->requireTenant($tenantId, $mode === LockMode::Update);
-            return $fn();
-        }
-        return $this->tx->run(function () use ($tenantId, $mode, $fn): mixed {
-            $this->tx->lockTenant($tenantId, $mode);
-            return $fn();
-        });
+        return (new TenantTxRunner($this->tx, $tenantId))->inTx($mode, $fn);
     }
 
     private static function toTenantId(Ulid $tenantId): TenantId

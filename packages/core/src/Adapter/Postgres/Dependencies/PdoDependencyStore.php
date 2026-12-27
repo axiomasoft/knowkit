@@ -4,6 +4,7 @@ namespace KnowKit\Adapter\Postgres\Dependencies;
 
 use KnowKit\Adapter\Postgres\Catalog\{Connection, PdoCatalogTransaction};
 use KnowKit\Adapter\Postgres\PdoOutbox;
+use KnowKit\Adapter\Postgres\Support\PgTime;
 use KnowKit\Domain as D;
 use KnowKit\Domain\Contract\{HashDomain, Jcs, JsonObject, StrictJson};
 use KnowKit\Port\{DependencyStore, IdGenerator};
@@ -148,9 +149,7 @@ final readonly class PdoDependencyStore implements DependencyStore
             'hostScopeHash'=>'host_scope_hash','runRef'=>'run_ref','policyBindingDigest'=>'policy_binding_digest'] as $key=>$column) {
             if ($u[$column]!==$w->get($key)) { self::fail('immutable_conflict'); }
         }
-        $preparedAt = (new \DateTimeImmutable((string) $u['prepared_at']))->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d\TH:i:s.u\Z');
-        $checkedAt = (new \DateTimeImmutable((string) $w->get('checkedAt')))->setTimezone(new \DateTimeZone('UTC'))->format('Y-m-d\TH:i:s.u\Z');
-        if ($preparedAt !== $checkedAt) { self::fail('immutable_conflict'); }
+        if (!PgTime::equals((string) $u['prepared_at'], (string) $w->get('checkedAt'))) { self::fail('immutable_conflict'); }
         $expected=[]; $refs=[];
         foreach ($w->get('fragmentRefs') as $fragment) {
             $chunk=$fragment->get('chunkRef');

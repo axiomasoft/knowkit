@@ -6,18 +6,18 @@ use KnowKit\Application\Catalog\MutationAuthorizer;
 use KnowKit\Application\Lifecycle;
 use KnowKit\Domain as D;
 use KnowKit\Domain\Contract\JsonObject;
-use KnowKit\Port\{CatalogRepository, CatalogTransaction, LifecycleCommandStore};
+use KnowKit\Port\{CatalogRepository, CatalogTransaction, LifecycleCommandStore, SourceCommandRepository};
 
 /** Owner I/O precedes BEGIN; callbacks inside a transaction perform SQL only. */
 final readonly class LifecycleCommands implements Lifecycle
 {
-    /** @param \Closure(D\Scope,D\SourceVersion,D\MutationContext):D\SourceVersion $acceptVersion */
+    /** @param SourceCommandRepository|\Closure(D\Scope,D\SourceVersion,D\MutationContext):D\SourceVersion $acceptVersion */
     public function __construct(
         private LifecycleCommandStore $store,
         private CatalogRepository $catalog,
         private CatalogTransaction $transaction,
         private MutationAuthorizer $authority,
-        private \Closure $acceptVersion,
+        private SourceCommandRepository|\Closure $acceptVersion,
         private LifecycleGuarantee $guarantee = new LifecycleGuarantee(),
     ) {}
 
@@ -69,7 +69,13 @@ final readonly class LifecycleCommands implements Lifecycle
     {
         $scope->assertTenant($version->ref->tenantId);
         $this->authority->prepare($scope, new D\ResourceRef($scope->tenantId, 'source', $version->ref->sourceId), D\Operation::SourceVersionAdd);
-        return $this->withSourceLocks($scope, $version->ref->sourceId, fn () => ($this->acceptVersion)($scope, $version, $context));
+        return $this->withSourceLocks(
+            $scope,
+            $version->ref->sourceId,
+            fn (): D\SourceVersion => $this->acceptVersion instanceof SourceCommandRepository
+                ? $this->acceptVersion->acceptSourceVersion($scope, $version, $context)
+                : ($this->acceptVersion)($scope, $version, $context),
+        );
     }
 
     /** Activates an already sealed replacement without invalidating permitted ordinary history. */
