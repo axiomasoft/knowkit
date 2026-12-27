@@ -8,6 +8,7 @@ use DateTimeImmutable;
 use KnowKit\Answer\Domain as A;
 use KnowKit\Answer\GroundedAnswering;
 use KnowKit\Answer\Port\AnswerBudget;
+use KnowKit\Answer\Port\ContextEnvelopeProvider;
 use KnowKit\Answer\Port\InvocationAuthorization;
 use KnowKit\Answer\Port\InvocationLedger;
 use KnowKit\Answer\Port\ModelTransport;
@@ -33,7 +34,12 @@ final readonly class GroundedAnswerService implements GroundedAnswering
         private AnswerSettlement $settlement,
         private Clock $clock,
         private ProfileMode $mode = ProfileMode::Production,
+        private ?ContextEnvelopeProvider $envelopeProvider = null,
+        private int $egressLeadSeconds = 5,
     ) {
+        if ($egressLeadSeconds < 1 || $egressLeadSeconds > 300) {
+            throw new \InvalidArgumentException('egressLeadSeconds must be between 1 and 300');
+        }
         new EffectiveProfile($mode, $transport->descriptor());
     }
 
@@ -63,7 +69,8 @@ final readonly class GroundedAnswerService implements GroundedAnswering
             if ($evidence === null) {
                 return $this->complete($record, $this->notSent($request, A\OutcomeCode::NoEvidence));
             }
-            $prompt = $this->composer->compose($request, $record->pins->binding, $evidence);
+            $envelope = $this->envelopeProvider?->envelopeFor($request, $record->pins->binding, $evidence);
+            $prompt = $this->composer->compose($request, $record->pins->binding, $evidence, $envelope);
             $outbound = $this->outbound($request, $prompt, $evidence, $deadline);
             $decision = $this->guard($request, $outbound, $prompt, $evidence);
             if ($decision instanceof A\AnswerOutcome) {
@@ -211,7 +218,12 @@ final readonly class GroundedAnswerService implements GroundedAnswering
     {
         $now = $this->now();
         $checkRef = 'egress:' . hash('sha256', $prompt->bytes . $now->format('U.u'));
-        $decision = new A\EgressDecisionRef($checkRef, $evidence->policyBindingDigest()->value, $now, $now->modify('+5 seconds'));
+        $decision = new A\EgressDecisionRef(
+            $checkRef,
+            $evidence->policyBindingDigest()->value,
+            $now,
+            $now->modify("+{$this->egressLeadSeconds} seconds"),
+        );
 
         return $prompt->request($request->invocationRef(), $decision, $deadline);
     }

@@ -7,6 +7,7 @@ namespace KnowKit\PgVector\Vector;
 use KnowKit\Adapter\Postgres\Catalog\Connection;
 use KnowKit\Domain as D;
 use KnowKit\PgVector\Domain\ManifestView;
+use KnowKit\PgVector\Domain\SearchPolicy;
 
 /** No distance, rank or LIMIT until tenant/snapshot/current eligibility have materialized. */
 final class SearchSql
@@ -25,12 +26,7 @@ final class SearchSql
     {
         $snapshots = $db->table('snapshot_memberships');
         $members = $db->table('index_memberships');
-        $vectorTable = match ($storageFormat) {
-            'float32' => $db->table('vector_documents'),
-            'halfvec' => $db->table('vector_documents_halfvec'),
-            'binary_quantized' => $db->table('vector_documents_binary'),
-            default => throw new D\DomainFailure(D\Outcome::Incompatible, 'storage_format_unsupported'),
-        };
+        $vectorTable = VectorStorageFormat::fromString($storageFormat)->table($db);
         $vectorColumns = $storageFormat === 'binary_quantized'
             ? 'v.chunk_id, v.quantized, v.rescore_halfvec'
             : 'v.chunk_id, v.embedding';
@@ -100,8 +96,13 @@ final class SearchSql
             json_encode(array_map(static fn (D\ChunkRef $ref): string => $ref->chunkId->value, $view->refs()), JSON_THROW_ON_ERROR)];
     }
 
-    public static function exact(Connection $db, string $storageFormat = 'float32'): string
+    public static function exact(Connection $db, string $storageFormat = 'float32', ?SearchPolicy $policy = null): string
     {
+        $effectivePolicy = $policy ?? new SearchPolicy();
+        $ext = $effectivePolicy->extensionSchema;
+        $metric = $effectivePolicy->metricFor($storageFormat);
+        $operator = $metric->operator($ext);
+
         if ($storageFormat === 'binary_quantized') {
             $cte = self::permittedCte($db, $storageFormat);
 
@@ -110,14 +111,14 @@ final class SearchSql
                 coarse AS MATERIALIZED (
                     SELECT chunk_id, rescore_halfvec
                     FROM permitted
-                    ORDER BY quantized OPERATOR(public.<~>) CAST(? AS bit varying), chunk_id COLLATE "C"
+                    ORDER BY quantized OPERATOR($ext.<~>) CAST(? AS bit varying), chunk_id COLLATE "C"
                     LIMIT LEAST(512, CAST(? AS integer) * CAST(? AS integer))
                 ),
                 counted AS (
                     SELECT count(*) AS permitted_count FROM permitted
                 )
                 SELECT coarse.chunk_id,
-                    (coarse.rescore_halfvec OPERATOR(public.<=>) CAST(? AS public.halfvec)) AS distance,
+                    (coarse.rescore_halfvec $operator CAST(? AS $ext.halfvec)) AS distance,
                     counted.permitted_count
                 FROM coarse CROSS JOIN counted
                 ORDER BY distance ASC, coarse.chunk_id COLLATE "C" ASC
@@ -126,8 +127,7 @@ final class SearchSql
         }
 
         $permitted = self::permitted($db, $storageFormat);
-        $operator = $storageFormat === 'halfvec' ? 'OPERATOR(public.<=>)' : 'OPERATOR(public.<->)';
-        $castType = $storageFormat === 'halfvec' ? 'public.halfvec' : 'public.vector';
+        $castType = $storageFormat === 'halfvec' ? "$ext.halfvec" : "$ext.vector";
 
         return <<<SQL
             WITH corpus AS MATERIALIZED ($permitted)
