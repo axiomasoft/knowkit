@@ -70,7 +70,7 @@ final class ConnectionSafetyTest extends TestCase
             (new Migrate($pdo, $f->db->schema))->apply(CatalogFixture::root() . '/packages/core/migrations/postgres/001_metadata.sql');
             self::assertSame($before, $pdo->query('SHOW search_path')->fetchColumn());
             self::assertSame(0, (int) $pdo->query('SELECT count(*) FROM pg_temp.schema_migrations')->fetchColumn());
-            self::assertSame(2, $f->count('schema_migrations'));
+            self::assertSame(3, $f->count('schema_migrations'));
         });
     }
 
@@ -78,7 +78,7 @@ final class ConnectionSafetyTest extends TestCase
     {
         CatalogFixture::run(function (CatalogFixture $f): void {
             $history = $f->db->execute('SELECT id FROM ' . $f->db->table('schema_migrations') . ' ORDER BY id')->fetchAll(\PDO::FETCH_COLUMN);
-            self::assertSame(['001_metadata', '002_layers_artifacts_graph'], $history);
+            self::assertSame(['001_metadata', '002_layers_artifacts_graph', '003_performance_indexes'], $history);
             $config = $f->db->execute('SELECT p.proconfig::text FROM pg_proc p JOIN pg_namespace n ON n.oid=p.pronamespace
                 WHERE n.nspname=? AND p.proname=\'kk_source_barrier\'', [$f->db->schema])->fetchColumn();
             self::assertStringContainsString('search_path=pg_catalog, ' . $f->db->schema . ', pg_temp', (string) $config);

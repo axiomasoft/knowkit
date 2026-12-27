@@ -82,14 +82,70 @@ final readonly class TrainingExportJobHandler
         $sortedTraces = $traces;
         usort($sortedTraces, static fn (TrainingTraceRecord $a, TrainingTraceRecord $b): int => strcmp($a->traceId->value, $b->traceId->value));
 
+        $shardsContent = [];
+        $result = $this->handleStream(
+            exportId: $exportId,
+            tenantId: $tenantId,
+            format: $format,
+            createdAt: $createdAt,
+            traces: $sortedTraces,
+            validator: $validator,
+            shardWriter: static function (string $path, string $chunk) use (&$shardsContent): void {
+                $shardsContent[$path] = ($shardsContent[$path] ?? '') . $chunk;
+            },
+            shardDir: $shardDir,
+        );
+
+        return [
+            'manifest' => $result['manifest'],
+            'shardsContent' => $shardsContent,
+            'auditExcluded' => $result['auditExcluded'],
+        ];
+    }
+
+    /**
+     * Stream traces through admission and export directly to $shardWriter(string $shardPath, string $chunk)
+     * with incremental SHA-256 hashing and O(1) shard buffering. Callers requiring deterministic
+     * traceId-sorted output across runs should supply traces already ordered by traceId.
+     *
+     * @param iterable<TrainingTraceRecord> $traces
+     * @param callable(string, string): void $shardWriter
+     * @return array{
+     *   manifest: TrainingExportManifest,
+     *   auditExcluded: list<array{traceId: string, reason: string}>
+     * }
+     */
+    public function handleStream(
+        Ulid $exportId,
+        TenantId $tenantId,
+        TrainingFormat $format,
+        UtcInstant $createdAt,
+        iterable $traces,
+        ContractValidator $validator,
+        callable $shardWriter,
+        string $shardDir = 'shards',
+    ): array {
         $exporter = $this->exporterFor($format);
-        $lines = [];
+        $prefix = rtrim($shardDir, '/') . '/' . $format->value;
+        $multiShard = $this->shardPolicy !== null && $this->shardPolicy->isMultiShard();
+        $maxRecords = $multiShard ? $this->shardPolicy->maxRecordsPerShard : null;
+        $maxBytes = $multiShard ? $this->shardPolicy->maxBytesPerShard : null;
+
         $excludedCounts = [];
         $auditExcluded = [];
         $layerStackDigests = [];
         $snapshotRefs = [];
+        $includedCount = 0;
 
-        foreach ($sortedTraces as $trace) {
+        /** @var list<ExportShardReceipt> $shards */
+        $shards = [];
+        $shardIndex = 1;
+        $currentPath = sprintf('%s-%04d.jsonl', $prefix, $shardIndex);
+        $currentHash = hash_init('sha256');
+        $currentRecords = 0;
+        $currentBytes = 0;
+
+        foreach ($traces as $trace) {
             try {
                 if (!$trace->scope->tenantId->equals($tenantId)) {
                     throw new DomainFailure(Outcome::Denied, 'scope_mismatch');
@@ -108,7 +164,7 @@ final readonly class TrainingExportJobHandler
                 if (!$admitted->scope->tenantId->equals($tenantId)) {
                     throw new DomainFailure(Outcome::Denied, 'scope_mismatch');
                 }
-                $lines[] = $exporter->exportJsonlLine($admitted);
+                $line = $exporter->exportJsonlLine($admitted);
                 foreach ($admitted->snapshotRefs as $snap) {
                     if (!$snap->tenantId->equals($tenantId)) {
                         throw new DomainFailure(Outcome::Denied, 'scope_mismatch');
@@ -117,6 +173,34 @@ final readonly class TrainingExportJobHandler
                     $snapshotRefs[$key] ??= $snap;
                 }
                 $layerStackDigests[$admitted->layerStackDigest->value] ??= $admitted->layerStackDigest;
+
+                $chunk = $line . "\n";
+                $lineBytes = strlen($chunk);
+                if (
+                    $multiShard
+                    && $currentRecords > 0
+                    && (
+                        ($maxRecords !== null && $currentRecords >= $maxRecords)
+                        || ($maxBytes !== null && $currentBytes + $lineBytes > $maxBytes)
+                    )
+                ) {
+                    $shards[] = new ExportShardReceipt(
+                        path: $currentPath,
+                        recordCount: $currentRecords,
+                        sha256: new Sha256(hash_final($currentHash)),
+                        byteLength: $currentBytes,
+                    );
+                    ++$shardIndex;
+                    $currentPath = sprintf('%s-%04d.jsonl', $prefix, $shardIndex);
+                    $currentHash = hash_init('sha256');
+                    $currentRecords = 0;
+                    $currentBytes = 0;
+                }
+                $shardWriter($currentPath, $chunk);
+                hash_update($currentHash, $chunk);
+                ++$currentRecords;
+                $currentBytes += $lineBytes;
+                ++$includedCount;
             } catch (DomainFailure $failure) {
                 $code = $failure->errorCode;
                 $excludedCounts[$code] = ($excludedCounts[$code] ?? 0) + 1;
@@ -128,10 +212,25 @@ final readonly class TrainingExportJobHandler
             }
         }
 
+        if ($includedCount === 0) {
+            $shardWriter($currentPath, '');
+            $shards[] = new ExportShardReceipt(
+                path: $currentPath,
+                recordCount: 0,
+                sha256: new Sha256(hash_final($currentHash)),
+                byteLength: 0,
+            );
+        } elseif ($currentRecords > 0) {
+            $shards[] = new ExportShardReceipt(
+                path: $currentPath,
+                recordCount: $currentRecords,
+                sha256: new Sha256(hash_final($currentHash)),
+                byteLength: $currentBytes,
+            );
+        }
+
         ksort($layerStackDigests, SORT_STRING);
         ksort($snapshotRefs, SORT_STRING);
-
-        [$shards, $shardsContent] = $this->partitionShards($lines, $format, $shardDir);
 
         $manifest = TrainingExportManifest::create(
             exportId: $exportId,
@@ -141,7 +240,7 @@ final readonly class TrainingExportJobHandler
             layerStackDigests: array_values($layerStackDigests),
             snapshotRefs: array_values($snapshotRefs),
             shards: $shards,
-            includedCount: count($lines),
+            includedCount: $includedCount,
             excludedCountsByReason: $excludedCounts,
             piiRedactorId: $this->piiRedactorId,
             validator: $validator,
@@ -149,7 +248,6 @@ final readonly class TrainingExportJobHandler
 
         return [
             'manifest' => $manifest,
-            'shardsContent' => $shardsContent,
             'auditExcluded' => $auditExcluded,
         ];
     }
@@ -161,71 +259,5 @@ final readonly class TrainingExportJobHandler
             TrainingFormat::GroundedSftV1 => $this->sftExporter,
             TrainingFormat::GrpoTasksV1 => $this->grpoExporter,
         };
-    }
-
-    /**
-     * @param list<string> $lines
-     * @return array{0: list<ExportShardReceipt>, 1: array<string, string>}
-     */
-    private function partitionShards(array $lines, TrainingFormat $format, string $shardDir): array
-    {
-        $prefix = rtrim($shardDir, '/') . '/' . $format->value;
-        if ($lines === [] || $this->shardPolicy === null || !$this->shardPolicy->isMultiShard()) {
-            $path = sprintf('%s-%04d.jsonl', $prefix, 1);
-            $bytes = $lines === [] ? '' : implode("\n", $lines) . "\n";
-
-            return [
-                [
-                    new ExportShardReceipt(
-                        path: $path,
-                        recordCount: count($lines),
-                        sha256: new Sha256(hash('sha256', $bytes)),
-                        byteLength: strlen($bytes),
-                    ),
-                ],
-                [$path => $bytes],
-            ];
-        }
-
-        $maxRecords = $this->shardPolicy->maxRecordsPerShard;
-        $maxBytes = $this->shardPolicy->maxBytesPerShard;
-        /** @var list<list<string>> $groups */
-        $groups = [];
-        $current = [];
-        $currentBytes = 0;
-
-        foreach ($lines as $line) {
-            $lineBytes = strlen($line) + 1;
-            if (
-                $current !== []
-                && (
-                    ($maxRecords !== null && count($current) >= $maxRecords)
-                    || ($maxBytes !== null && $currentBytes + $lineBytes > $maxBytes)
-                )
-            ) {
-                $groups[] = $current;
-                $current = [];
-                $currentBytes = 0;
-            }
-            $current[] = $line;
-            $currentBytes += $lineBytes;
-        }
-        $groups[] = $current;
-
-        $receipts = [];
-        $content = [];
-        foreach ($groups as $index => $group) {
-            $path = sprintf('%s-%04d.jsonl', $prefix, $index + 1);
-            $bytes = implode("\n", $group) . "\n";
-            $receipts[] = new ExportShardReceipt(
-                path: $path,
-                recordCount: count($group),
-                sha256: new Sha256(hash('sha256', $bytes)),
-                byteLength: strlen($bytes),
-            );
-            $content[$path] = $bytes;
-        }
-
-        return [$receipts, $content];
     }
 }

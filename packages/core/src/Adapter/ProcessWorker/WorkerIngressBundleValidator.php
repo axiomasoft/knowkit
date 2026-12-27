@@ -5,7 +5,6 @@ declare(strict_types=1);
 namespace KnowKit\Adapter\ProcessWorker;
 
 use KnowKit\Domain\Contract\ContractValidator;
-use KnowKit\Domain\Contract\Digests;
 use KnowKit\Domain\DomainFailure;
 use KnowKit\Domain\IrDocument;
 use KnowKit\Domain\JobEnvelope;
@@ -25,13 +24,13 @@ final readonly class WorkerIngressBundleValidator
         $prefix = $job->outputRelativePath();
         $outDir = $prefix === '' ? $outputRoot : $outputRoot . '/' . $prefix;
         $manifest = WorkerFiles::read($outDir, 'result.json', 1048576);
-        $wire = $this->contracts->decodeValid($manifest, 'urn:knowkit:schema:worker-result:1.0');
+        $wire = $this->contracts->decodeObject($manifest, 'urn:knowkit:schema:worker-result:1.0');
         $result = new WorkerResult($wire, $this->contracts);
         $irBytes = WorkerFiles::read($outDir, $result->irPath(), min(67108864, $limits->maxOutputBytes));
-        $irWire = $this->contracts->decodeValid($irBytes, 'urn:knowkit:schema:document-ir:1.0');
+        $irWire = $this->contracts->decodeObject($irBytes, 'urn:knowkit:schema:document-ir:1.0');
         $ir = new IrDocument($irWire, $this->contracts);
         if ($result->irPath() === 'result.json' || (string) strlen($irBytes) !== $result->irByteLength()
-            || !hash_equals($result->irDigest(), Digests::ir($irWire))) {
+            || !hash_equals($result->irDigest(), hash('sha256', $ir->canonical()))) {
             throw new DomainFailure(Outcome::Incompatible, 'digest_mismatch');
         }
         $result->assertOutput($job, $ir);

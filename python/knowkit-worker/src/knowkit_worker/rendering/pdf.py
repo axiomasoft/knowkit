@@ -58,19 +58,43 @@ def open_pdf(source: bytes, max_pages: int):
         if (pdfium.raw.FPDFDoc_GetJavaScriptActionCount(document) > 0
                 or pdfium.raw.FPDFDoc_GetAttachmentCount(document) > 0):
             raise Refusal("active_pdf_denied", "denied")
+        page_scans = []
         # Check every page before the layout pipeline can allocate a bitmap.
         for page in document:
             try:
-                dimensions(*page.get_size())
+                size = page.get_size()
+                dimensions(*size)
                 objects, truncated = inspect_objects(page)
                 if truncated:
                     # Descendant image dimensions are unknown; rendering is unsafe.
                     raise Refusal("page_object_depth_limit")
+                has_raster = False
+                has_non_text = False
+                image_bounds: list[tuple[float, float, float, float]] | None = []
                 for obj in objects:
+                    if obj.type != pdfium.raw.FPDF_PAGEOBJ_TEXT:
+                        has_non_text = True
                     if obj.type == pdfium.raw.FPDF_PAGEOBJ_IMAGE:
+                        has_raster = True
                         dimensions(*obj.get_px_size())
+                        if image_bounds is not None:
+                            try:
+                                left, bottom, right, top = obj.get_bounds()
+                                image_bounds.append((float(left), float(bottom), float(right), float(top)))
+                            except pdfium.PdfiumError:
+                                image_bounds = None
+                page_scans.append({
+                    "size": size,
+                    "rotation": page.get_rotation(),
+                    "has_objects": bool(objects),
+                    "raster": has_raster,
+                    "visuals_non_text": has_non_text,
+                    "truncated": truncated,
+                    "image_bounds": image_bounds,
+                })
             finally:
                 page.close()
+        document._knowkit_page_scan = page_scans
         yield document
     finally:
         document.close()

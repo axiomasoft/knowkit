@@ -46,6 +46,12 @@ final class StrictJson
         if (preg_match('//u', $bytes) !== 1) {
             throw new ContractViolation('invalid_utf8');
         }
+        if (!str_contains($bytes, '\\u')) {
+            $fast = self::tryFastDecode($bytes);
+            if ($fast !== self::FAST_FALLBACK) {
+                return $fast;
+            }
+        }
         if (self::maxDepth($bytes) > self::MAX_DEPTH) {
             throw new ContractViolation('depth_exceeded');
         }
@@ -60,6 +66,124 @@ final class StrictJson
             throw new ContractViolation('invalid_surrogate');
         }
         return $value;
+    }
+
+    private const FAST_FALLBACK = "\x00__KNOWKIT_STRICT_JSON_FALLBACK__\x00";
+
+    /**
+     * C-accelerated fast-path for valid JSON without \u escapes.
+     *
+     * Soundness proof for duplicate-key detection:
+     * In valid RFC 8259 JSON without \u escapes, every ':' byte in $bytes is either inside a
+     * string literal (S_raw) or separates an object key from its value (U). Decoding into stdClass
+     * yields P <= U total object properties (with P == U iff zero duplicate keys exist) and
+     * S_dec <= S_raw ':' bytes across all surviving strings. Therefore P + S_dec == substr_count($bytes, ':')
+     * holds if and only if zero duplicate keys were overwritten anywhere in the document.
+     * Any syntax error, float, unsafe integer, depth > MAX_DEPTH, or duplicate key falls back to
+     * the pure-PHP recursive descent parser to preserve exact wire-contract error precedence.
+     */
+    private static function tryFastDecode(string $bytes): mixed
+    {
+        try {
+            $decoded = json_decode($bytes, false, self::MAX_DEPTH + 2, JSON_THROW_ON_ERROR);
+        } catch (\JsonException) {
+            return self::FAST_FALLBACK;
+        }
+        $colons = 0;
+        $ok = true;
+        $converted = self::fastConvert($decoded, 0, $colons, $ok);
+        if (!$ok || $colons !== substr_count($bytes, ':')) {
+            return self::FAST_FALLBACK;
+        }
+        return $converted;
+    }
+
+    private static function fastConvert(mixed $value, int $depth, int &$colons, bool &$ok): mixed
+    {
+        if (is_string($value)) {
+            if (str_contains($value, ':')) {
+                $colons += substr_count($value, ':');
+            }
+            return $value;
+        }
+        if (is_int($value)) {
+            if ($value > self::SAFE_INTEGER || $value < -self::SAFE_INTEGER) {
+                $ok = false;
+            }
+            return $value;
+        }
+        if ($value === null || is_bool($value)) {
+            return $value;
+        }
+        if (is_float($value)) {
+            $ok = false;
+            return null;
+        }
+        if ($depth >= self::MAX_DEPTH) {
+            $ok = false;
+            return null;
+        }
+        if ($value instanceof \stdClass) {
+            $props = get_object_vars($value);
+            $colons += count($props);
+            foreach ($props as $key => $item) {
+                if (is_string($key) && str_contains($key, ':')) {
+                    $colons += substr_count($key, ':');
+                }
+                if (is_string($item)) {
+                    if (str_contains($item, ':')) {
+                        $colons += substr_count($item, ':');
+                    }
+                    continue;
+                }
+                if (is_int($item)) {
+                    if ($item > self::SAFE_INTEGER || $item < -self::SAFE_INTEGER) {
+                        $ok = false;
+                        return null;
+                    }
+                    continue;
+                }
+                if ($item === null || is_bool($item)) {
+                    continue;
+                }
+                $props[$key] = self::fastConvert($item, $depth + 1, $colons, $ok);
+                if (!$ok) {
+                    return null;
+                }
+            }
+            return new JsonObject($props);
+        }
+        if (is_array($value)) {
+            $out = [];
+            foreach ($value as $item) {
+                if (is_string($item)) {
+                    if (str_contains($item, ':')) {
+                        $colons += substr_count($item, ':');
+                    }
+                    $out[] = $item;
+                    continue;
+                }
+                if (is_int($item)) {
+                    if ($item > self::SAFE_INTEGER || $item < -self::SAFE_INTEGER) {
+                        $ok = false;
+                        return null;
+                    }
+                    $out[] = $item;
+                    continue;
+                }
+                if ($item === null || is_bool($item)) {
+                    $out[] = $item;
+                    continue;
+                }
+                $out[] = self::fastConvert($item, $depth + 1, $colons, $ok);
+                if (!$ok) {
+                    return null;
+                }
+            }
+            return $out;
+        }
+        $ok = false;
+        return null;
     }
 
     private static function maxDepth(string $text): int
@@ -232,10 +356,10 @@ final class StrictJson
 
     private function hex(): int
     {
-        $hex = substr($this->text, $this->offset, 4);
-        if (preg_match('/^[0-9A-Fa-f]{4}$/', $hex) !== 1) {
+        if (strspn($this->text, '0123456789ABCDEFabcdef', $this->offset, 4) !== 4) {
             throw new ContractViolation('invalid_json');
         }
+        $hex = substr($this->text, $this->offset, 4);
         $this->offset += 4;
         return (int) hexdec($hex);
     }
@@ -270,17 +394,52 @@ final class StrictJson
 
     private function number(): int
     {
-        if (preg_match('/\G-?(?:0|[1-9][0-9]*)(\.[0-9]+)?([eE][+-]?[0-9]+)?/', $this->text, $match, 0, $this->offset) !== 1) {
+        $start = $this->offset;
+        $pos = $start;
+        $len = $this->length;
+        if ($pos < $len && $this->text[$pos] === '-') {
+            $pos++;
+        }
+        if ($pos >= $len) {
             throw new ContractViolation('invalid_json');
         }
-        $this->offset += strlen($match[0]);
-        if (($match[1] ?? '') !== '' || ($match[2] ?? '') !== '') {
+        $digitStart = $pos;
+        $first = $this->text[$pos];
+        if ($first === '0') {
+            $pos++;
+        } elseif ($first >= '1' && $first <= '9') {
+            $pos += 1 + strspn($this->text, '0123456789', $pos + 1);
+        } else {
+            throw new ContractViolation('invalid_json');
+        }
+        $digitEnd = $pos;
+        $nonInteger = false;
+        if ($pos < $len && $this->text[$pos] === '.') {
+            $fracDigits = strspn($this->text, '0123456789', $pos + 1);
+            if ($fracDigits > 0) {
+                $pos += 1 + $fracDigits;
+                $nonInteger = true;
+            }
+        }
+        if ($pos < $len && ($this->text[$pos] === 'e' || $this->text[$pos] === 'E')) {
+            $expPos = $pos + 1;
+            if ($expPos < $len && ($this->text[$expPos] === '+' || $this->text[$expPos] === '-')) {
+                $expPos++;
+            }
+            $expDigits = strspn($this->text, '0123456789', $expPos);
+            if ($expDigits > 0) {
+                $pos = $expPos + $expDigits;
+                $nonInteger = true;
+            }
+        }
+        $this->offset = $pos;
+        if ($nonInteger) {
             throw new ContractViolation('non_integer_number');
         }
-        $digits = ltrim($match[0], '-');
-        if (strlen($digits) > 16 || (strlen($digits) === 16 && strcmp($digits, (string) self::SAFE_INTEGER) > 0)) {
+        $digitLen = $digitEnd - $digitStart;
+        if ($digitLen > 16 || ($digitLen === 16 && substr_compare($this->text, '9007199254740991', $digitStart, 16) > 0)) {
             throw new ContractViolation('unsafe_integer');
         }
-        return (int) $match[0];
+        return (int) substr($this->text, $start, $pos - $start);
     }
 }

@@ -4,7 +4,7 @@ declare(strict_types=1);
 namespace KnowKit\Application\Resources;
 
 use KnowKit\Domain\{DomainFailure, Outcome};
-use KnowKit\Port\ReadableStream;
+use KnowKit\Port\{DigestVerifiedStream, ReadableStream};
 
 /** Shared bounded digest-verified draining helper for ReadableStream implementations. */
 final class BoundedStreamReader
@@ -36,7 +36,12 @@ final class BoundedStreamReader
             $stream->close();
         }
 
-        if (strlen($bytes) !== $expectedLength || !hash_equals($expectedDigestHex, hash('sha256', $bytes))) {
+        if (strlen($bytes) !== $expectedLength) {
+            throw new DomainFailure(Outcome::Incompatible, 'digest_mismatch');
+        }
+        $verified = $stream instanceof DigestVerifiedStream ? $stream->verifiedDigestHex() : null;
+        if (($verified === null || !hash_equals($expectedDigestHex, $verified))
+            && !hash_equals($expectedDigestHex, hash('sha256', $bytes))) {
             throw new DomainFailure(Outcome::Incompatible, 'digest_mismatch');
         }
 

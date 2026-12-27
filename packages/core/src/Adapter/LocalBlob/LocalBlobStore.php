@@ -118,6 +118,7 @@ final readonly class LocalBlobStore implements BlobStore
             }
             $ref = new BlobRef($this->tenant, $r->sourceId, $digest, $size, $this->storageId, $r->resource->id->value, 'owned');
             $key = $this->key($ref);
+            $verifiedKey = false;
             if ($handle !== null) {
                 $this->fs->syncFile($handle);
                 VerifiedStream::verifyHandle($handle, $this->fs, $ref, $this->maxBytes, $this->codec);
@@ -132,15 +133,19 @@ final readonly class LocalBlobStore implements BlobStore
                         fclose($existing);
                     }
                     $this->fs->remove($this->staging($r));
+                    $verifiedKey = true;
                 } else {
                     $this->fs->promote($this->staging($r), $key);
+                    $verifiedKey = true;
                 }
             }
-            $verify = $this->fs->open($key);
-            try {
-                VerifiedStream::verifyHandle($verify, $this->fs, $ref, $this->maxBytes);
-            } finally {
-                fclose($verify);
+            if (!$verifiedKey) {
+                $verify = $this->fs->open($key);
+                try {
+                    VerifiedStream::verifyHandle($verify, $this->fs, $ref, $this->maxBytes);
+                } finally {
+                    fclose($verify);
+                }
             }
             flock($lock, LOCK_UN);
             fclose($lock);

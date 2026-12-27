@@ -7,7 +7,7 @@ namespace KnowKit\Domain\Navigation;
 use KnowKit\Domain\DomainFailure;
 use KnowKit\Domain\Outcome;
 
-/** Packed per-codepoint map: projected UTF-8 byte start/end, canonical UTF-8 byte start/end. */
+/** Packed map: projected UTF-8 byte start/end, canonical UTF-8 byte start/end (identity, run-level, or per-codepoint). */
 final readonly class Projection
 {
     /**
@@ -15,22 +15,63 @@ final readonly class Projection
      * clusters larger than 8192 input bytes; 16384 entries covers that expansion.
      */
     private const REORDER_WINDOW = 16384;
+    private const MAX_MAP_BYTES = 134217728;
+    private const MAX_IDENTITY_BYTES = 8388608;
 
     private bool $ordered;
+    private bool $identity;
+    private string $runFlags;
 
     public function __construct(
         public string $text,
         private string $map,
+        bool $identity = false,
+        string $runFlags = '',
     ) {
-        if (strlen($map) % 16 !== 0 || strlen($map) > 134217728) {
+        if ($identity) {
+            if (strlen($text) > self::MAX_IDENTITY_BYTES) {
+                throw new DomainFailure(Outcome::Incompatible, 'projection_limit');
+            }
+            $this->identity = true;
+            $this->runFlags = '';
+            $this->ordered = true;
+            return;
+        }
+        if (strlen($map) % 16 !== 0 || strlen($map) > self::MAX_MAP_BYTES) {
             throw new DomainFailure(Outcome::Incompatible, 'projection_limit');
         }
-        $this->ordered = self::isOrdered($map);
+        if ($runFlags !== '' && strlen($runFlags) !== intdiv(strlen($map), 16)) {
+            throw new DomainFailure(Outcome::Incompatible, 'projection_limit');
+        }
+        $this->identity = false;
+        $this->runFlags = $runFlags;
+        $this->ordered = $runFlags !== '' ? true : self::isOrdered($map);
+    }
+
+    /** Zero-map O(1) projection when projected bytes equal canonical UTF-8 bytes 1:1. */
+    public static function identity(string $text): self
+    {
+        return new self($text, '', true);
+    }
+
+    /**
+     * Monotonic run-level projection where each 16-byte entry in $runs is paired with a flag byte
+     * in $runFlags: "\x01" for a 1:1 linear UTF-8 byte run, "\x00" for an atomic collapsed run.
+     */
+    public static function fromRuns(string $text, string $runs, string $runFlags): self
+    {
+        return new self($text, $runs, false, $runFlags);
     }
 
     /** @return array{int,int}|null A contiguous canonical interval; reject partial decompositions. */
     public function canonicalInterval(int $start, int $end): ?array
     {
+        if ($this->identity) {
+            return $this->identityInterval($start, $end);
+        }
+        if ($this->runFlags !== '') {
+            return $this->runInterval($start, $end);
+        }
         $first = $this->index($start, false);
         $last = $this->index($end, true);
         if ($first === null || $last === null || $first > $last) {
@@ -56,6 +97,94 @@ final readonly class Projection
         }
 
         return [$low, $high];
+    }
+
+    /** @return array{int,int}|null */
+    private function identityInterval(int $start, int $end): ?array
+    {
+        $length = strlen($this->text);
+        if ($start < 0 || $end <= $start || $end > $length) {
+            return null;
+        }
+        if ((ord($this->text[$start]) & 0xC0) === 0x80) {
+            return null;
+        }
+        if ($end < $length && (ord($this->text[$end]) & 0xC0) === 0x80) {
+            return null;
+        }
+
+        return [$start, $end];
+    }
+
+    /** @return array{int,int}|null */
+    private function runInterval(int $start, int $end): ?array
+    {
+        $length = strlen($this->text);
+        if ($start < 0 || $end <= $start || $end > $length) {
+            return null;
+        }
+        $first = $this->findRun($start, false);
+        $last = $this->findRun($end, true);
+        if ($first === null || $last === null || $first > $last) {
+            return null;
+        }
+        $firstEntry = $this->entry($first);
+        if ($this->runFlags[$first] === "\x01") {
+            if ((ord($this->text[$start]) & 0xC0) === 0x80) {
+                return null;
+            }
+            $cStart = $firstEntry[2] + ($start - $firstEntry[0]);
+        } else {
+            if ($start !== $firstEntry[0]) {
+                return null;
+            }
+            $cStart = $firstEntry[2];
+        }
+        $lastEntry = $first === $last ? $firstEntry : $this->entry($last);
+        if ($this->runFlags[$last] === "\x01") {
+            if ($end < $length && (ord($this->text[$end]) & 0xC0) === 0x80) {
+                return null;
+            }
+            $cEnd = $lastEntry[2] + ($end - $lastEntry[0]);
+        } else {
+            if ($end !== $lastEntry[1]) {
+                return null;
+            }
+            $cEnd = $lastEntry[3];
+        }
+
+        return [$cStart, $cEnd];
+    }
+
+    private function findRun(int $offset, bool $isEnd): ?int
+    {
+        $low = 0;
+        $high = strlen($this->runFlags) - 1;
+        while ($low <= $high) {
+            $mid = intdiv($low + $high, 2);
+            $entry = $this->entry($mid);
+            if ($isEnd) {
+                if ($offset > $entry[0] && $offset <= $entry[1]) {
+                    return $mid;
+                }
+                if ($offset <= $entry[0]) {
+                    $high = $mid - 1;
+                } else {
+                    $low = $mid + 1;
+                }
+            } else {
+                if ($offset >= $entry[0] && $offset < $entry[1]) {
+                    return $mid;
+                }
+                if ($offset < $entry[0]) {
+                    $high = $mid - 1;
+                } else {
+                    $low = $mid + 1;
+                }
+            }
+        }
+
+        return null;
     }
 
     /** Non-decreasing, non-nesting canonical ranges: only adjacent entries can overlap. */

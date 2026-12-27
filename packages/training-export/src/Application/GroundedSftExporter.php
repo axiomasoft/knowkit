@@ -37,22 +37,12 @@ final readonly class GroundedSftExporter implements TraceExporter
 
         $resolvedCitationIds = [];
         foreach ($trace->citations as $aliasOrId) {
-            $ref = $trace->citationAliasMap->resolve($aliasOrId);
-            if ($ref !== null) {
-                $resolvedCitationIds[] = $ref->id()->value;
-                continue;
-            }
-            $alias = null;
-            foreach ($trace->citationAliasMap->all() as $candidateRef) {
-                if ($candidateRef->id()->value === $aliasOrId) {
-                    $alias = $candidateRef->id()->value;
-                    break;
-                }
-            }
-            if ($alias === null) {
+            $ref = $trace->citationAliasMap->resolve($aliasOrId)
+                ?? $trace->citationAliasMap->resolveById($aliasOrId);
+            if ($ref === null) {
                 throw new DomainFailure(Outcome::Denied, 'invalid_citation');
             }
-            $resolvedCitationIds[] = $alias;
+            $resolvedCitationIds[] = $ref->id()->value;
         }
 
         foreach ($trace->messages as $message) {

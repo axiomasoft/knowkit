@@ -77,17 +77,17 @@ final readonly class PdoDependencyStore implements DependencyStore
             $roots[(string) $rootRow['id']] = $rootRow;
         }
         $stmt->closeCursor();
+
         $foundRootIds = [];
+        $missingSourceIds = [];
         foreach ($refIds as $id => $ref) {
             $root = $roots[$id] ?? null;
             if ($root === null) {
                 $blocked[$id] = $ref;
-                $missingDecision = D\Decision::Unknown;
                 if ($ref->kind === 'source') {
-                    $missingDecision = $this->state($ref, $id, null, null)->decision === D\Decision::Deny ? D\Decision::Deny : D\Decision::Unknown;
-                }
-                if ($missingDecision === D\Decision::Deny || $decision !== D\Decision::Deny) {
-                    $decision = $missingDecision;
+                    $missingSourceIds[$id] = true;
+                } elseif ($decision !== D\Decision::Deny) {
+                    $decision = D\Decision::Unknown;
                 }
                 continue;
             }
@@ -96,6 +96,8 @@ final readonly class PdoDependencyStore implements DependencyStore
             }
             $foundRootIds[] = $id;
         }
+
+        $rows = [];
         if ($foundRootIds !== []) {
             $ancestorStmt = $this->db->execute(
                 'WITH RECURSIVE ancestors(id) AS ('
@@ -108,32 +110,88 @@ final readonly class PdoDependencyStore implements DependencyStore
             );
             $rows = $ancestorStmt->fetchAll(\PDO::FETCH_ASSOC);
             $ancestorStmt->closeCursor();
+        }
+
+        // Collect all distinct (source_id, source_version_id) pairs across missing source roots and ancestors.
+        $statePairs = [];
+        foreach (array_keys($missingSourceIds) as $sourceId) {
+            $statePairs[$sourceId . "\0"] = ['source_id' => $sourceId, 'source_version_id' => null];
+        }
+        $ancestorIds = [];
+        foreach ($rows as $row) {
+            $ancestorIds[] = (string) $row['id'];
+            $sourceId = (string) $row['source_id'];
+            $versionId = $row['source_version_id'] === null ? null : (string) $row['source_version_id'];
+            $statePairs[$sourceId . "\0" . ($versionId ?? '')] = ['source_id' => $sourceId, 'source_version_id' => $versionId];
+        }
+
+        $states = $this->statesBatch($statePairs);
+
+        foreach (array_keys($missingSourceIds) as $sourceId) {
+            $missingDecision = $this->evaluateState($states[$sourceId . "\0"] ?? null, null, null) === D\Decision::Deny
+                ? D\Decision::Deny
+                : D\Decision::Unknown;
+            if ($missingDecision === D\Decision::Deny || $decision !== D\Decision::Deny) {
+                $decision = $missingDecision;
+            }
+        }
+
+        if ($rows !== []) {
+            // 1 batched edge query for all returned ancestor IDs (ORDER BY child_id, parent_id).
+            $edgeStmt = $this->db->execute(
+                'SELECT e.child_id,n.kind,n.id,e.relation FROM ' . $this->db->table('dependency_edges') . ' e JOIN '
+                . $this->db->table('dependency_nodes') . ' n ON n.tenant_id=e.tenant_id AND n.id=e.parent_id'
+                . ' WHERE e.tenant_id=? AND e.child_id IN (SELECT value::text FROM jsonb_array_elements_text(?::jsonb))'
+                . ' ORDER BY e.child_id,e.parent_id',
+                [$this->tenant->value, json_encode($ancestorIds, JSON_THROW_ON_ERROR)],
+            );
+            $edgesByChild = [];
+            foreach ($edgeStmt->fetchAll(\PDO::FETCH_ASSOC) as $edgeRow) {
+                $edgesByChild[(string) $edgeRow['child_id']][] = $edgeRow;
+            }
+            $edgeStmt->closeCursor();
+
+            $allowedRows = [];
+            $allowedRefs = [];
             foreach ($rows as $row) {
-                $ancestor = $this->ref($row['kind'], $row['id']);
-                if ($this->parents($row['id'])->digest()->value !== $row['parent_set_digest']) {
+                $rowId = (string) $row['id'];
+                $ancestor = $this->ref((string) $row['kind'], $rowId);
+                $parentRefs = [];
+                foreach ($edgesByChild[$rowId] ?? [] as $edgeRow) {
+                    if ($edgeRow['relation'] !== 'required') {
+                        self::fail('immutable_conflict');
+                    }
+                    $parentRefs[] = $this->ref((string) $edgeRow['kind'], (string) $edgeRow['id']);
+                }
+                if ((new D\Parents($this->tenant, $parentRefs))->digest()->value !== $row['parent_set_digest']) {
                     self::fail('immutable_conflict');
                 }
-                $report = $this->state(
-                    $ancestor,
-                    $row['source_id'],
-                    $row['source_version_id'],
-                    $row['invalidated_epoch'] === null ? null : (string) $row['invalidated_epoch'],
-                );
-                if ($report->decision === D\Decision::Allow) {
-                    $meta = $this->metadata->resolve($ancestor);
+                $versionId = $row['source_version_id'] === null ? null : (string) $row['source_version_id'];
+                $invalidated = $row['invalidated_epoch'] === null ? null : (string) $row['invalidated_epoch'];
+                $rowDecision = $this->evaluateState($states[(string) $row['source_id'] . "\0" . ($versionId ?? '')] ?? null, $versionId, $invalidated);
+                if ($rowDecision === D\Decision::Allow) {
+                    $allowedRows[] = [$row, $ancestor];
+                    $allowedRefs[] = $ancestor;
+                } else {
+                    $blocked[$rowId] = $ancestor;
+                    if ($rowDecision === D\Decision::Deny || $decision !== D\Decision::Deny) {
+                        $decision = $rowDecision;
+                    }
+                }
+            }
+
+            if ($allowedRefs !== []) {
+                $resolved = $this->metadata->resolveMany($this->tenant, $allowedRefs);
+                foreach ($allowedRows as [$row, $ancestor]) {
+                    $meta = $resolved[NodeMetadata::key($ancestor)];
                     if ($meta['source'] !== $row['source_id'] || $meta['version'] !== $row['source_version_id']
                         || HashDomain::DependencyNodeIdentity->digest($meta['identity']) !== $row['identity_digest']) {
                         self::fail('immutable_conflict');
                     }
                 }
-                if ($report->decision !== D\Decision::Allow) {
-                    $blocked[$row['id']] = $ancestor;
-                    if ($report->decision === D\Decision::Deny || $decision !== D\Decision::Deny) {
-                        $decision = $report->decision;
-                    }
-                }
             }
         }
+
         ksort($blocked, SORT_STRING);
         return new D\UsabilityReport($decision, new D\NodeRefs($this->tenant, array_values($blocked)));
     }
@@ -141,39 +199,129 @@ final readonly class PdoDependencyStore implements DependencyStore
     /** The disclosure writer inserts evidence_usages first; this primitive stores only its immutable lineage. */
     public function recordUsage(D\Usage $usage): void
     {
+        $this->persistUsage($usage, null);
+    }
+
+    /**
+     * Records immutable usage lineage when the caller already verified checkAncestors() for every node
+     * under the same active tenant/KB/source transaction locks. Falls back to checkAncestors() if any
+     * node ID was not in the caller's verified set.
+     *
+     * @param list<string> $verifiedNodeIds
+     */
+    public function recordUsageWithVerifiedAncestors(D\Usage $usage, array $verifiedNodeIds): void
+    {
+        $this->persistUsage($usage, array_flip($verifiedNodeIds));
+    }
+
+    /** @param array<string, int>|null $verifiedNodeSet */
+    private function persistUsage(D\Usage $usage, ?array $verifiedNodeSet): void
+    {
         // Usage insertion holds tenant/KB/source shared guards; it never mutates the dependency DAG.
-        $w=$usage->toWire(); $this->guard(new D\TenantId($w->get('tenantId')));
-        $u=$this->db->row('SELECT * FROM '.$this->db->table('evidence_usages').' WHERE tenant_id=? AND id=?',[$this->tenant->value,$w->get('usageId')]);
-        if ($u===null) { self::fail('usage_not_prepared'); }
-        foreach (['disclosureAttemptId'=>'disclosure_attempt_id','selectionId'=>'selection_id','actorId'=>'actor_id','purpose'=>'purpose',
-            'hostScopeHash'=>'host_scope_hash','runRef'=>'run_ref','policyBindingDigest'=>'policy_binding_digest'] as $key=>$column) {
-            if ($u[$column]!==$w->get($key)) { self::fail('immutable_conflict'); }
+        $w = $usage->toWire();
+        $this->guard(new D\TenantId($w->get('tenantId')));
+        $u = $this->db->row('SELECT * FROM ' . $this->db->table('evidence_usages') . ' WHERE tenant_id=? AND id=?', [$this->tenant->value, $w->get('usageId')]);
+        if ($u === null) { self::fail('usage_not_prepared'); }
+        foreach (['disclosureAttemptId' => 'disclosure_attempt_id', 'selectionId' => 'selection_id', 'actorId' => 'actor_id', 'purpose' => 'purpose',
+            'hostScopeHash' => 'host_scope_hash', 'runRef' => 'run_ref', 'policyBindingDigest' => 'policy_binding_digest'] as $key => $column) {
+            if ($u[$column] !== $w->get($key)) { self::fail('immutable_conflict'); }
         }
         if (!PgTime::equals((string) $u['prepared_at'], (string) $w->get('checkedAt'))) { self::fail('immutable_conflict'); }
-        $expected=[]; $refs=[];
-        foreach ($w->get('fragmentRefs') as $fragment) {
-            $chunk=$fragment->get('chunkRef');
-            if ($chunk->get('tenantId')!==$this->tenant->value) { self::fail('scope_mismatch',D\Outcome::Denied); }
-            $ref=$this->ref('chunk',$chunk->get('chunkId')); $this->requireNode($ref);
-            if (Jcs::canonicalize($this->metadata->resolve($ref)['identity'])!==Jcs::canonicalize($chunk)) { self::fail('immutable_conflict'); }
-            $expected[$ref->id->value][]=$fragment; $refs[$ref->id->value]=$ref;
+
+        $fragmentRefs = $w->get('fragmentRefs');
+        $refs = [];
+        $fragmentChunks = [];
+        foreach ($fragmentRefs as $fragment) {
+            $chunk = $fragment->get('chunkRef');
+            if ($chunk->get('tenantId') !== $this->tenant->value) { self::fail('scope_mismatch', D\Outcome::Denied); }
+            $chunkId = (string) $chunk->get('chunkId');
+            $ref = $refs[$chunkId] ??= $this->ref('chunk', $chunkId);
+            $fragmentChunks[] = [$fragment, $chunk, $ref];
         }
-        foreach ($expected as $id=>$fragments) {
-            usort($fragments,static fn($a,$b)=>strcmp(Jcs::canonicalize($a),Jcs::canonicalize($b)));
-            $expected[$id]=Jcs::canonicalize(new JsonObject(['fragmentRefs'=>$fragments]));
+
+        // Batch requireNode + NodeMetadata::resolveMany for all distinct chunk refs.
+        $distinctRefs = array_values($refs);
+        if ($distinctRefs !== []) {
+            $nodeStmt = $this->db->execute(
+                'SELECT id,kind FROM ' . $this->db->table('dependency_nodes')
+                . ' WHERE tenant_id=? AND id IN (SELECT value::text FROM jsonb_array_elements_text(?::jsonb))',
+                [$this->tenant->value, json_encode(array_keys($refs), JSON_THROW_ON_ERROR)],
+            );
+            $nodesById = [];
+            foreach ($nodeStmt->fetchAll(\PDO::FETCH_ASSOC) as $nodeRow) {
+                $nodesById[(string) $nodeRow['id']] = (string) $nodeRow['kind'];
+            }
+            $nodeStmt->closeCursor();
+            foreach ($fragmentChunks as [, , $ref]) {
+                $kind = $nodesById[$ref->id->value] ?? null;
+                if ($kind === null) { self::fail('required_parent_missing'); }
+                if ($kind !== $ref->kind) { self::fail('immutable_conflict'); }
+            }
+            $resolvedMeta = $this->metadata->resolveMany($this->tenant, $distinctRefs);
+            $canonicalIdentities = [];
+            foreach ($distinctRefs as $ref) {
+                $canonicalIdentities[$ref->id->value] = Jcs::canonicalize($resolvedMeta[NodeMetadata::key($ref)]['identity']);
+            }
+        } else {
+            $canonicalIdentities = [];
         }
-        ksort($expected,SORT_STRING); $actual=[];
+
+        $grouped = [];
+        foreach ($fragmentChunks as [$fragment, $chunk, $ref]) {
+            if ($canonicalIdentities[$ref->id->value] !== Jcs::canonicalize($chunk)) {
+                self::fail('immutable_conflict');
+            }
+            $grouped[$ref->id->value][] = Jcs::canonicalize($fragment);
+        }
+        $expected = [];
+        foreach ($grouped as $id => $canonicalFragments) {
+            sort($canonicalFragments, SORT_STRING);
+            $expected[$id] = '{"fragmentRefs":[' . implode(',', $canonicalFragments) . ']}';
+        }
+        ksort($expected, SORT_STRING);
+        $actual = [];
         $this->tx->requireUsageGuards($this->tenant, new D\KbId($u['kb_id']), $this->usageSources(array_keys($expected)));
-        foreach ($this->db->execute('SELECT node_id,exact_version_ref FROM '.$this->db->table('usage_refs').' WHERE tenant_id=? AND usage_id=? ORDER BY node_id',
-            [$this->tenant->value,$w->get('usageId')])->fetchAll(\PDO::FETCH_ASSOC) as $r) { $actual[$r['node_id']]=Jcs::canonicalize(StrictJson::decode($r['exact_version_ref'])); }
-        if ($actual!==[]) {
-            if ($actual!==$expected) { self::fail('immutable_conflict'); }
+        $actualStmt = $this->db->execute(
+            'SELECT node_id,exact_version_ref FROM ' . $this->db->table('usage_refs') . ' WHERE tenant_id=? AND usage_id=? ORDER BY node_id',
+            [$this->tenant->value, $w->get('usageId')],
+        );
+        foreach ($actualStmt->fetchAll(\PDO::FETCH_ASSOC) as $r) {
+            $actual[$r['node_id']] = Jcs::canonicalize(StrictJson::decode($r['exact_version_ref']));
+        }
+        $actualStmt->closeCursor();
+        if ($actual !== []) {
+            if ($actual !== $expected) { self::fail('immutable_conflict'); }
             return; // Historical replay preserves evidence; it grants no new disclosure permission.
         }
-        $this->requireUsable($this->checkAncestors(new D\NodeRefs($this->tenant,array_values($refs))));
-        foreach ($expected as $id=>$wire) {
-            $this->db->execute('INSERT INTO '.$this->db->table('usage_refs').' VALUES (?,?,?,?,?::jsonb)',
-                [$this->tenant->value,$this->ids->next()->value,$w->get('usageId'),$id,$wire]);
+
+        $allVerified = $verifiedNodeSet !== null;
+        if ($allVerified) {
+            foreach (array_keys($refs) as $id) {
+                if (!isset($verifiedNodeSet[$id])) {
+                    $allVerified = false;
+                    break;
+                }
+            }
+        }
+        if (!$allVerified) {
+            $this->requireUsable($this->checkAncestors(new D\NodeRefs($this->tenant, $distinctRefs)));
+        }
+
+        if ($expected !== []) {
+            $records = [];
+            foreach ($expected as $id => $wire) {
+                $records[] = [
+                    'id' => $this->ids->next()->value,
+                    'node_id' => $id,
+                    'exact_version_ref' => $wire,
+                ];
+            }
+            $this->db->execute(
+                'INSERT INTO ' . $this->db->table('usage_refs') . ' (tenant_id,id,usage_id,node_id,exact_version_ref)'
+                . ' SELECT ?, r.id, ?, r.node_id, r.exact_version_ref::jsonb'
+                . ' FROM jsonb_to_recordset(?::jsonb) AS r(id text, node_id text, exact_version_ref text)',
+                [$this->tenant->value, $w->get('usageId'), json_encode($records, JSON_THROW_ON_ERROR)],
+            );
         }
     }
 
@@ -284,6 +432,58 @@ final readonly class PdoDependencyStore implements DependencyStore
             default=>self::fail('unsupported_node_kind'),
         });
     }
+    /**
+     * @param array<string, array{source_id:string,source_version_id:?string}> $pairs
+     * @return array<string, array<string, mixed>>
+     */
+    private function statesBatch(array $pairs): array
+    {
+        if ($pairs === []) {
+            return [];
+        }
+        $t = $this->tenant->value;
+        $stmt = $this->db->execute(
+            'SELECT q.source_id,q.source_version_id,(s.id IS NOT NULL AND t.id IS NOT NULL) AS source_found,'
+            . 's.lifecycle_state,t.serving_state,v.usability,'
+            . 'EXISTS (SELECT 1 FROM ' . $this->db->table('tombstones') . ' z WHERE z.tenant_id=? AND z.source_id=q.source_id) AS tombstoned,'
+            . 'EXISTS (SELECT 1 FROM ' . $this->db->table('lifecycle_events') . " e WHERE e.tenant_id=? AND e.source_id=q.source_id"
+            . " AND (e.type IN ('source.revoked','source.deletion_requested') OR (e.type='source_version.corrected' AND e.source_version_id=q.source_version_id))) AS marked"
+            . ' FROM jsonb_to_recordset(?::jsonb) AS q(source_id text, source_version_id text)'
+            . ' LEFT JOIN ' . $this->db->table('sources') . ' s ON s.tenant_id=? AND s.id=q.source_id'
+            . ' LEFT JOIN ' . $this->db->table('tenants') . ' t ON t.id=s.tenant_id'
+            . ' LEFT JOIN ' . $this->db->table('source_version_state') . ' v ON v.tenant_id=s.tenant_id AND v.id=q.source_version_id',
+            [$t, $t, json_encode(array_values($pairs), JSON_THROW_ON_ERROR), $t],
+        );
+        $result = [];
+        foreach ($stmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+            $version = $row['source_version_id'] === null ? '' : (string) $row['source_version_id'];
+            $result[(string) $row['source_id'] . "\0" . $version] = $row;
+        }
+        $stmt->closeCursor();
+        return $result;
+    }
+
+    /** @param array<string, mixed>|null $row */
+    private function evaluateState(?array $row, ?string $version, ?string $invalidated): D\Decision
+    {
+        if ($row === null) {
+            return $invalidated !== null ? D\Decision::Deny : D\Decision::Unknown;
+        }
+        if (!(bool) $row['source_found']) {
+            if ((bool) $row['tombstoned'] || $invalidated !== null) {
+                return D\Decision::Deny;
+            }
+            return D\Decision::Unknown;
+        }
+        $decision = ($version !== null && $row['usability'] === null) ? D\Decision::Unknown : D\Decision::Allow;
+        if ($invalidated !== null || (bool) $row['tombstoned'] || (bool) $row['marked']
+            || $row['lifecycle_state'] !== 'active' || $row['serving_state'] !== 'ready'
+            || ($row['usability'] !== null && $row['usability'] !== 'usable')) {
+            return D\Decision::Deny;
+        }
+        return $decision;
+    }
+
     private function state(D\ResourceRef $ref,string $source,?string $version,?string $invalidated): D\UsabilityReport
     {
         $row=$this->db->row('SELECT s.lifecycle_state,t.serving_state,v.usability,

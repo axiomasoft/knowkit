@@ -98,7 +98,7 @@ final readonly class PdoDelivery implements OutboxDispatch
             throw new D\DomainFailure(D\Outcome::Unavailable, 'delivery_lease_lost');
         }
         return new D\DomainEvent(
-            $this->validator->decodeValid((string) $row['event_json'], 'urn:knowkit:schema:domain-event:1.0'),
+            $this->validator->decodeObject((string) $row['event_json'], 'urn:knowkit:schema:domain-event:1.0'),
             $this->validator,
         );
     }

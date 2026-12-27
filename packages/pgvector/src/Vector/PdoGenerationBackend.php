@@ -115,28 +115,30 @@ final readonly class PdoGenerationBackend implements GenerationReadBackend
         if ($row['vector_literal'] === null || $row['space_digest'] !== $this->space->digest()->value) {
             self::unreadable();
         }
-        $payload = VectorPayload::decode($row['vector_literal'], $this->space);
+        $decoded = VectorPayload::decodeForVerification((string) $row['vector_literal'], $this->space);
         if ($this->space->storageFormat === 'float32') {
-            if ($payload->digest !== $row['vector_digest']) {
+            if ($decoded['digest'] !== $row['vector_digest']) {
                 throw new D\DomainFailure(D\Outcome::Incompatible, 'vector_digest_mismatch');
             }
             return;
         }
 
-        if (!is_string($row['vector_digest']) || preg_match('/^[0-9a-f]{64}$/', $row['vector_digest']) !== 1) {
+        if (!is_string($row['vector_digest']) || strlen($row['vector_digest']) !== 64
+            || strspn($row['vector_digest'], '0123456789abcdef') !== 64) {
             throw new D\DomainFailure(D\Outcome::Incompatible, 'vector_digest_mismatch');
         }
-        foreach ($payload->values as $f) {
+        foreach ($decoded['values'] as $f) {
             if (abs($f - self::roundToFloat16($f)) > 1e-4 * max(1.0, abs($f))) {
                 throw new D\DomainFailure(D\Outcome::Incompatible, 'vector_digest_mismatch');
             }
         }
         if ($this->space->storageFormat === 'binary_quantized') {
             $bits = $row['quantized_bits'] ?? null;
-            if (!is_string($bits) || strlen($bits) !== $this->space->dimensions || preg_match('/^[01]+$/', $bits) !== 1) {
+            if (!is_string($bits) || strlen($bits) !== $this->space->dimensions
+                || strspn($bits, '01') !== $this->space->dimensions) {
                 throw new D\DomainFailure(D\Outcome::Incompatible, 'vector_digest_mismatch');
             }
-            foreach ($payload->values as $index => $f) {
+            foreach ($decoded['values'] as $index => $f) {
                 if ($f !== 0.0 && ($f > 0 ? '1' : '0') !== $bits[$index]) {
                     throw new D\DomainFailure(D\Outcome::Incompatible, 'vector_digest_mismatch');
                 }
@@ -204,13 +206,13 @@ final readonly class PdoGenerationBackend implements GenerationReadBackend
         return $this->inspect(new D\IndexManifest(StrictJson::decode($row['manifest_json']), $this->validator));
     }
 
-    /** Fast post-embed recheck of the pinned sealed generation metadata without re-hashing every vector. */
+    /** Fast post-embed recheck of the pinned sealed generation metadata in one joined query. */
     public function verifySealedMetadata(D\AuthorizedSearchScope $scope, ManifestView $view): ManifestView
     {
         if ($scope->embeddingSpaceDigest?->value !== $this->space->digest()->value) {
             throw new D\DomainFailure(D\Outcome::Incompatible, 'space_mismatch');
         }
-        $row = $this->db->row($this->sealedSql(), [$scope->tenantId->value, $scope->kbId->value,
+        $row = $this->db->row($this->sealedMetadataSql(), [$scope->tenantId->value, $scope->kbId->value,
             $scope->snapshotId->value, $scope->generationId->value]);
         if ($row === null) {
             throw new D\DomainFailure(D\Outcome::Unavailable, 'sealed_generation_unavailable');
@@ -218,9 +220,17 @@ final readonly class PdoGenerationBackend implements GenerationReadBackend
         if (!hash_equals($view->candidate->digest->value, (string) $row['manifest_digest'])) {
             return $this->inspect(new D\IndexManifest(StrictJson::decode($row['manifest_json']), $this->validator));
         }
-        $generation = $this->generation($view);
-        $this->assertSpaceReceipt($view);
-        if ((int) $generation['chunk_count'] !== $view->count()) {
+        $view->assertGeneration($row);
+        if ($row['vg_manifest_digest'] === null) {
+            self::unreadable();
+        }
+        if ($row['vg_manifest_digest'] !== $view->candidate->digest->value
+            || $row['vg_space_digest'] !== $this->space->digest()->value
+            || ($row['vg_storage_format'] ?? 'float32') !== $this->space->storageFormat
+            || Jcs::canonicalize(StrictJson::decode((string) $row['vg_space_json'])) !== Jcs::canonicalize($this->space->toWire())) {
+            throw new D\DomainFailure(D\Outcome::Incompatible, 'space_mismatch');
+        }
+        if ((int) $row['chunk_count'] !== $view->count()) {
             self::unreadable();
         }
 
@@ -238,6 +248,26 @@ final readonly class PdoGenerationBackend implements GenerationReadBackend
             JOIN $mapping sg ON sg.tenant_id=s.tenant_id AND sg.kb_id=s.kb_id AND sg.snapshot_id=s.id
             JOIN $generations g ON g.tenant_id=sg.tenant_id AND g.kb_id=sg.kb_id
                 AND g.id=sg.generation_id AND g.profile_id=sg.profile_id
+            WHERE s.tenant_id=? AND s.kb_id=? AND s.id=? AND g.id=?
+                AND s.sealed AND g.state IN ('sealed','active','retired')
+            SQL;
+    }
+
+    private function sealedMetadataSql(): string
+    {
+        $snapshots = $this->db->table('publication_snapshots');
+        $mapping = $this->db->table('snapshot_generations');
+        $generations = $this->db->table('index_generations');
+        $vectorGen = $this->db->table('vector_generations');
+
+        return <<<SQL
+            SELECT g.*, vg.manifest_digest AS vg_manifest_digest, vg.space_digest AS vg_space_digest,
+                vg.space_json AS vg_space_json, vg.storage_format AS vg_storage_format
+            FROM $snapshots s
+            JOIN $mapping sg ON sg.tenant_id=s.tenant_id AND sg.kb_id=s.kb_id AND sg.snapshot_id=s.id
+            JOIN $generations g ON g.tenant_id=sg.tenant_id AND g.kb_id=sg.kb_id
+                AND g.id=sg.generation_id AND g.profile_id=sg.profile_id
+            LEFT JOIN $vectorGen vg ON vg.tenant_id=g.tenant_id AND vg.generation_id=g.id
             WHERE s.tenant_id=? AND s.kb_id=? AND s.id=? AND g.id=?
                 AND s.sealed AND g.state IN ('sealed','active','retired')
             SQL;

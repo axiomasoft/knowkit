@@ -1,6 +1,6 @@
 """Lightweight worker result and profile types; no parser activation."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Callable, Any
 
 from .protocol import fingerprint
@@ -17,6 +17,7 @@ class Asset:
 class ParsedDocument:
     ir: dict[str, Any]
     assets: tuple[Asset, ...] = ()
+    ir_bytes: bytes | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass(frozen=True)

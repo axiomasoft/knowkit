@@ -14,6 +14,8 @@ abstract class CompressedBlobDecoder implements BlobDecoder
 {
     protected int $uncompressedRead = 0;
     private bool $streamEof = false;
+    private ?\HashContext $readHash = null;
+    private bool $verified = false;
 
     /** @param resource $handle */
     public function __construct(
@@ -24,6 +26,9 @@ abstract class CompressedBlobDecoder implements BlobDecoder
     ) {
         if (fseek($this->handle, BlobCompressionCodec::HEADER_BYTES) !== 0) {
             throw new DomainFailure(Outcome::Unavailable, 'blob_io_failed');
+        }
+        if ($this->ref !== null) {
+            $this->readHash = hash_init('sha256');
         }
     }
 
@@ -57,16 +62,23 @@ abstract class CompressedBlobDecoder implements BlobDecoder
             return '';
         }
         $chunk = $this->pullChunk($limit);
-        $this->uncompressedRead += strlen($chunk);
-        if ($this->uncompressedRead > $this->expectedLength) {
-            throw new DomainFailure(Outcome::Incompatible, 'digest_mismatch');
+        if ($chunk !== '') {
+            $this->uncompressedRead += strlen($chunk);
+            if ($this->uncompressedRead > $this->expectedLength) {
+                throw new DomainFailure(Outcome::Incompatible, 'digest_mismatch');
+            }
+            if ($this->readHash !== null) {
+                hash_update($this->readHash, $chunk);
+            }
         }
         if ($chunk === '') {
             if ($this->uncompressedRead < $this->expectedLength) {
                 throw new DomainFailure(Outcome::Incompatible, 'digest_mismatch');
             }
+            $this->finalizeReadHash();
             $this->streamEof = true;
         } elseif ($this->uncompressedRead >= $this->expectedLength) {
+            $this->finalizeReadHash();
             $this->streamEof = true;
         }
 
@@ -76,6 +88,24 @@ abstract class CompressedBlobDecoder implements BlobDecoder
     public function eof(): bool
     {
         return $this->streamEof || $this->uncompressedRead >= $this->expectedLength || $this->rawEof();
+    }
+
+    public function isDigestVerified(): bool
+    {
+        return $this->verified;
+    }
+
+    private function finalizeReadHash(): void
+    {
+        if ($this->readHash === null || $this->ref === null) {
+            return;
+        }
+        $digest = hash_final($this->readHash);
+        $this->readHash = null;
+        if ($this->uncompressedRead !== $this->expectedLength || !hash_equals($this->ref->digest->value, $digest)) {
+            throw new DomainFailure(Outcome::Incompatible, 'digest_mismatch');
+        }
+        $this->verified = true;
     }
 
     /** @param int<1, max> $limit */

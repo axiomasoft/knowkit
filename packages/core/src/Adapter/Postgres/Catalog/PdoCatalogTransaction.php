@@ -42,8 +42,10 @@ final class PdoCatalogTransaction implements CatalogTransaction
         try {
             $this->db->pdo->beginTransaction();
             $this->db->execute('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
-            $this->db->execute("SET LOCAL lock_timeout='" . $this->timeouts->lockTimeout . "'");
-            $this->db->execute("SET LOCAL statement_timeout='" . $this->timeouts->statementTimeout . "'");
+            $this->db->row(
+                "SELECT set_config('lock_timeout', ?, true), set_config('statement_timeout', ?, true)",
+                [$this->timeouts->lockTimeout, $this->timeouts->statementTimeout],
+            );
             $result = $operation();
             if (hrtime(true) - $started >= $this->timeouts->deadlineNs) {
                 throw new DomainFailure(Outcome::Unavailable, 'transaction_deadline');

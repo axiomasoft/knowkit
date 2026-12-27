@@ -33,11 +33,7 @@ final class NfdNormalizerAdapter implements NfdNormalizer
             throw new D\DomainFailure(D\Outcome::Incompatible, 'projection_limit');
         }
         if (preg_match('/[^\x00-\x7f]/', $text) === 0) {
-            $map = '';
-            for ($i = 0; $i < $len; $i++) {
-                $map .= pack('N4', $i, $i + 1, $i, $i + 1);
-            }
-            return new Projection($text, $map);
+            return Projection::identity($text);
         }
         $output = '';
         $map = '';

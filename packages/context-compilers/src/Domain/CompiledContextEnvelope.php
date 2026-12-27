@@ -30,15 +30,24 @@ final readonly class CompiledContextEnvelope
         public int $estimatedCachedTokens,
         public int $estimatedUncachedTokens,
         public bool $compactionRecommended,
+        private ?string $canonicalToolsJson = null,
     ) {
+    }
+
+    public function canonicalToolsJson(): string
+    {
+        return $this->canonicalToolsJson ?? Jcs::canonicalize($this->canonicalTools);
     }
 
     public function prefixTokens(): int
     {
         $sum = $this->canonicalTools === []
             ? 0
-            : intdiv(strlen(Jcs::canonicalize($this->canonicalTools)) + 3, 4);
-        foreach ([...$this->systemBlocks, ...$this->staticDataPrefixBlocks] as $b) {
+            : intdiv(strlen($this->canonicalToolsJson()) + 3, 4);
+        foreach ($this->systemBlocks as $b) {
+            $sum += $b->tokenEstimate;
+        }
+        foreach ($this->staticDataPrefixBlocks as $b) {
             $sum += $b->tokenEstimate;
         }
 
@@ -48,7 +57,10 @@ final readonly class CompiledContextEnvelope
     public function totalTokens(): int
     {
         $sum = $this->prefixTokens();
-        foreach ([...$this->historyBlocks, ...$this->volatileSuffixBlocks] as $b) {
+        foreach ($this->historyBlocks as $b) {
+            $sum += $b->tokenEstimate;
+        }
+        foreach ($this->volatileSuffixBlocks as $b) {
             $sum += $b->tokenEstimate;
         }
 
@@ -90,6 +102,7 @@ final readonly class CompiledContextEnvelope
             $estimatedCachedTokens ?? $this->estimatedCachedTokens,
             $estimatedUncachedTokens ?? $this->estimatedUncachedTokens,
             $compactionRecommended ?? $this->compactionRecommended,
+            $this->canonicalToolsJson,
         );
     }
 }

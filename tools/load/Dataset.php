@@ -86,8 +86,8 @@ final class Dataset
         \KnowKit\Adapter\Postgres\Catalog\Connection::schema($role);
         $db->pdo->exec('RESET ROLE');
         try {
-            foreach (['sources', 'resource_ledger', 'source_versions', 'document_revisions', 'documents', 'segments',
-                'blocks', 'chunk_sets', 'chunks', 'index_memberships', 'snapshot_memberships', 'lexical_documents'] as $table) {
+            foreach (['sources', 'resource_ledger', 'source_versions', 'source_version_state', 'document_revisions', 'documents', 'segments',
+                'blocks', 'chunk_sets', 'chunks', 'source_memberships', 'index_memberships', 'snapshot_memberships', 'lexical_documents'] as $table) {
                 $db->pdo->exec('ANALYZE ' . $db->table($table));
             }
         } finally {
@@ -145,6 +145,13 @@ final class Dataset
             }
             $this->rows[$table][] = $row;
         }
+        $this->rows['source_version_state'][] = [
+            'tenant_id' => self::id(1),
+            'id' => self::id(20000000 + $number),
+            'usability' => 'usable',
+            'corrected_by_version_id' => null,
+            'event_id' => null,
+        ];
         $this->resources(number: $number, ids: $ids, canonical: $canonical);
         $set = $this->chunkSet(number: $number, ids: $ids, text: $text);
         $last = array_key_last($this->rows['chunk_sets']);
@@ -263,7 +270,7 @@ final class Dataset
 
     private function flush(): void
     {
-        $order = ['sources', 'resource_ledger', 'source_versions', 'document_revisions', 'documents', 'segments', 'blocks',
+        $order = ['sources', 'resource_ledger', 'source_versions', 'source_version_state', 'document_revisions', 'documents', 'segments', 'blocks',
             'chunk_sets', 'chunks', 'source_memberships', 'index_memberships', 'snapshot_memberships', 'lexical_documents'];
         $db = $this->fixture->catalog->db;
         foreach ($order as $table) {

@@ -10,6 +10,7 @@ use KnowKit\Domain\Contract\ContractValidator;
 use KnowKit\Domain\Contract\StrictJson;
 use KnowKit\Port\BlobStore;
 use KnowKit\Port\CanonicalDocuments;
+use KnowKit\Port\DigestVerifiedStream;
 
 /** Reads accepted exact IR objects afresh. No host callback or blob operation runs under locks. */
 final readonly class PdoCanonicalDocuments implements CanonicalDocuments
@@ -107,7 +108,12 @@ final readonly class PdoCanonicalDocuments implements CanonicalDocuments
         } finally {
             $stream->close();
         }
-        if (strlen($bytes) !== $length || hash('sha256', $bytes) !== $ref->digest->value) {
+        if (strlen($bytes) !== $length) {
+            throw new D\DomainFailure(D\Outcome::Incompatible, 'digest_mismatch');
+        }
+        $verified = $stream instanceof DigestVerifiedStream ? $stream->verifiedDigestHex() : null;
+        if (($verified === null || !hash_equals($ref->digest->value, $verified))
+            && !hash_equals($ref->digest->value, hash('sha256', $bytes))) {
             throw new D\DomainFailure(D\Outcome::Incompatible, 'digest_mismatch');
         }
 

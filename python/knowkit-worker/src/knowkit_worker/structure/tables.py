@@ -4,7 +4,6 @@ Rebases DeepTutor slice/visual-grounding regressions onto immutable IR spans.
 No MinerU implementation or donor runtime is used.
 """
 
-from copy import deepcopy
 from dataclasses import asdict, dataclass
 
 from ..protocol import Refusal
@@ -51,7 +50,7 @@ def retain_table(ir: dict, block_id: str, rows: int, columns: int, cells: list[C
             raise Refusal("table_cell_overlap")
         active.append(cell)
     block["kind"] = "table"
-    block["table"] = {"rows": rows, "columns": columns, "cells": [deepcopy(asdict(c)) for c in cells]}
+    block["table"] = {"rows": rows, "columns": columns, "cells": [asdict(c) for c in cells]}
     block["provenance"]["kind"] = "table_representation"
     if any(not cell.spans for cell in cells):
         unavailable(ir, "table_cell_locators", "table_cell_locator_unavailable")

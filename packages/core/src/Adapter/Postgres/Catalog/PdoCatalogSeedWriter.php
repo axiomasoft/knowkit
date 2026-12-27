@@ -352,33 +352,85 @@ final readonly class PdoCatalogSeedWriter implements CatalogSeedRepository
             }
             $stmt->closeCursor();
         }
+        $records = [];
         foreach ($chunkSet->chunks as $chunk) {
             /** @var ChunkMetadata $details */
             $details = $metadata->chunks[$chunk->ref->chunkId->value];
-            $want = [$chunk->ref->chunkDigest->value, (string) strlen($chunk->text())];
+            $byteLength = strlen($chunk->text());
+            $want = [$chunk->ref->chunkDigest->value, (string) $byteLength];
             if (($resourceMap[$details->canonicalResourceId->value] ?? null) !== $want) {
                 self::fail('chunk_resource_required');
             }
-            $this->inserter->insertOnce(
-                'chunks',
-                [
-                    'tenant_id' => $tenantId->value,
-                    'id' => $chunk->ref->chunkId->value,
-                    'chunk_set_id' => $chunkSet->chunkSetId->value,
-                    'content_digest' => $chunk->ref->chunkDigest->value,
-                    'document_id' => $chunk->documentId->value,
-                    'spans_json' => Jcs::canonicalize(array_map(
-                        static fn($s) => $s->locator->toWire()->with('textDigest', $s->textDigest->value),
-                        $chunk->spans,
-                    )),
-                    'provenance_json' => Jcs::canonicalize($details->provenance),
-                    'byte_length' => (string) strlen($chunk->text()),
-                    'structure_path' => Jcs::canonicalize($details->structurePath),
-                    'canonical_payload_ref' => $details->canonicalResourceId->value,
-                ],
-                ['tenant_id' => $tenantId->value, 'id' => $chunk->ref->chunkId->value],
-                ['spans_json', 'provenance_json', 'structure_path'],
-            );
+            $records[] = [
+                'id' => $chunk->ref->chunkId->value,
+                'content_digest' => $chunk->ref->chunkDigest->value,
+                'document_id' => $chunk->documentId->value,
+                'spans_json' => Jcs::canonicalize(array_map(
+                    static fn($s) => $s->locator->toWire()->with('textDigest', $s->textDigest->value),
+                    $chunk->spans,
+                )),
+                'provenance_json' => Jcs::canonicalize($details->provenance),
+                'byte_length' => $byteLength,
+                'structure_path' => Jcs::canonicalize($details->structurePath),
+                'canonical_payload_ref' => $details->canonicalResourceId->value,
+            ];
+        }
+        if ($records === []) {
+            return;
+        }
+        $insertSql = 'INSERT INTO ' . $this->db->table('chunks')
+            . ' (tenant_id,id,chunk_set_id,content_digest,document_id,spans_json,provenance_json,byte_length,structure_path,canonical_payload_ref)'
+            . ' SELECT ?,r.id,?,r.content_digest,r.document_id,r.spans_json::jsonb,r.provenance_json::jsonb,r.byte_length,r.structure_path::jsonb,r.canonical_payload_ref'
+            . ' FROM jsonb_to_recordset(?::jsonb) AS r('
+            . 'id text,content_digest text,document_id text,spans_json text,provenance_json text,byte_length bigint,structure_path text,canonical_payload_ref text)'
+            . ' ON CONFLICT DO NOTHING RETURNING id';
+        foreach (array_chunk($records, 512) as $batch) {
+            $stmt = $this->db->execute($insertSql, [$tenantId->value, $chunkSet->chunkSetId->value, json_encode($batch, JSON_THROW_ON_ERROR)]);
+            $inserted = $stmt->fetchAll(\PDO::FETCH_COLUMN);
+            $stmt->closeCursor();
+            if (count($inserted) < count($batch)) {
+                $insertedSet = [];
+                foreach ($inserted as $id) {
+                    $insertedSet[(string) $id] = true;
+                }
+                $seenIds = [];
+                $conflicts = [];
+                $conflictIds = [];
+                foreach ($batch as $item) {
+                    $id = $item['id'];
+                    $dup = isset($seenIds[$id]);
+                    $seenIds[$id] = true;
+                    if (!isset($insertedSet[$id]) || $dup) {
+                        $conflicts[] = $item;
+                        $conflictIds[$id] = true;
+                    }
+                }
+                $existingStmt = $this->db->execute(
+                    'SELECT id,chunk_set_id,content_digest,document_id,spans_json,provenance_json,byte_length,structure_path,canonical_payload_ref'
+                    . ' FROM ' . $this->db->table('chunks')
+                    . ' WHERE tenant_id=? AND id IN (SELECT value::text FROM jsonb_array_elements_text(?::jsonb))',
+                    [$tenantId->value, json_encode(array_keys($conflictIds), JSON_THROW_ON_ERROR)],
+                );
+                $existing = [];
+                foreach ($existingStmt->fetchAll(\PDO::FETCH_ASSOC) as $row) {
+                    $existing[(string) $row['id']] = $row;
+                }
+                $existingStmt->closeCursor();
+                foreach ($conflicts as $item) {
+                    $row = $existing[$item['id']] ?? null;
+                    if ($row === null
+                        || (string) $row['chunk_set_id'] !== $chunkSet->chunkSetId->value
+                        || (string) $row['content_digest'] !== $item['content_digest']
+                        || (string) $row['document_id'] !== $item['document_id']
+                        || (string) $row['byte_length'] !== (string) $item['byte_length']
+                        || (string) $row['canonical_payload_ref'] !== $item['canonical_payload_ref']
+                        || Jcs::canonicalize(\KnowKit\Domain\Contract\StrictJson::decode((string) $row['spans_json'], 4_194_304)) !== $item['spans_json']
+                        || Jcs::canonicalize(\KnowKit\Domain\Contract\StrictJson::decode((string) $row['provenance_json'], 4_194_304)) !== $item['provenance_json']
+                        || Jcs::canonicalize(\KnowKit\Domain\Contract\StrictJson::decode((string) $row['structure_path'], 4_194_304)) !== $item['structure_path']) {
+                        self::fail();
+                    }
+                }
+            }
         }
     }
 
