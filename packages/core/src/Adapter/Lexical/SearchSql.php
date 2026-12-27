@@ -11,6 +11,9 @@ final class SearchSql
 {
     public static function select(Connection $db): string
     {
+        $t = $db->table('tenants'); $k = $db->table('knowledge_bases');
+        $src = $db->table('sources'); $svs = $db->table('source_version_state');
+        $ts = $db->table('tombstones');
         $l = $db->table('lexical_documents'); $i = $db->table('index_memberships');
         $s = $db->table('snapshot_memberships'); $c = $db->table('chunks');
         $m = $db->table('source_memberships');
@@ -28,7 +31,11 @@ WITH args AS MATERIALIZED (
 ), permitted AS MATERIALIZED (
  SELECT l.chunk_id, l.simple_tsvector, l.exact_tokens, v.literal_match
  FROM args a
+ JOIN $t t ON t.id=a.tenant AND t.serving_state='ready'
+ JOIN $k k ON k.tenant_id=t.id AND k.id=a.kb AND k.removed_at IS NULL
  JOIN $s s ON s.tenant_id=a.tenant AND s.kb_id=a.kb AND s.snapshot_id=a.snapshot AND s.generation_id=a.generation
+ JOIN $src src ON src.tenant_id=s.tenant_id AND src.id=s.source_id AND src.lifecycle_state='active'
+ JOIN $svs svs ON svs.tenant_id=s.tenant_id AND svs.id=s.source_version_id AND svs.usability='usable'
  JOIN $i i ON i.tenant_id=s.tenant_id AND i.generation_id=s.generation_id
    AND i.source_version_id=s.source_version_id AND i.revision_id=s.revision_id AND i.chunk_set_id=s.chunk_set_id
  JOIN verified v ON v.source_id=s.source_id AND v.source_version_id=i.source_version_id
@@ -42,9 +49,10 @@ WITH args AS MATERIALIZED (
    AND l.source_id=s.source_id AND l.source_version_id=i.source_version_id AND l.text_digest=i.chunk_digest
  WHERE s.profile_id='postgres-fts-simple-v1'
    AND s.source_version_id IN (SELECT value::char(26) FROM jsonb_array_elements_text(a.allowed))
-   AND (a.collections IS NULL OR EXISTS (
+   AND NOT EXISTS (SELECT 1 FROM $ts ts WHERE ts.tenant_id=s.tenant_id AND ts.source_id=s.source_id)
+   AND EXISTS (
      SELECT 1 FROM $m m WHERE m.tenant_id=s.tenant_id AND m.kb_id=s.kb_id AND m.source_id=s.source_id
-       AND m.collection_id IN (SELECT value::char(26) FROM jsonb_array_elements_text(a.collections))))
+       AND (a.collections IS NULL OR m.collection_id IN (SELECT value::char(26) FROM jsonb_array_elements_text(a.collections))))
 ), matched AS MATERIALIZED (
  SELECT p.chunk_id, CASE WHEN jsonb_array_length(a.identifiers)>0 THEN 1 ELSE 0 END exact_match,
    CASE WHEN a.lexical='' THEN 1.0 ELSE ts_rank(p.simple_tsvector,websearch_to_tsquery('pg_catalog.simple',a.lexical)) END score

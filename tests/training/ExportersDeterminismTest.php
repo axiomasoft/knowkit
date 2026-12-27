@@ -108,6 +108,7 @@ final class ExportersDeterminismTest extends TestCase
             TrainingTestSupport::allowRightsPolicy(),
             TrainingTestSupport::allowDependencyStore(),
             $redactor,
+            TrainingTestSupport::clock(),
         );
         $handler = new TrainingExportJobHandler($gate, $redactor->id());
         self::assertSame('export_training_traces', TrainingExportJobHandler::jobType()->value);
@@ -155,6 +156,7 @@ final class ExportersDeterminismTest extends TestCase
                 TrainingTestSupport::allowRightsPolicy(),
                 TrainingTestSupport::allowDependencyStore(),
                 $redactor,
+                TrainingTestSupport::clock(),
             ),
             $redactor->id(),
         );
@@ -194,6 +196,7 @@ final class ExportersDeterminismTest extends TestCase
                 TrainingTestSupport::allowRightsPolicy(),
                 TrainingTestSupport::allowDependencyStore(),
                 $redactor,
+                TrainingTestSupport::clock(),
             ),
             $redactor->id(),
         );

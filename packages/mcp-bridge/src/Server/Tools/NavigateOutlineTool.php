@@ -11,6 +11,7 @@ use KnowKit\Bridge\Mcp\Server\McpTool;
 use KnowKit\Domain\Layers\ResolutionTier;
 use KnowKit\Domain\Operation;
 use KnowKit\Port\AccessPolicy;
+use KnowKit\Port\Clock;
 
 final readonly class NavigateOutlineTool implements McpTool
 {
@@ -19,8 +20,9 @@ final readonly class NavigateOutlineTool implements McpTool
     public function __construct(
         private McpBackend $backend,
         ?AccessPolicy $accessPolicy = null,
+        ?Clock $clock = null,
     ) {
-        $this->policy = new McpPolicyGuard($accessPolicy);
+        $this->policy = new McpPolicyGuard($accessPolicy, $clock);
     }
 
     public function name(): string

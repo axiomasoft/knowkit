@@ -112,9 +112,9 @@ final class Fixture
         $db = $this->lexical->catalog->db;
         foreach ($this->lexical->sets as $set) {
             $s = $set->chunkSet->revisionRef->sourceRef;
-            $db->execute("INSERT INTO source_version_state VALUES (?,?,'usable',NULL,NULL)",
+            $db->execute("INSERT INTO source_version_state VALUES (?,?,'usable',NULL,NULL) ON CONFLICT DO NOTHING",
                 [$s->tenantId->value, $s->sourceVersionId->value]);
-            $db->execute("INSERT INTO source_memberships (tenant_id,id,source_id,kb_id,metadata) VALUES (?,?,?,?,'{}')",
+            $db->execute("INSERT INTO source_memberships (tenant_id,id,source_id,kb_id,metadata) VALUES (?,?,?,?,'{}') ON CONFLICT DO NOTHING",
                 [$s->tenantId->value, $this->lexical->catalog->ids->next()->value, $s->sourceId->value, self::id(100)]);
         }
         $this->build(['allowed', 'tie', 'denied'], 1, 501, 510, $seal);

@@ -172,6 +172,14 @@ final class ServerProtocolTest extends TestCase
         ], $headers);
         self::assertCount(3, $templates['result']['resourceTemplates']);
 
+        $resourcesList = $server->handle([
+            'jsonrpc' => '2.0',
+            'id' => 'r1b',
+            'method' => 'resources/list',
+            'params' => [],
+        ], $headers);
+        self::assertSame([], $resourcesList['result']['resources']);
+
         $readDigest = $server->handle([
             'jsonrpc' => '2.0',
             'id' => 'r2',
@@ -238,25 +246,29 @@ final class ServerProtocolTest extends TestCase
         );
 
         $backend = $this->createBackend();
-        $policy = $this->allowPolicy($mode);
+        $clock = $this->fixedClock();
+        $policy = $this->allowPolicy($mode, $clock);
 
         return new StatelessMcpServer(
             $auth,
-            CanonicalToolRegistry::withDefaultTools($backend, $policy),
-            new ResourceTemplateHandler($backend, $policy),
-            new DirectivePromptHandler([$directive]),
+            CanonicalToolRegistry::withDefaultTools($backend, $policy, $clock),
+            new ResourceTemplateHandler($backend, $policy, $clock),
+            new DirectivePromptHandler([$directive], $policy, $clock),
         );
     }
 
-    private function allowPolicy(DisclosureMode $mode): AccessPolicy
+    private function fixedClock(): Clock
     {
-        $clock = new class implements Clock {
+        return new class implements Clock {
             public function now(): UtcInstant
             {
                 return new UtcInstant('2026-11-27T12:00:00Z');
             }
         };
+    }
 
+    private function allowPolicy(DisclosureMode $mode, Clock $clock): AccessPolicy
+    {
         return new ScopedAllowPolicy(
             InstanceId::fromString('support_faq'),
             new TenantId(self::TENANT_ID),

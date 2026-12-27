@@ -387,4 +387,112 @@ final class DirectivePromotionTest extends TestCase
             self::assertNull($layerStore->findDirective($tenantId, $blockedId));
         });
     }
+
+    public function testPgPromotionRejectsStaleOrForgedPolicyEpochsAndBlockedTenantOrRemovedKb(): void
+    {
+        CatalogFixture::run(function (CatalogFixture $fx): void {
+            $fx->tenant(1);
+            $fx->kb(1);
+            $tenantId = new TenantId(CatalogFixture::id(1));
+            $depStore = new PdoDependencyStore($fx->db, $fx->tx, $tenantId, $fx->ids);
+            $layerStore = new PdoLayerStore($fx->db, $fx->tx, $fx->clock, $fx->ids);
+            $scope = $fx->scope(1);
+
+            $makeCommand = static fn (int $num): PromoteDirective => new PromoteDirective(
+                directiveId: new Ulid(CatalogFixture::id($num)),
+                version: 1,
+                title: 'Epoch Guarded Directive',
+                contentFormat: 'compact_markdown',
+                body: 'Never bypass authoritative catalog epochs.',
+                lockedRules: new JsonObject(['safety.epoch' => true]),
+                derivedFrom: [],
+                approvalDigest: new Sha256(str_repeat('8', 64)),
+            );
+
+            // 1) Forged policy returning wrong tenantPolicyEpoch (99 instead of authoritative DB 0) is rejected.
+            $forgedReceiptFactory = fn (Scope $s, ResourceRef $r, Operation $o): DecisionReceipt => $this->receipt($s, $r, $o, 'Allow', $fx->clock->now());
+            $forgedPolicy = new class($forgedReceiptFactory) implements AccessPolicy {
+                public function __construct(private readonly \Closure $factory) {}
+                public function authorizeQuery(Scope $scope): QueryGrant { throw new \LogicException('Unused'); }
+                public function decide(Scope $scope, ResourceRef $resource, Operation $operation): DecisionReceipt
+                {
+                    return ($this->factory)($scope, $resource, $operation);
+                }
+            };
+            $forgedService = new DirectivePromotionService($forgedPolicy, $layerStore, $depStore, $fx->clock, $fx->tx);
+            $forgedId = new Ulid(CatalogFixture::id(510));
+            try {
+                // receipt() hardcodes tenantPolicyEpoch='1' while DB tenant_policy_epoch='0'.
+                $forgedService->promote($scope, $makeCommand(510), $fx->context('promote-forged-1', null, 'current'));
+                self::fail('Expected POLICY_CHANGED when receipt tenantPolicyEpoch diverges from DB');
+            } catch (DomainFailure $e) {
+                self::assertSame(Outcome::Denied, $e->outcome);
+                self::assertSame('POLICY_CHANGED', $e->errorCode);
+            }
+            self::assertNull($layerStore->findDirective($tenantId, $forgedId));
+
+            // 2) Concurrent KB epoch bump between AccessPolicy::decide() and TX commit is rejected.
+            $racingPolicy = new class($fx->owner, $fx->db, $scope) implements AccessPolicy {
+                public function __construct(
+                    private readonly AccessPolicy $inner,
+                    private readonly \KnowKit\Adapter\Postgres\Catalog\Connection $db,
+                    private readonly Scope $scope,
+                ) {}
+                public function authorizeQuery(Scope $scope): QueryGrant { throw new \LogicException('Unused'); }
+                public function decide(Scope $scope, ResourceRef $resource, Operation $operation): DecisionReceipt
+                {
+                    $receipt = $this->inner->decide($scope, $resource, $operation);
+                    $this->db->execute(
+                        'UPDATE ' . $this->db->table('knowledge_bases') . ' SET kb_policy_epoch = kb_policy_epoch + 1 WHERE tenant_id = ? AND id = ?',
+                        [$this->scope->tenantId->value, $this->scope->kbId->value],
+                    );
+                    return $receipt;
+                }
+            };
+            $racingService = new DirectivePromotionService($racingPolicy, $layerStore, $depStore, $fx->clock, $fx->tx);
+            $racedId = new Ulid(CatalogFixture::id(511));
+            try {
+                $racingService->promote($scope, $makeCommand(511), $fx->context('promote-race-1', null, 'current'));
+                self::fail('Expected POLICY_CHANGED after concurrent kb_policy_epoch bump');
+            } catch (DomainFailure $e) {
+                self::assertSame(Outcome::Denied, $e->outcome);
+                self::assertSame('POLICY_CHANGED', $e->errorCode);
+            }
+            self::assertNull($layerStore->findDirective($tenantId, $racedId));
+
+            // 3) Suspended tenant is rejected even with fresh owner Allow receipt.
+            $updatedScope = $fx->scope(1);
+            $fx->db->execute(
+                'UPDATE ' . $fx->db->table('tenants') . " SET serving_state = 'blocked' WHERE id = ?",
+                [$tenantId->value],
+            );
+            $service = new DirectivePromotionService($fx->owner, $layerStore, $depStore, $fx->clock, $fx->tx);
+            try {
+                $service->promote($updatedScope, $makeCommand(512), $fx->context('promote-blocked-1', null, 'current'));
+                self::fail('Expected tenant_blocked for non-ready tenant');
+            } catch (DomainFailure $e) {
+                self::assertSame(Outcome::Unavailable, $e->outcome);
+                self::assertSame('tenant_blocked', $e->errorCode);
+            }
+            self::assertNull($layerStore->findDirective($tenantId, new Ulid(CatalogFixture::id(512))));
+
+            // 4) Removed KB is rejected even when tenant is ready again.
+            $fx->db->execute(
+                'UPDATE ' . $fx->db->table('tenants') . " SET serving_state = 'ready' WHERE id = ?",
+                [$tenantId->value],
+            );
+            $fx->db->execute(
+                'UPDATE ' . $fx->db->table('knowledge_bases') . " SET removed_at = '2026-11-06T12:00:00Z' WHERE tenant_id = ? AND id = ?",
+                [$tenantId->value, $updatedScope->kbId->value],
+            );
+            try {
+                $service->promote($updatedScope, $makeCommand(513), $fx->context('promote-removed-kb-1', null, 'current'));
+                self::fail('Expected scope_mismatch for removed KB');
+            } catch (DomainFailure $e) {
+                self::assertSame(Outcome::Denied, $e->outcome);
+                self::assertSame('scope_mismatch', $e->errorCode);
+            }
+            self::assertNull($layerStore->findDirective($tenantId, new Ulid(CatalogFixture::id(513))));
+        });
+    }
 }

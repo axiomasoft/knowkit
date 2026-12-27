@@ -84,10 +84,20 @@ final readonly class PdoCatalogMountStore implements CatalogMountStore
             }
 
             $catalogTenant = $this->db->row(
-                'SELECT isolation_kind FROM ' . $this->db->table('tenants') . ' WHERE id = ?',
+                'SELECT isolation_kind, serving_state FROM ' . $this->db->table('tenants') . ' WHERE id = ?',
                 [$mount->catalogTenantId->value],
             );
-            if ($catalogTenant === null || $catalogTenant['isolation_kind'] !== 'shared_catalog_readonly') {
+            if ($catalogTenant === null
+                || $catalogTenant['isolation_kind'] !== 'shared_catalog_readonly'
+                || $catalogTenant['serving_state'] !== 'ready') {
+                throw new DomainFailure(Outcome::Denied, 'catalog_mount_forbidden');
+            }
+
+            $catalogKb = $this->db->row(
+                'SELECT removed_at FROM ' . $this->db->table('knowledge_bases') . ' WHERE tenant_id = ? AND id = ?',
+                [$mount->catalogTenantId->value, $mount->snapshotRef->kbId->value],
+            );
+            if ($catalogKb === null || $catalogKb['removed_at'] !== null) {
                 throw new DomainFailure(Outcome::Denied, 'catalog_mount_forbidden');
             }
 
@@ -125,12 +135,30 @@ final readonly class PdoCatalogMountStore implements CatalogMountStore
         });
     }
 
-    public function revokeMount(Scope $scope, Ulid $mountId): void
+    public function revokeMount(Scope $scope, Ulid $mountId, ?DecisionReceipt $receipt = null): void
     {
         $now = $this->clock->now();
+        $binding = null;
+        if ($receipt !== null) {
+            $resource = new ResourceRef($scope->tenantId, 'knowledge_base', $scope->kbId);
+            $binding = $receipt->toWire()->get('binding');
+            if (!$binding instanceof JsonObject) {
+                throw new DomainFailure(Outcome::Denied, 'scope_mismatch');
+            }
+            $bindingDigest = new Sha256(HashDomain::PolicyBinding->digest($binding));
+            $receipt->requireAllow($scope, $resource, Operation::CatalogMount, $now, $bindingDigest);
+        }
 
-        (new TenantTxRunner($this->tx, $scope->tenantId))->write(function () use ($scope, $mountId, $now): void {
+        (new TenantTxRunner($this->tx, $scope->tenantId))->write(function () use ($scope, $mountId, $now, $binding): void {
             $this->tx->lockKb($scope->kbId, LockMode::Update);
+
+            $tenantRow = $this->policyBindings->requireReadyTenant($scope->tenantId);
+            $kbRow = $this->policyBindings->requireActiveKb($scope->tenantId, $scope->kbId);
+            if ($binding !== null
+                && ((string) $tenantRow['tenant_policy_epoch'] !== (string) $binding->get('tenantPolicyEpoch')
+                    || (string) $kbRow['kb_policy_epoch'] !== $scope->policyEpoch->value)) {
+                throw new DomainFailure(Outcome::Denied, 'POLICY_CHANGED');
+            }
 
             $row = $this->db->row(
                 'SELECT catalog_tenant_id, catalog_kb_id, snapshot_id, state' .
@@ -212,9 +240,15 @@ final readonly class PdoCatalogMountStore implements CatalogMountStore
                 ' s.sealed, t.isolation_kind' .
                 ' FROM ' . $this->db->table('catalog_mounts') . ' m' .
                 ' JOIN ' . $this->db->table('tenants') . ' t ON t.id = m.catalog_tenant_id' .
+                ' JOIN ' . $this->db->table('knowledge_bases') . ' k' .
+                ' ON k.tenant_id = m.catalog_tenant_id AND k.id = m.catalog_kb_id' .
                 ' JOIN ' . $this->db->table('publication_snapshots') . ' s' .
                 ' ON s.tenant_id = m.catalog_tenant_id AND s.kb_id = m.catalog_kb_id AND s.id = m.snapshot_id' .
                 " WHERE m.tenant_id = ? AND m.state = 'active'" .
+                " AND t.isolation_kind = 'shared_catalog_readonly'" .
+                " AND t.serving_state = 'ready'" .
+                ' AND k.removed_at IS NULL' .
+                ' AND s.sealed = true' .
                 ' ORDER BY m.mounted_at ASC, m.id ASC',
                 [$tenant->value],
             )->fetchAll(\PDO::FETCH_ASSOC);

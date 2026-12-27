@@ -9,6 +9,7 @@ use KnowKit\Bridge\Mcp\Server\McpPolicyGuard;
 use KnowKit\Bridge\Mcp\Server\McpTool;
 use KnowKit\Domain\Operation;
 use KnowKit\Port\AccessPolicy;
+use KnowKit\Port\Clock;
 
 final readonly class VerifyGroundingTool implements McpTool
 {
@@ -17,8 +18,9 @@ final readonly class VerifyGroundingTool implements McpTool
     public function __construct(
         private McpBackend $backend,
         ?AccessPolicy $accessPolicy = null,
+        ?Clock $clock = null,
     ) {
-        $this->policy = new McpPolicyGuard($accessPolicy);
+        $this->policy = new McpPolicyGuard($accessPolicy, $clock);
     }
 
     public function name(): string

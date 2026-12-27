@@ -13,7 +13,7 @@ interface CatalogMountStore
      */
     public function mount(Scope $scope, CatalogMountRef $mount, DecisionReceipt $receipt): void;
 
-    public function revokeMount(Scope $scope, Ulid $mountId): void;
+    public function revokeMount(Scope $scope, Ulid $mountId, ?DecisionReceipt $receipt = null): void;
 
     /** @return list<CatalogMountRef> */
     public function listActiveMounts(Ulid $tenantId): array;

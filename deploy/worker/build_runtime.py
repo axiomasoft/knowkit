@@ -52,6 +52,44 @@ def distributions(requirements: tuple[str, ...] = ("knowkit-worker",)) -> list[m
     return [metadata.distribution(name) for name in sorted(names - {"knowkit-worker"})]
 
 
+_SCMP_ACT_ALLOW = 0x7FFF0000
+_SCMP_ACT_ERRNO_BASE = 0x00050000
+_SCMP_CMP_MASKED_EQ = 7
+# Individual CLONE_NEW* namespace creation bits (0x7E020000 | CLONE_NEWTIME 0x00000080).
+# Each bit gets its own SCMP_CMP_MASKED_EQ rule on clone arg 0 so any namespace flag
+# returns EPERM while ordinary pthread clone flags remain permitted.
+_CLONE_NEW_FLAGS = (
+    0x00000080,  # CLONE_NEWTIME
+    0x00020000,  # CLONE_NEWNS
+    0x02000000,  # CLONE_NEWCGROUP
+    0x04000000,  # CLONE_NEWUTS
+    0x08000000,  # CLONE_NEWIPC
+    0x10000000,  # CLONE_NEWUSER
+    0x20000000,  # CLONE_NEWPID
+    0x40000000,  # CLONE_NEWNET
+)
+_REQUIRED_DENY_SYSCALLS = (
+    "socket", "socketpair", "connect", "bind", "listen", "accept", "accept4",
+    "mount", "umount2", "unshare", "setns", "ptrace", "bpf", "keyctl",
+    "add_key", "request_key", "userfaultfd", "perf_event_open",
+    "io_uring_setup", "io_uring_enter", "io_uring_register", "clone3",
+    "pivot_root", "chroot", "process_vm_readv", "process_vm_writev",
+    "open_by_handle_at", "name_to_handle_at", "kcmp",
+)
+_OPTIONAL_DENY_SYSCALLS = (
+    "fsopen", "fsconfig", "fsmount", "move_mount", "open_tree", "fspick", "mount_setattr",
+)
+
+
+class _ScmpArgCmp(ctypes.Structure):
+    _fields_ = [
+        ("arg", ctypes.c_uint),
+        ("op", ctypes.c_int),
+        ("datum_a", ctypes.c_uint64),
+        ("datum_b", ctypes.c_uint64),
+    ]
+
+
 def seccomp(destination: Path) -> None:
     library = ctypes.util.find_library("seccomp")
     if library is None:
@@ -60,21 +98,48 @@ def seccomp(destination: Path) -> None:
     lib.seccomp_init.argtypes = [ctypes.c_uint32]
     lib.seccomp_init.restype = ctypes.c_void_p
     lib.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
+    lib.seccomp_syscall_resolve_name.restype = ctypes.c_int
     lib.seccomp_rule_add.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_uint]
+    lib.seccomp_rule_add.restype = ctypes.c_int
+    lib.seccomp_rule_add_array.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_uint32,
+        ctypes.c_int,
+        ctypes.c_uint,
+        ctypes.POINTER(_ScmpArgCmp),
+    ]
+    lib.seccomp_rule_add_array.restype = ctypes.c_int
     lib.seccomp_export_bpf.argtypes = [ctypes.c_void_p, ctypes.c_int]
+    lib.seccomp_export_bpf.restype = ctypes.c_int
     lib.seccomp_release.argtypes = [ctypes.c_void_p]
-    context = lib.seccomp_init(0x7FFF0000)  # ALLOW; fixed EPERM deny list below.
+    context = lib.seccomp_init(_SCMP_ACT_ALLOW)  # ALLOW; fixed EPERM deny list below.
     if not context:
         raise RuntimeError("sandbox_unavailable: seccomp init")
     try:
-        for name in ("socket", "socketpair", "connect", "bind", "listen", "accept", "accept4",
-                     "mount", "umount2", "unshare", "setns", "ptrace", "bpf", "keyctl",
-                     "add_key", "request_key", "userfaultfd", "perf_event_open",
-                     "io_uring_setup", "io_uring_enter", "io_uring_register", "clone3"):
+        for name in _REQUIRED_DENY_SYSCALLS:
             number = lib.seccomp_syscall_resolve_name(name.encode())
             # glibc retries pthread creation with clone only when clone3 is unavailable.
             error = errno.ENOSYS if name == "clone3" else errno.EPERM
-            if number < 0 or lib.seccomp_rule_add(context, 0x00050000 | error, number, 0) != 0:
+            if number < 0 or lib.seccomp_rule_add(context, _SCMP_ACT_ERRNO_BASE | error, number, 0) != 0:
+                raise RuntimeError("sandbox_unavailable: seccomp rule")
+        for name in _OPTIONAL_DENY_SYSCALLS:
+            number = lib.seccomp_syscall_resolve_name(name.encode())
+            if number < 0:
+                continue
+            if lib.seccomp_rule_add(context, _SCMP_ACT_ERRNO_BASE | errno.EPERM, number, 0) != 0:
+                raise RuntimeError("sandbox_unavailable: seccomp rule")
+        clone_number = lib.seccomp_syscall_resolve_name(b"clone")
+        if clone_number < 0:
+            raise RuntimeError("sandbox_unavailable: seccomp rule")
+        for flag in _CLONE_NEW_FLAGS:
+            cmp_rule = _ScmpArgCmp(0, _SCMP_CMP_MASKED_EQ, flag, flag)
+            if lib.seccomp_rule_add_array(
+                context,
+                _SCMP_ACT_ERRNO_BASE | errno.EPERM,
+                clone_number,
+                1,
+                ctypes.byref(cmp_rule),
+            ) != 0:
                 raise RuntimeError("sandbox_unavailable: seccomp rule")
         with destination.open("wb") as output:
             if lib.seccomp_export_bpf(context, output.fileno()) != 0:

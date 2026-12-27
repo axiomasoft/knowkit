@@ -12,7 +12,7 @@ final readonly class PdoCatalogQueries implements CatalogQueryRepository
 {
     private SignedPageCursor $cursors;
 
-    public function __construct(private Connection $db, string $cursorSecret)
+    public function __construct(private Connection $db, #[\SensitiveParameter] string $cursorSecret)
     {
         $this->cursors = new SignedPageCursor($cursorSecret);
     }
@@ -153,5 +153,17 @@ final readonly class PdoCatalogQueries implements CatalogQueryRepository
     private function table(string $name): string
     {
         return $this->db->table($name);
+    }
+
+    /** @return array<string, mixed> */
+    public function __debugInfo(): array
+    {
+        return ['adapter' => 'postgres-catalog-queries'];
+    }
+
+    /** @return array<string, mixed> */
+    public function __serialize(): array
+    {
+        throw new \LogicException('PdoCatalogQueries cannot be serialized');
     }
 }

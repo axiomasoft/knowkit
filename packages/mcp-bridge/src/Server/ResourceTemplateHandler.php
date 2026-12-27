@@ -8,9 +8,11 @@ use KnowKit\Domain\DomainFailure;
 use KnowKit\Domain\Layers\ResolutionTier;
 use KnowKit\Domain\Operation;
 use KnowKit\Domain\Outcome;
+use KnowKit\Domain\ResourceId;
 use KnowKit\Domain\ResourceRef;
 use KnowKit\Domain\Ulid;
 use KnowKit\Port\AccessPolicy;
+use KnowKit\Port\Clock;
 
 final readonly class ResourceTemplateHandler
 {
@@ -19,8 +21,9 @@ final readonly class ResourceTemplateHandler
     public function __construct(
         private McpBackend $backend,
         ?AccessPolicy $accessPolicy = null,
+        ?Clock $clock = null,
     ) {
-        $this->policy = new McpPolicyGuard($accessPolicy);
+        $this->policy = new McpPolicyGuard($accessPolicy, $clock);
     }
 
     /**
@@ -55,6 +58,8 @@ final readonly class ResourceTemplateHandler
      */
     public function list(AuthenticatedMcpContext $context): array
     {
+        $this->policy->authorizeKb($context, Operation::Navigate);
+
         return $this->backend->listResources($context);
     }
 
@@ -83,13 +88,13 @@ final readonly class ResourceTemplateHandler
             $resource = match ($kind) {
                 'outline' => new ResourceRef($context->scope->tenantId, 'document_revision', new DocumentRevisionId($id)),
                 'digest' => new ResourceRef($context->scope->tenantId, 'directive_artifact', new Ulid($id)),
-                'citation' => new ResourceRef($context->scope->tenantId, 'knowledge_base', $context->scope->kbId),
+                'citation' => new ResourceRef($context->scope->tenantId, 'resource', new ResourceId($id)),
             };
         } catch (\InvalidArgumentException) {
             throw new DomainFailure(Outcome::Incompatible, 'invalid_resource_uri');
         }
         $operation = $kind === 'outline' ? Operation::Navigate : Operation::Disclose;
-        $this->policy->authorizeResource($context, $resource, $operation, $tier);
+        $this->policy->authorizeResource($context, $resource, $operation, $tier, requireDirectRead: $kind === 'citation');
 
         $payload = match ($kind) {
             'outline' => $this->backend->readOutlineResource($context, $kb, $id),

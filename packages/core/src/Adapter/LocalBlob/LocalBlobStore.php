@@ -120,6 +120,7 @@ final readonly class LocalBlobStore implements BlobStore
             $key = $this->key($ref);
             if ($handle !== null) {
                 $this->fs->syncFile($handle);
+                VerifiedStream::verifyHandle($handle, $this->fs, $ref, $this->maxBytes, $this->codec);
                 fclose($handle);
                 $handle = null;
                 $this->ledger->finalizeIdentity($r, $digest, $size);

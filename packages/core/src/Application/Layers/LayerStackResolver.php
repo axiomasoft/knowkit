@@ -11,6 +11,7 @@ use KnowKit\Domain\Layers\{
     LayerNode,
     MergeStrategy,
     ResolvedLayerStack,
+    TrustTier,
 };
 
 final readonly class LayerStackResolver
@@ -62,7 +63,9 @@ final readonly class LayerStackResolver
                 }
                 $dependents[$depId->value][] = $id;
             }
-            if (!$node->trustTier->allowsDeliveryMode($node->deliveryMode)) {
+            if (!$node->trustTier->allowsDeliveryMode($node->deliveryMode)
+                || ($node->trustTier !== TrustTier::TrustedDirective
+                    && ($node->mergeStrategy === MergeStrategy::ImmutableSeal || $node->lockedKeys !== []))) {
                 throw new DomainFailure(Outcome::Denied, 'invalid_trust_tier');
             }
         }

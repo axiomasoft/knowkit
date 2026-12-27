@@ -24,5 +24,8 @@ final readonly class CompiledBlock
         if ($tokenEstimate < 0) {
             throw new \InvalidArgumentException('tokenEstimate must be >= 0');
         }
+        if (!hash_equals($contentDigest->value, hash('sha256', $content))) {
+            throw new \InvalidArgumentException('CompiledBlock contentDigest does not match content');
+        }
     }
 }

@@ -182,9 +182,9 @@ final class Fixture
             . ' (tenant_id,id,snapshot_id,kb_id,source_id,source_version_id,revision_id,chunk_set_id,generation_id,profile_id) VALUES (?,?,?,?,?,?,?,?,?,?)',
             [self::id(1), $this->lexical->catalog->ids->next()->value, self::id(112), self::id(100), $source->sourceId->value,
                 $source->sourceVersionId->value, $set->revisionRef->documentRevisionId->value, $set->chunkSetId->value, self::id(14), 'postgres-fts-simple-v1']);
-        $db->execute('INSERT INTO ' . $db->table('source_memberships') . ' VALUES (?,?,?,?,NULL,0,?::jsonb)',
+        $db->execute('INSERT INTO ' . $db->table('source_memberships') . ' VALUES (?,?,?,?,NULL,0,?::jsonb) ON CONFLICT DO NOTHING',
             [self::id(1), $this->lexical->catalog->ids->next()->value, $source->sourceId->value, self::id(100), '{}']);
-        $db->execute('INSERT INTO ' . $db->table('source_version_state') . " VALUES (?,?,'usable',NULL,NULL)",
+        $db->execute('INSERT INTO ' . $db->table('source_version_state') . " VALUES (?,?,'usable',NULL,NULL) ON CONFLICT DO NOTHING",
             [self::id(1), $source->sourceVersionId->value]);
     }
 

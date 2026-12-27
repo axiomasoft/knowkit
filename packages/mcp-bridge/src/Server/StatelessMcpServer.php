@@ -52,6 +52,10 @@ final readonly class StatelessMcpServer
             return Jcs::canonicalize($this->errorResponse($id, -32700, $violation->getMessage(), [
                 'knowkitCode' => $violation->getMessage(),
             ]));
+        } catch (\Throwable) {
+            return Jcs::canonicalize($this->errorResponse($id, -32603, 'internal_error', [
+                'knowkitCode' => 'internal_error',
+            ]));
         }
     }
 
@@ -121,6 +125,10 @@ final readonly class StatelessMcpServer
         } catch (ContractViolation $e) {
             return $this->errorResponse($id, -32602, $e->getMessage(), [
                 'knowkitCode' => $e->getMessage(),
+            ]);
+        } catch (\Throwable) {
+            return $this->errorResponse($id, -32603, 'internal_error', [
+                'knowkitCode' => 'internal_error',
             ]);
         }
     }

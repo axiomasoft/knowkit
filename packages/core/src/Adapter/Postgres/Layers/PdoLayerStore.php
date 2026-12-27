@@ -4,10 +4,11 @@ declare(strict_types=1);
 namespace KnowKit\Adapter\Postgres\Layers;
 
 use KnowKit\Adapter\Postgres\Catalog\{Connection, PdoCatalogTransaction};
-use KnowKit\Adapter\Postgres\Support\TenantTxRunner;
+use KnowKit\Adapter\Postgres\Support\{PdoPolicyBindingReader, TenantTxRunner};
 use KnowKit\Domain\{
     ActorId,
     DomainFailure,
+    KbId,
     LockMode,
     Outcome,
     Sha256,
@@ -25,10 +26,10 @@ use KnowKit\Domain\Layers\{
     LayerNode,
     ResolvedLayerStack,
 };
-use KnowKit\Port\{Clock, IdGenerator, LayerStore};
+use KnowKit\Port\{Clock, IdGenerator, LayerStore, PolicyBindingReader};
 
 /** PostgreSQL 17 adapter for DirectiveArtifact, LayerNode definitions, and ResolvedLayerStack. */
-final readonly class PdoLayerStore implements LayerStore
+final readonly class PdoLayerStore implements LayerStore, PolicyBindingReader
 {
     public function __construct(
         private Connection $db,
@@ -39,6 +40,21 @@ final readonly class PdoLayerStore implements LayerStore
         if ($db !== $tx->db) {
             throw new \InvalidArgumentException('Shared transaction required');
         }
+    }
+
+    public function currentKbPolicyBinding(TenantId $tenantId, KbId $kbId): JsonObject
+    {
+        /** @var JsonObject */
+        return $this->inTx($tenantId, LockMode::Share, function () use ($tenantId, $kbId): JsonObject {
+            $reader = new PdoPolicyBindingReader($this->db);
+            $tenant = $reader->requireReadyTenant($tenantId);
+            $kb = $reader->requireActiveKb($tenantId, $kbId);
+
+            return PdoPolicyBindingReader::binding(
+                (string) $tenant['tenant_policy_epoch'],
+                (string) $kb['kb_policy_epoch'],
+            );
+        });
     }
 
     public function saveDirective(DirectiveArtifact $artifact): void
